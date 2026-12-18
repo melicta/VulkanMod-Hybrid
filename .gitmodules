@@ -1,0 +1,3 @@
+[submodule "native/upscaler/third_party/vulkan-headers"]
+	path = native/upscaler/third_party/vulkan-headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git

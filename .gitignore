@@ -4,6 +4,7 @@
 /build/
 out/
 classes/
+.kotlin/
 
 # eclipse
 
@@ -16,21 +17,46 @@ classes/
 *.ipr
 *.iws
 
-# vscode
+# vscode / fleet
 
 .settings/
 .vscode/
+.fleet/
 bin/
 .classpath
 .project
 
-# macos
+# java
+
+*.class
+
+# macos / windows
 
 *.DS_Store
+Thumbs.db
+desktop.ini
 
 # fabric
 
 run/
 
+# logs and crash dumps
+
+*.log
+hs_err_pid*
+replay_pid*
+crash-reports/
+/logs/
+
+# local benchmark output
+
+/screenshots/
+/bench/
+/bench_*.png
+/verify_*.png
+
 # native upscaler build intermediates
-native/upscaler/build/
+
+native/upscaler/build*/
+CMakeCache.txt
+CMakeFiles/

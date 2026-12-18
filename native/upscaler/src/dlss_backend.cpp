@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -238,10 +239,10 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         }
         searchDirs.push_back(appDir);
         searchDirs.push_back("./natives/dlss");
-        static constexpr const char *kFallbackDlssDir =
-            "/home/quartix/Projects/mc-vk-path-tracer/Radiante/native/extern/DLSS/lib/Linux_x86_64/rel";
-        if (std::filesystem::exists(kFallbackDlssDir, ec)) {
-            searchDirs.push_back(kFallbackDlssDir);
+        // Optional extra search directory for libnvidia-ngx-dlss.so*.
+        if (const char *envDir = std::getenv("VULKANMOD_DLSS_LIB_DIR");
+            envDir != nullptr && envDir[0] != '\0') {
+            searchDirs.emplace_back(envDir);
         }
 
         std::vector<std::wstring> wideDirs;
