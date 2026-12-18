@@ -1,0 +1,59 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+} params;
+
+layout (binding = 1) uniform sampler3D inFroxelRaw;
+
+layout (binding = 2, rgba16f) uniform writeonly image3D outFroxelAccum;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 fSize = params.froxelSize.xyz;
+    if (xy.x >= fSize.x || xy.y >= fSize.y) {
+        return;
+    }
+
+    float nearD = params.cameraDeltaAndNear.w;
+    float farD = params.fogParams.x;
+    float invZ = 1.0 / float(fSize.z);
+
+    vec3 accumScatter = vec3(0.0);
+    float accumTrans = 1.0;
+
+    for (int z = 0; z < fSize.z; ++z) {
+        float t0 = float(z) * invZ;
+        float t1 = float(z + 1) * invZ;
+        float d0 = nearD + (farD - nearD) * (t0 * t0);
+        float d1 = nearD + (farD - nearD) * (t1 * t1);
+        float sliceLen = max(d1 - d0, 0.01);
+
+        vec4 raw = texelFetch(inFroxelRaw, ivec3(xy, z), 0);
+        float density = max(raw.a, 0.0);
+        float sigma = density * sliceLen;
+        float stepT = exp(-sigma);
+
+        vec3 stepScat = (density > 1e-6)
+                ? (raw.rgb * ((1.0 - stepT) / density))
+                : (raw.rgb * sliceLen);
+
+        accumScatter += accumTrans * stepScat;
+        accumTrans *= stepT;
+
+        imageStore(outFroxelAccum, ivec3(xy, z), vec4(accumScatter, accumTrans));
+    }
+}

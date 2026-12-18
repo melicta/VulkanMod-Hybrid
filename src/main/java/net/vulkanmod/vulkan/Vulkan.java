@@ -45,8 +45,7 @@ import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
 
 public class Vulkan {
 
-        public static final boolean ENABLE_VALIDATION_LAYERS = false;
-//    public static final boolean ENABLE_VALIDATION_LAYERS = true;
+    public static final boolean ENABLE_VALIDATION_LAYERS = Boolean.getBoolean("vulkanmod.validation");
 
     public static final boolean DYNAMIC_RENDERING = true;
 
@@ -167,6 +166,7 @@ public class Vulkan {
             allocatorCreateInfo.pVulkanFunctions(vulkanFunctions);
             allocatorCreateInfo.instance(Instance.instance);
             allocatorCreateInfo.vulkanApiVersion(VK_API_VERSION_1_2);
+            allocatorCreateInfo.preferredLargeHeapBlockSize(32L * 1024L * 1024L);
 
             PointerBuffer pAllocator = stack.pointers(VK_NULL_HANDLE);
 
@@ -213,6 +213,10 @@ public class Vulkan {
 
     public static VkDevice getVkDevice() {
         return DeviceManager.vkDevice;
+    }
+
+    public static VkInstance getVkInstance() {
+        return Instance.instance;
     }
 
     public static long getAllocator() {
@@ -307,6 +311,16 @@ public class Vulkan {
             if (ENABLE_VALIDATION_LAYERS || renderdocAttached) {
                 otherExtensions.add(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
                 Debug.useDebugLabels = true;
+            }
+
+            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
+                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
+                boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS;
+                for (String ext : net.vulkanmod.vulkan.hybrid.NativeUpscaler.getRequiredInstanceExtensions(wantDlss)) {
+                    if (instanceExtensions.contains(ext) && !otherExtensions.contains(ext)) {
+                        otherExtensions.add(ext);
+                    }
+                }
             }
 
             if (!otherExtensions.isEmpty()) {

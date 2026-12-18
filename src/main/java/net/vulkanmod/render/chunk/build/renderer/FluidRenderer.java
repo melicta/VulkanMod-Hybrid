@@ -29,6 +29,7 @@ import net.vulkanmod.render.model.quad.ModelQuad;
 import net.vulkanmod.render.model.quad.ModelQuadFlags;
 import net.vulkanmod.render.model.quad.QuadUtils;
 import net.vulkanmod.render.vertex.TerrainBufferBuilder;
+import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.render.vertex.format.I32_SNorm;
 import net.vulkanmod.vulkan.util.ColorUtil;
@@ -62,7 +63,9 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
 
         TerrainRenderType renderType = TerrainRenderType.get(ItemBlockRenderTypes.getRenderLayer(fluidState));
         renderType = TerrainRenderType.getRemapped(renderType);
-        TerrainBufferBuilder bufferBuilder = this.resources.builderPack.builder(renderType).getBufferBuilder(QuadFacing.UNDEFINED.ordinal());
+        TerrainBuilder terrainBuilder = this.resources.builderPack.builder(renderType);
+        terrainBuilder.setBlockAttributes(blockState);
+        TerrainBufferBuilder bufferBuilder = terrainBuilder.getBufferBuilder(QuadFacing.UNDEFINED.ordinal());
 
         // Fallback to water/lava in case there's no handler
         if (handler == null) {
@@ -417,17 +420,30 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
         }
     }
 
-    private int calculateNormal(ModelQuad quad) {
-        // TODO
-        Vector3f normal = new Vector3f(quad.getX(1), quad.getY(1), quad.getZ(1))
-                .cross(quad.getX(3), quad.getY(3), quad.getZ(3));
-        normal.normalize();
+    private int calculateNormal(ModelQuad quad, boolean flip) {
+        float ax = quad.getX(1) - quad.getX(0);
+        float ay = quad.getY(1) - quad.getY(0);
+        float az = quad.getZ(1) - quad.getZ(0);
 
-        return I32_SNorm.packNormal(normal.x(), normal.y(), normal.z());
+        float bx = quad.getX(3) - quad.getX(0);
+        float by = quad.getY(3) - quad.getY(0);
+        float bz = quad.getZ(3) - quad.getZ(0);
+
+        float nx = ay * bz - az * by;
+        float ny = az * bx - ax * bz;
+        float nz = ax * by - ay * bx;
+
+        float lenSq = nx * nx + ny * ny + nz * nz;
+        if (lenSq > 1e-8f) {
+            float invLen = (flip ? -1.0f : 1.0f) / (float) Math.sqrt(lenSq);
+            return I32_SNorm.packNormal(nx * invLen, ny * invLen, nz * invLen);
+        }
+        return I32_SNorm.packNormal(0.0f, flip ? -1.0f : 1.0f, 0.0f);
     }
 
     private void putQuad(ModelQuad quad, TerrainBufferBuilder bufferBuilder, float xOffset, float yOffset, float zOffset, boolean flip) {
         QuadLightData quadLightData = resources.quadLightData;
+        int packedNormal = calculateNormal(quad, flip);
 
         // Rotate triangles if needed to fix AO anisotropy
         int k = QuadUtils.getIterationStartIdx(quadLightData.br);
@@ -442,7 +458,7 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
             final float y = yOffset + quad.getY(i);
             final float z = zOffset + quad.getZ(i);
 
-            bufferBuilder.vertex(x, y, z, this.quadColors[i], quad.getU(i), quad.getV(i), quadLightData.lm[i], 0);
+            bufferBuilder.vertex(x, y, z, this.quadColors[i], quad.getU(i), quad.getV(i), quadLightData.lm[i], packedNormal);
 
             k += (flip ? -1 : +1);
             k &= 0b11;

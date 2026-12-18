@@ -9,6 +9,7 @@ import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.buffer.UniformBuffer;
 import net.vulkanmod.vulkan.shader.SpirvCompiler.ShaderKind;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
 import net.vulkanmod.vulkan.shader.layout.AlignedStruct;
 import net.vulkanmod.vulkan.shader.layout.PushConstants;
@@ -67,6 +68,7 @@ public abstract class Pipeline {
     protected DescriptorSets[] descriptorSets;
     protected List<UBO> buffers;
     protected List<ImageDescriptor> imageDescriptors;
+    protected List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
     protected PushConstants pushConstants;
 
     public Pipeline(String name) {
@@ -75,12 +77,15 @@ public abstract class Pipeline {
 
     protected void createDescriptorSetLayout() {
         try (MemoryStack stack = stackPush()) {
-            int bindingsSize = this.buffers.size() + this.imageDescriptors.size();
+            int bindingsSize = this.buffers.size() + this.imageDescriptors.size() + this.storageBuffers.size();
 
-            VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingsSize, stack);
+            VkDescriptorSetLayoutBinding.Buffer bindings = bindingsSize > 0
+                    ? VkDescriptorSetLayoutBinding.calloc(bindingsSize, stack)
+                    : null;
 
+            int idx = 0;
             for (UBO ubo : this.buffers) {
-                VkDescriptorSetLayoutBinding uboLayoutBinding = bindings.get(ubo.getBinding());
+                VkDescriptorSetLayoutBinding uboLayoutBinding = bindings.get(idx++);
                 uboLayoutBinding.binding(ubo.getBinding());
                 uboLayoutBinding.descriptorCount(1);
                 uboLayoutBinding.descriptorType(ubo.getType());
@@ -89,7 +94,7 @@ public abstract class Pipeline {
             }
 
             for (ImageDescriptor imageDescriptor : this.imageDescriptors) {
-                VkDescriptorSetLayoutBinding samplerLayoutBinding = bindings.get(imageDescriptor.getBinding());
+                VkDescriptorSetLayoutBinding samplerLayoutBinding = bindings.get(idx++);
                 samplerLayoutBinding.binding(imageDescriptor.getBinding());
                 samplerLayoutBinding.descriptorCount(1);
                 samplerLayoutBinding.descriptorType(imageDescriptor.getType());
@@ -97,9 +102,20 @@ public abstract class Pipeline {
                 samplerLayoutBinding.stageFlags(imageDescriptor.getStages());
             }
 
+            for (StorageBufferDescriptor ssbo : this.storageBuffers) {
+                VkDescriptorSetLayoutBinding ssboLayoutBinding = bindings.get(idx++);
+                ssboLayoutBinding.binding(ssbo.getBinding());
+                ssboLayoutBinding.descriptorCount(1);
+                ssboLayoutBinding.descriptorType(ssbo.getType());
+                ssboLayoutBinding.pImmutableSamplers(null);
+                ssboLayoutBinding.stageFlags(ssbo.getStages());
+            }
+
             VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack);
             layoutInfo.sType(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-            layoutInfo.pBindings(bindings);
+            if (bindings != null) {
+                layoutInfo.pBindings(bindings);
+            }
 
             LongBuffer pDescriptorSetLayout = stack.mallocLong(1);
 
@@ -137,6 +153,10 @@ public abstract class Pipeline {
     }
 
     protected void createDescriptorSets(int frames) {
+        if (this.buffers.isEmpty() && this.imageDescriptors.isEmpty() && this.storageBuffers.isEmpty()) {
+            this.descriptorSets = null;
+            return;
+        }
         descriptorSets = new DescriptorSets[frames];
         for (int i = 0; i < frames; ++i) {
             descriptorSets[i] = new DescriptorSets(this);
@@ -150,6 +170,9 @@ public abstract class Pipeline {
     public abstract void cleanUp();
 
     protected void destroyDescriptorSets() {
+        if (this.descriptorSets == null) {
+            return;
+        }
         for (DescriptorSets descriptorSets : this.descriptorSets) {
             descriptorSets.cleanUp();
         }
@@ -213,9 +236,38 @@ public abstract class Pipeline {
         return imageDescriptors;
     }
 
+    public List<StorageBufferDescriptor> getStorageBuffers() {
+        return storageBuffers;
+    }
+
+    public StorageBufferDescriptor getStorageBuffer(String name) {
+        for (StorageBufferDescriptor ssbo : this.storageBuffers) {
+            if (ssbo.getName().equals(name)) {
+                return ssbo;
+            }
+        }
+        return null;
+    }
+
+    public StorageBufferDescriptor getStorageBuffer(int binding) {
+        for (StorageBufferDescriptor ssbo : this.storageBuffers) {
+            if (ssbo.getBinding() == binding) {
+                return ssbo;
+            }
+        }
+        return null;
+    }
+
     public void bindDescriptorSets(VkCommandBuffer commandBuffer, int frame) {
+        bindDescriptorSets(commandBuffer, frame, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    }
+
+    public void bindDescriptorSets(VkCommandBuffer commandBuffer, int frame, int bindPoint) {
+        if (this.descriptorSets == null) {
+            return;
+        }
         UniformBuffer uniformBuffer = Renderer.getDrawer().getUniformBuffer();
-        this.descriptorSets[frame].bindSets(commandBuffer, uniformBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        this.descriptorSets[frame].bindSets(commandBuffer, uniformBuffer, bindPoint);
     }
 
     public void bindDescriptorSets(VkCommandBuffer commandBuffer, UniformBuffer uniformBuffer, int frame) {
@@ -248,6 +300,7 @@ public abstract class Pipeline {
         public final String name;
         List<UBO> UBOs = new ArrayList<>();
         List<ImageDescriptor> imageDescriptors = new ArrayList<>();
+        List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
         PushConstants pushConstants;
         int nextBinding;
 
@@ -255,6 +308,8 @@ public abstract class Pipeline {
         Map<ShaderKind, ByteBuffer> shadersSpirv = new EnumMap<>(ShaderKind.class);
 
         RenderPass renderPass;
+        int[] colorAttachmentFormats;
+        int depthAttachmentFormat;
 
         Function<Uniform.Info, Supplier<MappedBuffer>> uniformSupplierGetter;
 
@@ -275,9 +330,20 @@ public abstract class Pipeline {
             this(null, null);
         }
 
-        public void setUniforms(List<UBO> UBOs, List<ImageDescriptor> imageDescriptors) {
+        public Builder setUniforms(List<UBO> UBOs, List<ImageDescriptor> imageDescriptors) {
             this.UBOs = UBOs;
             this.imageDescriptors = imageDescriptors;
+            return this;
+        }
+
+        public Builder setColorAttachmentFormats(int... formats) {
+            this.colorAttachmentFormats = formats;
+            return this;
+        }
+
+        public Builder setDepthAttachmentFormat(int format) {
+            this.depthAttachmentFormat = format;
+            return this;
         }
 
         public void setShaderSrc(ShaderKind kind, String src) {
@@ -294,6 +360,10 @@ public abstract class Pipeline {
 
         public void addImageDescriptor(ImageDescriptor imageDescriptor) {
             this.imageDescriptors.add(imageDescriptor);
+        }
+
+        public void addStorageBuffer(StorageBufferDescriptor storageBuffer) {
+            this.storageBuffers.add(storageBuffer);
         }
 
         public Builder applyConfig(PipelineConfig config) {
@@ -399,6 +469,10 @@ public abstract class Pipeline {
             return imageDescriptors;
         }
 
+        public List<StorageBufferDescriptor> getStorageBuffers() {
+            return storageBuffers;
+        }
+
         public PushConstants getPushConstants() {
             return pushConstants;
         }
@@ -417,6 +491,7 @@ public abstract class Pipeline {
         private void sortDescriptorLists() {
             this.UBOs.sort(Comparator.comparingInt(UBO::getBinding));
             this.imageDescriptors.sort(Comparator.comparingInt(ImageDescriptor::getBinding));
+            this.storageBuffers.sort(Comparator.comparingInt(StorageBufferDescriptor::getBinding));
         }
     }
 }

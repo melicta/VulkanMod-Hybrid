@@ -1,0 +1,66 @@
+#version 450
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer ExposureParams {
+    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
+    vec4 exposureParams;        // x = sunElevation, y = instantReset, z = baseExposure, w = emaAlpha
+} params;
+
+layout (binding = 1) uniform sampler2D inUpscaledHdr;
+layout (binding = 2, std430) buffer ExposureState {
+    vec4 state; // x = adaptedExposure, y = sceneLum, z = initialized, w = maxExp
+} exposureOut;
+
+shared float sLogLum[256];
+shared float sLinLum[256];
+shared float sWeight[256];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0;
+
+    vec3 hdr = texture(inUpscaledHdr, uv).rgb;
+    hdr = vec3(
+        isnan(hdr.r) || isinf(hdr.r) ? 0.0 : clamp(hdr.r, 0.0, 64.0),
+        isnan(hdr.g) || isinf(hdr.g) ? 0.0 : clamp(hdr.g, 0.0, 64.0),
+        isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 64.0)
+    );
+
+    float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+    float w = 1.0 - 0.35 * clamp(length(uv - 0.5) * 1.414, 0.0, 1.0);
+    sLogLum[idx] = log(max(lum, 0.002)) * w;
+    sLinLum[idx] = min(lum, 8.0) * w;
+    sWeight[idx] = w;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (idx < stride) {
+            sLogLum[idx] += sLogLum[idx + stride];
+            sLinLum[idx] += sLinLum[idx + stride];
+            sWeight[idx] += sWeight[idx + stride];
+        }
+        barrier();
+    }
+
+    if (idx == 0u) {
+        float wSum = max(sWeight[0], 1e-4);
+        float geomAvgLum = exp(sLogLum[0] / wSum);
+        float arithAvgLum = sLinLum[0] / wSum;
+        float sceneLum = mix(geomAvgLum, arithAvgLum, 0.35);
+
+        float isDay = smoothstep(-0.02, 0.10, params.exposureParams.x);
+        float maxExp = mix(1.30, 2.35, isDay);
+        // Only suppress adaptation in truly pitch-black sealed underground voids (not sunlit/lit caves 12m back)
+        float darkFactor = smoothstep(0.0002, 0.0012, arithAvgLum);
+        float desired = clamp(0.145 / max(sceneLum, 0.06), 0.78, maxExp);
+        float targetExp = mix(0.95, desired, darkFactor);
+
+        bool instant = (exposureOut.state.z < 0.5) || (params.exposureParams.y > 0.5);
+        float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.01, 1.0);
+        float prevExp = (exposureOut.state.z < 0.5) ? targetExp : clamp(exposureOut.state.x, 0.75, 2.35);
+        float newExp = mix(prevExp, targetExp, alpha);
+
+        exposureOut.state = vec4(newExp, sceneLum, 1.0, maxExp);
+    }
+}

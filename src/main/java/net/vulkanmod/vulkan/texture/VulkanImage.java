@@ -35,6 +35,7 @@ public class VulkanImage {
     public final int mipLevels;
     public final int width;
     public final int height;
+    public final int depth;
     public final int formatSize;
     public final int usage;
     public final int viewType;
@@ -62,6 +63,7 @@ public class VulkanImage {
         this.mipLevels = mipLevels;
         this.width = width;
         this.height = height;
+        this.depth = 1;
         this.formatSize = formatSize;
         this.format = format;
         this.usage = usage;
@@ -79,6 +81,7 @@ public class VulkanImage {
         this.mipLevels = builder.mipLevels;
         this.width = builder.width;
         this.height = builder.height;
+        this.depth = builder.depth;
         this.arrayLayers = builder.arrayLayers;
         this.formatSize = builder.formatSize;
         this.format = builder.format;
@@ -86,7 +89,7 @@ public class VulkanImage {
         this.aspect = getAspect(this.format);
         this.viewType = builder.viewType;
 
-        this.size = width * height * formatSize;
+        this.size = width * height * depth * formatSize;
         this.levelImageViews = new long[builder.mipLevels];
     }
 
@@ -139,7 +142,7 @@ public class VulkanImage {
             int flags = viewType == VK_IMAGE_VIEW_TYPE_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 
             MemoryManager.getInstance()
-                         .createImage(width, height, arrayLayers, mipLevels,
+                         .createImage(width, height, depth, arrayLayers, mipLevels,
                                       format, VK_IMAGE_TILING_OPTIMAL,
                                       usage, flags,
                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -276,7 +279,7 @@ public class VulkanImage {
             return;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            if (Renderer.getInstance().getBoundRenderPass() != null) {
+            if (Renderer.getInstance().getBoundRenderPass() != null || Renderer.getInstance().isMrtBound()) {
                 CommandPool.CommandBuffer commandBuffer = ImageUploadHelper.INSTANCE.getOrStartCommandBuffer();
                 VkCommandBuffer vkCommandBuffer = commandBuffer.getHandle();
 
@@ -298,6 +301,42 @@ public class VulkanImage {
 
     public void transitionImageLayout(MemoryStack stack, VkCommandBuffer commandBuffer, int newLayout) {
         transitionImageLayout(stack, commandBuffer, this, newLayout);
+    }
+
+    public void transitionLayout2(MemoryStack stack, VkCommandBuffer cmd,
+                                long srcStage, long srcAccess,
+                                long dstStage, long dstAccess,
+                                int newLayout) {
+        transitionLayout2(stack, cmd, srcStage, srcAccess, dstStage, dstAccess, this.currentLayout, newLayout);
+    }
+
+    public void transitionLayout2(MemoryStack stack, VkCommandBuffer cmd,
+                                long srcStage, long srcAccess,
+                                long dstStage, long dstAccess,
+                                int oldLayout, int newLayout) {
+        VkImageMemoryBarrier2KHR.Buffer barrier = VkImageMemoryBarrier2KHR.calloc(1, stack);
+        barrier.sType(KHRSynchronization2.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(dstStage);
+        barrier.dstAccessMask(dstAccess);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(newLayout);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(this.id);
+        barrier.subresourceRange().aspectMask(this.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+
+        VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+        dependencyInfo.sType(KHRSynchronization2.VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        dependencyInfo.pImageMemoryBarriers(barrier);
+
+        KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+        this.currentLayout = newLayout;
     }
 
     public static void transitionImageLayout(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, int newLayout) {
@@ -332,6 +371,10 @@ public class VulkanImage {
                 srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 sourceStage = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
             }
+            case VK_IMAGE_LAYOUT_GENERAL -> {
+                srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                sourceStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            }
             default -> throw new RuntimeException("Unexpected value:" + image.currentLayout);
         }
 
@@ -358,6 +401,10 @@ public class VulkanImage {
             }
             case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR -> {
                 destinationStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            }
+            case VK_IMAGE_LAYOUT_GENERAL -> {
+                dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                destinationStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             }
             default -> throw new RuntimeException("Unexpected value:" + newLayout);
         }
@@ -456,7 +503,7 @@ public class VulkanImage {
         int format = this.viewFormat;
         long imageView = this.imageViews.get(format);
         if (imageView == VK_NULL_HANDLE) {
-            imageView = createImageView(this.id, VK_IMAGE_VIEW_TYPE_2D, format, this.aspect, this.arrayLayers, 0, this.mipLevels);
+            imageView = createImageView(this.id, this.viewType, format, this.aspect, this.arrayLayers, 0, this.mipLevels);
             this.imageViews.put(format, imageView);
         }
 
@@ -470,7 +517,7 @@ public class VulkanImage {
 
         long imageView = this.imageViews.get(format);
         if (imageView == VK_NULL_HANDLE) {
-            imageView = createImageView(this.id, VK_IMAGE_VIEW_TYPE_2D, format, this.aspect, this.arrayLayers, 0, this.mipLevels);
+            imageView = createImageView(this.id, this.viewType, format, this.aspect, this.arrayLayers, 0, this.mipLevels);
             this.imageViews.put(format, imageView);
         }
 
@@ -479,7 +526,7 @@ public class VulkanImage {
 
     public long getLevelImageView(int i) {
         if (this.levelImageViews[i] == 0L) {
-            this.levelImageViews[i] = createImageView(this.id, VK_IMAGE_VIEW_TYPE_2D, this.format, this.aspect, this.arrayLayers, i, 1);
+            this.levelImageViews[i] = createImageView(this.id, this.viewType, this.format, this.aspect, this.arrayLayers, i, 1);
         }
         return levelImageViews[i];
     }
@@ -504,9 +551,14 @@ public class VulkanImage {
         return new Builder(width, height);
     }
 
+    public static Builder builder(int width, int height, int depth) {
+        return new Builder(width, height).setDepth(depth);
+    }
+
     public static class Builder {
         final int width;
         final int height;
+        int depth = 1;
 
         String name;
         int format = VulkanImage.DefaultFormat;
@@ -533,6 +585,18 @@ public class VulkanImage {
 
         public Builder setFormat(int format) {
             this.format = format;
+            return this;
+        }
+
+        public Builder setDepth(int depth) {
+            if (depth < 1) {
+                throw new IllegalArgumentException("depth must be >= 1");
+            }
+            this.depth = depth;
+            if (depth > 1) {
+                this.viewType = VK_IMAGE_VIEW_TYPE_3D;
+                this.arrayLayers = 1;
+            }
             return this;
         }
 
@@ -585,12 +649,15 @@ public class VulkanImage {
         private static int formatSize(int format) {
             return switch (format) {
                 case VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+                     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
                      VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
                      VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
-                     VK_FORMAT_R32_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
+                     VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
+                     VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
                 case VK_FORMAT_R16_SFLOAT -> 2;
                 case VK_FORMAT_R8_UNORM -> 1;
                 case VK_FORMAT_R16G16B16A16_SFLOAT -> 8;
+                case VK_FORMAT_R32G32B32A32_SFLOAT -> 16;
 
                 default -> throw new IllegalArgumentException(String.format("Unxepcted format: %s", format));
             };

@@ -10,6 +10,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.GpuPassProfiler;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -17,6 +18,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -29,19 +31,21 @@ public class DebugEntrySystemSpecsM {
     private void display(DebugScreenDisplayer debugScreenDisplayer, Level level, LevelChunk levelChunk,
                         LevelChunk levelChunk2, CallbackInfo ci) {
         GpuDevice gpuDevice = RenderSystem.getDevice();
-        debugScreenDisplayer.addToGroup(
-                GROUP,
-                List.of(
-                        String.format(Locale.ROOT, "Java: %s", System.getProperty("java.version")),
-                        String.format(Locale.ROOT, "CPU: %s", GLX._getCpuInfo()),
-                        String.format(
-                                Locale.ROOT, "Display: %dx%d (%s)", Minecraft.getInstance().getWindow().getWidth(), Minecraft.getInstance().getWindow().getHeight(), gpuDevice.getVendor()
-                        ),
-                        gpuDevice.getRenderer(),
-                        String.format(Locale.ROOT, "%s %s", gpuDevice.getBackendName(), gpuDevice.getVersion()),
-                        String.format(Locale.ROOT, "VulkanMod %s", Initializer.getVersion())
-                )
-        );
+        List<String> lines = new ArrayList<>(List.of(
+                String.format(Locale.ROOT, "Java: %s", System.getProperty("java.version")),
+                String.format(Locale.ROOT, "CPU: %s", GLX._getCpuInfo()),
+                String.format(
+                        Locale.ROOT, "Display: %dx%d (%s)", Minecraft.getInstance().getWindow().getWidth(), Minecraft.getInstance().getWindow().getHeight(), gpuDevice.getVendor()
+                ),
+                gpuDevice.getRenderer(),
+                String.format(Locale.ROOT, "%s %s", gpuDevice.getBackendName(), gpuDevice.getVersion()),
+                String.format(Locale.ROOT, "VulkanMod %s", Initializer.getVersion())
+        ));
+        String gpuPassSummary = GpuPassProfiler.getF3Summary();
+        if (gpuPassSummary != null) {
+            lines.add(gpuPassSummary);
+        }
+        debugScreenDisplayer.addToGroup(GROUP, lines);
 
         ci.cancel();
     }

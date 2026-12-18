@@ -1,0 +1,27 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler3D uVolume;
+
+layout(std430, binding = 1) readonly buffer Step1Params {
+    vec4 tint;
+    ivec4 dims;
+} uParams;
+
+layout(binding = 2, rgba8) uniform writeonly image2D uOutAlbedo;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= uParams.dims.x || gid.y >= uParams.dims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(uParams.dims.xy);
+    float zSlice = fract(float(uParams.dims.z) * 0.005);
+    vec4 voxel = texture(uVolume, vec3(uv, zSlice));
+
+    vec3 grad = vec3(uv.x, uv.y, 0.5 + 0.5 * sin(float(uParams.dims.z) * 0.05));
+    vec3 color = mix(grad, voxel.rgb * uParams.tint.rgb, 0.5);
+    imageStore(uOutAlbedo, gid, vec4(color, 1.0));
+}

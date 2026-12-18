@@ -3,6 +3,7 @@ package net.vulkanmod.render.vertex;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.vertex.format.I32_SNorm;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.system.MemoryUtil;
 
@@ -23,6 +24,7 @@ public class TerrainBufferBuilder implements VertexConsumer {
 	private long elementPtr;
 
     private VertexBuilder vertexBuilder;
+    private int materialAttr = HybridConfig.MAT_SOLID;
 
     public TerrainBufferBuilder(int size, int vertexSize, VertexBuilder vertexBuilder) {
         this.bufferPtr = ALLOCATOR.malloc(size);
@@ -58,9 +60,17 @@ public class TerrainBufferBuilder implements VertexConsumer {
         ++this.vertices;
     }
 
+    public void setMaterialAttr(int materialAttr) {
+        this.materialAttr = materialAttr;
+    }
+
+    public int getMaterialAttr() {
+        return this.materialAttr;
+    }
+
     public void vertex(float x, float y, float z, int color, float u, float v, int light, int packedNormal) {
         final long ptr = this.bufferPtr + this.nextElementByte;
-        this.vertexBuilder.vertex(ptr, x, y, z, color, u, v, light, packedNormal);
+        this.vertexBuilder.vertex(ptr, x, y, z, color, u, v, light, packedNormal, this.materialAttr);
         this.endVertex();
     }
 

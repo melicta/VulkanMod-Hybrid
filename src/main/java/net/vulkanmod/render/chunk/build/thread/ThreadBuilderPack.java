@@ -20,8 +20,14 @@ public class ThreadBuilderPack {
             int size = TerrainRenderType.getLayer(renderType)
                                         .bufferSize() / DefaultVertexFormat.BLOCK.getVertexSize();
 
-            boolean compressedFormat = PipelineManager.terrainVertexFormat == CustomVertexFormat.COMPRESSED_TERRAIN;
-            VertexBuilder vertexBuilder = compressedFormat ? new VertexBuilder.CompressedVertexBuilder() : new VertexBuilder.DefaultVertexBuilder();
+            VertexBuilder vertexBuilder;
+            if (PipelineManager.terrainVertexFormat == CustomVertexFormat.COMPRESSED_TERRAIN_HYBRID) {
+                vertexBuilder = new VertexBuilder.HybridCompressedVertexBuilder();
+            } else if (PipelineManager.terrainVertexFormat == CustomVertexFormat.COMPRESSED_TERRAIN) {
+                vertexBuilder = new VertexBuilder.CompressedVertexBuilder();
+            } else {
+                vertexBuilder = new VertexBuilder.DefaultVertexBuilder();
+            }
             return new TerrainBuilder(size, vertexBuilder);
         };
     }

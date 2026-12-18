@@ -1,0 +1,132 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler2D gAlbedo;
+layout (binding = 3) uniform sampler2D gNormalMat;
+layout (binding = 4) uniform sampler2D gEmissive;
+layout (binding = 5) uniform sampler2D sunIrradiance;
+layout (binding = 6) uniform sampler2D denoisedIrradiance;
+layout (binding = 7) uniform sampler2D specularIrradiance;
+layout (binding = 8) uniform sampler2D cloudHalf;
+layout (binding = 9) uniform sampler3D froxelAccum;
+
+layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
+
+vec3 reconstructCamRelPos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 worldH = params.invCurrMVP * clip;
+    return worldH.xyz / worldH.w;
+}
+
+vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    float rawElev = params.sunDirAndElev.w;
+    float dayFactor = clamp((rawElev + 0.08) * 2.5, 0.0, 1.0);
+
+    vec3 horizon = mix(vec3(0.03, 0.045, 0.11), vec3(0.55, 0.72, 0.94), dayFactor);
+    vec3 zenith = mix(vec3(0.012, 0.02, 0.065), vec3(0.18, 0.42, 0.88), dayFactor);
+    float upMask = clamp(rayDir.y, 0.0, 1.0);
+    vec3 procSky = mix(horizon, zenith, pow(upMask, 0.58));
+
+    // Blend subtle sunset warm horizon band when sun is near horizon
+    float twilight = clamp(1.0 - abs(rawElev) * 4.0, 0.0, 1.0);
+    float sunAlign = max(dot(rayDir, sunDir), 0.0);
+    procSky += vec3(0.85, 0.38, 0.14) * (twilight * pow(sunAlign, 4.0) * pow(1.0 - upMask, 2.5) * 0.65);
+
+    // Sun Mie glow & solar disc
+    if (rawElev > -0.05) {
+        float sunGlow = pow(sunAlign, 48.0) * 0.45 + pow(sunAlign, 512.0) * 14.0;
+        procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunGlow * 0.35);
+    }
+
+    // Preserve vanilla sky features (stars/sun/moon) above the horizon without painting a flat horizon band
+    if (albedoSample.a > 0.001) {
+        vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+        float skyVanillaMask = smoothstep(0.05, 0.22, rayDir.y);
+        procSky = mix(procSky, vanillaLin, 0.25 * skyVanillaMask);
+    }
+    return procSky;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    if (px.x >= renderSize.x || px.y >= renderSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
+    float depth = texelFetch(gDepth, px, 0).r;
+    vec4 albedoSample = texelFetch(gAlbedo, px, 0);
+
+    float nearD = params.cameraDeltaAndNear.w;
+    float farD = params.fogParams.x;
+
+    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+
+    vec3 hdr;
+    float fogSliceW;
+    float worldDist = 0.0;
+    float extraDist = 0.0;
+    bool isSky = (depth >= 0.999999);
+
+    if (isSky) {
+        hdr = evalAtmosphericSky(rayDir, albedoSample);
+        vec4 cloud = texture(cloudHalf, uv);
+        hdr = hdr * cloud.a + cloud.rgb;
+        fogSliceW = 1.0;
+    } else {
+        vec4 nm = texelFetch(gNormalMat, px, 0);
+        uint matId = uint(floor(nm.a + 0.001));
+        vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+
+        if (matId == 0u) {
+            hdr = albedoLinear;
+        } else {
+            vec3 sun = texelFetch(sunIrradiance, px, 0).rgb;
+            vec3 denoised = texelFetch(denoisedIrradiance, px, 0).rgb;
+            vec3 specular = texelFetch(specularIrradiance, px, 0).rgb;
+            vec3 emissive = texelFetch(gEmissive, px, 0).rgb;
+            hdr = albedoLinear * (sun + denoised + vec3(0.005)) + specular + emissive;
+        }
+
+        vec3 camRelPos = reconstructCamRelPos(uv, depth);
+        worldDist = length(camRelPos);
+        fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
+        extraDist = max(worldDist - farD, 0.0);
+    }
+
+    vec4 fog = texture(froxelAccum, vec3(uv, fogSliceW));
+    hdr = hdr * fog.a + fog.rgb;
+
+    // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
+    if (!isSky && worldDist > 210.0) {
+        vec4 skyFog = texture(froxelAccum, vec3(uv, 1.0));
+        vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
+        vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
+        float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
+        hdr = mix(horizonHaze, hdr, tailTrans);
+    }
+
+    imageStore(outHdrColor, px, vec4(hdr, 1.0));
+}

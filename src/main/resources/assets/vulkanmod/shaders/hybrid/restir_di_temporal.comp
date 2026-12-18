@@ -1,0 +1,228 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0, std430) readonly buffer DirectLightParams {
+    mat4 invCurrMVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 cameraDeltaAndLightCnt;
+    vec4 voxelCamOffset;
+    vec4 lightGridCamOffset;
+    ivec4 voxelOriginMod;
+    ivec4 lightGridOriginCell;
+    ivec4 renderSize;
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform sampler2D gDepth;
+layout (binding = 4) uniform sampler2D gNormalMat;
+layout (binding = 5) uniform sampler2D gMotion;
+layout (binding = 6) uniform sampler2D prevDistHistory;
+layout (binding = 7) uniform sampler2D prevNormalHistory;
+layout (binding = 8) uniform sampler2D resStatePrev;
+layout (binding = 9) uniform sampler2D resStatsPrev;
+
+layout (binding = 10, rgba32f) uniform writeonly image2D outResStateTmp;
+layout (binding = 11, rgba32f) uniform writeonly image2D outResStatsTmp;
+
+uint hashUint(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float nextRand(inout uint rng) {
+    rng = hashUint(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 reconstructCamRelPos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 worldH = params.invCurrMVP * clip;
+    return worldH.xyz / worldH.w;
+}
+
+float evalTargetPDF(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 lightColor, float power, float radius) {
+    vec3 toLight = lightPosCamRel - surfPos;
+    float dist2 = dot(toLight, toLight);
+    if (dist2 > radius * radius) {
+        return 0.0;
+    }
+    float dist = sqrt(max(dist2, 1e-4));
+    vec3 L = toLight / dist;
+
+    float ndotl = (matId == 2u || matId == 5u) ? max(abs(dot(N, L)), 0.30) : max(dot(N, L), 0.0);
+    if (ndotl <= 0.0) {
+        return 0.0;
+    }
+
+    float rRatio = dist / max(radius, 1.0);
+    float r4 = rRatio * rRatio * rRatio * rRatio;
+    float window = clamp(1.0 - r4, 0.0, 1.0);
+    window *= window;
+
+    float atten = (power * 0.25) / (dist2 + 0.65) * window;
+    float lum = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 0.05);
+    return lum * atten * ndotl;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = params.renderSize.xy;
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    float depth = texelFetch(gDepth, px, 0).r;
+    if (depth >= 0.999999) {
+        imageStore(outResStateTmp, px, vec4(0.0));
+        imageStore(outResStatsTmp, px, vec4(0.0));
+        return;
+    }
+
+    vec4 nm = texelFetch(gNormalMat, px, 0);
+    vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
+    uint matId = uint(floor(nm.a + 0.001));
+    float skyLight = fract(nm.a) * (16.0 / 15.0);
+
+    vec3 camRelPos = reconstructCamRelPos(uv, depth);
+    float sunElev = params.sunDirAndElev.w;
+    bool brightDaySurface = (sunElev > 0.15 && skyLight > 0.60);
+    float maxLightRange = brightDaySurface ? 18.0 : 48.0;
+
+    // Look up LightGrid cell for camRelPos.
+    vec3 posGridLocal = camRelPos + params.lightGridCamOffset.xyz;
+    ivec3 relCell = clamp(ivec3(floor(posGridLocal * 0.5)), ivec3(0), ivec3(63, 31, 63));
+    ivec3 originCell = params.lightGridOriginCell.xyz;
+    ivec3 toroidalCell = ivec3(
+        (originCell.x + relCell.x) & 63,
+        (originCell.y + relCell.y) & 31,
+        (originCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 8u;
+    uint cellLightCount = min(cells[cellBase], 7u);
+    int totalLights = int(params.cameraDeltaAndLightCnt.w);
+
+    uint rng = hashUint(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ uint(params.voxelOriginMod.w) * 26699u ^ 0x9e3779b9u);
+
+    // Reservoir state
+    vec3 selPosCamRel = vec3(0.0);
+    float selPower = 0.0;
+    vec3 selColor = vec3(0.0);
+    float selTargetPdf = 0.0;
+    float wSum = 0.0;
+    float M = 0.0;
+
+    vec3 gridOriginToCam = params.lightGridCamOffset.xyz;
+
+    if (cellLightCount > 0u && totalLights > 0) {
+        if (cellLightCount <= 4u) {
+            // Exact stream over all cell lights -> zero candidate variance.
+            for (uint k = 0u; k < cellLightCount; ++k) {
+                uint lightIdx = cells[cellBase + 1u + k];
+                if (int(lightIdx) >= totalLights) {
+                    continue;
+                }
+                EmissiveLight l = lights[lightIdx];
+                vec3 lPosCamRel = l.posAndRadius.xyz - gridOriginToCam;
+                float radius = min(l.posAndRadius.w, maxLightRange);
+                float pHat = evalTargetPDF(camRelPos, N, matId, lPosCamRel, l.colorAndPower.rgb, l.colorAndPower.w, radius);
+                wSum += pHat;
+                if (pHat > 0.0 && nextRand(rng) * wSum < pHat) {
+                    selPosCamRel = lPosCamRel;
+                    selPower = l.colorAndPower.w;
+                    selColor = l.colorAndPower.rgb;
+                    selTargetPdf = pHat;
+                }
+            }
+            M = 1.0;
+        } else {
+            // Draw 4 uniform candidates from the 5..7 lights in this cell.
+            for (uint c = 0u; c < 4u; ++c) {
+                uint pick = min(uint(nextRand(rng) * float(cellLightCount)), cellLightCount - 1u);
+                uint lightIdx = cells[cellBase + 1u + pick];
+                if (int(lightIdx) >= totalLights) {
+                    continue;
+                }
+                EmissiveLight l = lights[lightIdx];
+                vec3 lPosCamRel = l.posAndRadius.xyz - gridOriginToCam;
+                float radius = min(l.posAndRadius.w, maxLightRange);
+                float pHat = evalTargetPDF(camRelPos, N, matId, lPosCamRel, l.colorAndPower.rgb, l.colorAndPower.w, radius);
+                float w = pHat * float(cellLightCount);
+                wSum += w;
+                M += 1.0;
+                if (w > 0.0 && nextRand(rng) * wSum < w) {
+                    selPosCamRel = lPosCamRel;
+                    selPower = l.colorAndPower.w;
+                    selColor = l.colorAndPower.rgb;
+                    selTargetPdf = pHat;
+                }
+            }
+        }
+    }
+
+    // Temporal ReSTIR reuse
+    if (params.lightGridOriginCell.w != 0) {
+        vec2 motion = texelFetch(gMotion, px, 0).xy;
+        vec2 prevUV = uv - motion;
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+            ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
+            float prevDist = texelFetch(prevDistHistory, prevPx, 0).r;
+            vec4 prevNm = texelFetch(prevNormalHistory, prevPx, 0);
+            vec3 prevN = length(prevNm.rgb) > 0.001 ? normalize(prevNm.rgb) : vec3(0.0);
+
+            float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
+            float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
+
+            if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80) {
+                vec4 pState = texelFetch(resStatePrev, prevPx, 0);
+                vec4 pStats = texelFetch(resStatsPrev, prevPx, 0);
+                vec2 pPowerM = unpackHalf2x16(floatBitsToUint(pState.w));
+                float prevPower = pPowerM.x;
+                float prevM = min(pPowerM.y, 16.0);
+                float prevW = pStats.w;
+
+                if (prevM > 0.0 && prevW > 0.0 && prevPower > 0.0) {
+                    vec3 prevLightCamRel = pState.xyz - params.cameraDeltaAndLightCnt.xyz;
+                    float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
+                    float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pStats.rgb, prevPower, prevRadius);
+                    float wTemporal = pHatPrev * prevW * prevM;
+                    wSum += wTemporal;
+                    M += prevM;
+                    if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
+                        selPosCamRel = prevLightCamRel;
+                        selPower = prevPower;
+                        selColor = pStats.rgb;
+                        selTargetPdf = pHatPrev;
+                    }
+                }
+            }
+        }
+    }
+
+    float W = (selTargetPdf > 1e-6 && M > 0.0) ? (wSum / (M * selTargetPdf)) : 0.0;
+    W = min(W, 32.0);
+    float packedPowerM = uintBitsToFloat(packHalf2x16(vec2(selPower, min(M, 32.0))));
+
+    imageStore(outResStateTmp, px, vec4(selPosCamRel, packedPowerM));
+    imageStore(outResStatsTmp, px, vec4(selColor, W));
+}

@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.shader;
 
+import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.framebuffer.RenderPass;
 import org.lwjgl.opengl.GL11;
@@ -15,7 +16,7 @@ public class PipelineState {
 
     public static PipelineState.BlendInfo blendInfo = PipelineState.defaultBlendInfo();
 
-    public static final PipelineState DEFAULT = new PipelineState(getAssemblyRasterState(), getBlendState(), getDepthState(), getLogicOpState(), VRenderSystem.getColorMask(), null);
+    public static final PipelineState DEFAULT = new PipelineState(getAssemblyRasterState(), getBlendState(), getDepthState(), getLogicOpState(), VRenderSystem.getColorMask(), null, 0);
 
     public static PipelineState currentState = DEFAULT;
 
@@ -25,11 +26,13 @@ public class PipelineState {
         int currentColorMask = VRenderSystem.getColorMask();
         int depthState = getDepthState();
         int logicOp = getLogicOpState();
+        Renderer renderer = Renderer.getInstance();
+        int targetSignature = renderer != null ? renderer.getActiveTargetSignature() : 0;
 
-        if (currentState.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass))
+        if (currentState.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass, targetSignature))
             return currentState;
         else
-            return currentState = new PipelineState(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass);
+            return currentState = new PipelineState(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass, targetSignature);
     }
 
     public static int getBlendState() {
@@ -62,6 +65,7 @@ public class PipelineState {
     }
 
     final RenderPass renderPass;
+    final int targetSignature;
 
     int assemblyRasterState;
     int blendState_i;
@@ -71,7 +75,13 @@ public class PipelineState {
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass) {
+        this(assemblyRasterState, blendState, depthState, logicOp, colorMask, renderPass, 0);
+    }
+
+    public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
+                         RenderPass renderPass, int targetSignature) {
         this.renderPass = renderPass;
+        this.targetSignature = targetSignature;
 
         this.assemblyRasterState = assemblyRasterState;
         this.blendState_i = blendState;
@@ -81,9 +91,9 @@ public class PipelineState {
     }
 
     private boolean checkEquals(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
-                                RenderPass renderPass) {
+                                RenderPass renderPass, int targetSignature) {
         return (blendState == this.blendState_i) && (depthState == this.depthState_i)
-               && renderPass == this.renderPass && logicOp == this.logicOp_i
+               && renderPass == this.renderPass && this.targetSignature == targetSignature && logicOp == this.logicOp_i
                && (assemblyRasterState == this.assemblyRasterState)
                && colorMask == this.colorMask_i;
     }
@@ -97,14 +107,14 @@ public class PipelineState {
 
         PipelineState that = (PipelineState) o;
         return (blendState_i == that.blendState_i) && (depthState_i == that.depthState_i)
-               && this.renderPass == that.renderPass && logicOp_i == that.logicOp_i
+               && this.renderPass == that.renderPass && this.targetSignature == that.targetSignature && logicOp_i == that.logicOp_i
                && this.assemblyRasterState == that.assemblyRasterState
                && this.colorMask_i == that.colorMask_i;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(blendState_i, depthState_i, logicOp_i, assemblyRasterState, colorMask_i, renderPass);
+        return Objects.hash(blendState_i, depthState_i, logicOp_i, assemblyRasterState, colorMask_i, renderPass, targetSignature);
     }
 
     public static BlendInfo defaultBlendInfo() {

@@ -1,0 +1,479 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0, std430) readonly buffer GiParams {
+    mat4 invCurrMVP;
+    mat4 currJitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 voxelCamOffset;
+    vec4 lightGridCamOffset;
+    vec4 worldPhase;
+    ivec4 voxelOriginMod;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 originSecDelta;
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform sampler2D gDepth;
+layout (binding = 4) uniform sampler2D gNormalMat;
+layout (binding = 5) uniform sampler2D gAlbedo;
+layout (binding = 6) uniform sampler2D gEmissive;
+layout (binding = 7) uniform sampler2D directIrradiance;
+layout (binding = 8) uniform sampler2D shadowMap;
+layout (binding = 9) uniform usampler3D voxelOccupancy;
+layout (binding = 10) uniform sampler3D voxelAlbedoEmit;
+layout (binding = 11) uniform usampler3D voxelSupermask;
+layout (binding = 12) uniform sampler3D inIrc;
+
+layout (binding = 13, rgba16f) uniform writeonly image2D outGiDiffuseHalf;
+
+const float SST_STEPS[6] = float[](0.12, 0.26, 0.46, 0.72, 1.05, 1.45);
+
+uint hashUint(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float nextRand(inout uint rng) {
+    rng = hashUint(rng);
+    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 reconstructCamRelPos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 worldH = params.invCurrMVP * clip;
+    return worldH.xyz / worldH.w;
+}
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b) {
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bx = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bx, -s * n.x);
+    b = vec3(bx, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, float u1, float u2) {
+    float r = sqrt(u1);
+    float phi = 6.2831853 * u2;
+    vec3 t, b;
+    buildOrthonormalBasis(n, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal, float skyLight) {
+    float sunElev = params.sunDirAndElev.w;
+    if (sunElev <= -0.05) {
+        return 0.0;
+    }
+    vec4 sc = params.shadowVP * vec4(camRelPos + hitNormal * 0.14, 1.0);
+    vec3 ndc = sc.xyz / sc.w;
+    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(lessThan(suv, vec2(0.0))) || any(greaterThan(suv, vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) {
+        return smoothstep(0.15, 0.70, skyLight);
+    }
+    float mapDepth = texture(shadowMap, suv).r;
+    if (mapDepth >= 0.9999 && skyLight < 0.15) {
+        return smoothstep(0.05, 0.45, skyLight);
+    }
+    return ((ndc.z - 0.0022) <= mapDepth) ? 1.0 : 0.0;
+}
+
+vec3 bounceReflectance(vec3 albedo) {
+    float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+    vec3 neutralTint = mix(albedo, vec3(luma), 0.30);
+    return clamp(neutralTint * 0.96 + vec3(0.025), vec3(0.04), vec3(0.78));
+}
+
+bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT, out vec3 hitN) {
+    vec3 bmin = vec3(vCoord) + vec3(
+        float(occ & 0xFu),
+        float((occ >> 4u) & 0xFu),
+        float((occ >> 8u) & 0xFu)
+    ) * (1.0 / 16.0);
+    vec3 bmax = vec3(vCoord) + vec3(
+        float(((occ >> 12u) & 0xFu) + 1u),
+        float(((occ >> 16u) & 0xFu) + 1u),
+        float(((occ >> 20u) & 0xFu) + 1u)
+    ) * (1.0 / 16.0);
+
+    vec3 t0 = (bmin - p) * invDir;
+    vec3 t1 = (bmax - p) * invDir;
+    vec3 tSmall = min(t0, t1);
+    vec3 tBig = max(t0, t1);
+    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
+    float tExit = min(tBig.x, min(tBig.y, tBig.z));
+    if (tExit < max(tEnter, 0.0)) {
+        return false;
+    }
+    hitT = max(tEnter, 0.0);
+    if (tEnter <= 0.0) {
+        hitN = vec3(0.0, 1.0, 0.0);
+    } else if (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) {
+        hitN = vec3(invDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+    } else if (tSmall.y >= tSmall.z) {
+        hitN = vec3(0.0, invDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
+    } else {
+        hitN = vec3(0.0, 0.0, invDir.z >= 0.0 ? -1.0 : 1.0);
+    }
+    return true;
+}
+
+vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
+    // Solid voxels store vec4(0.0) in inIrc and air voxels store vec4(rad, 1.0),
+    // so hardware trilinear filtering + alpha normalization discards solid corners in 1 fetch.
+    vec3 clamped = clamp(sampleWin, vec3(0.5), vec3(127.5));
+    vec3 ircUV = (clamped + vec3(originMod)) / 128.0;
+    vec4 ircVal = texture(inIrc, ircUV);
+    return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
+}
+
+float traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
+    vec3 delta = lightPosWin - startWin;
+    float totalDist = length(delta);
+    if (totalDist <= 0.25) {
+        return 1.0;
+    }
+    vec3 rayDir = delta / totalDist;
+    float targetDist = totalDist - 0.10;
+    ivec3 targetVoxel = ivec3(floor(lightPosWin));
+
+    vec3 p = startWin + rayDir * 0.04;
+    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    ivec3 brickOriginMod = originMod >> 2;
+
+    float t = 0.0;
+    float transmittance = 1.0;
+    for (int iter = 0; iter < 18; ++iter) {
+        if (t >= targetDist) {
+            break;
+        }
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            break;
+        }
+        ivec3 vCoord = ivec3(floor(p));
+        if (vCoord == targetVoxel) {
+            return transmittance;
+        }
+        ivec3 bCoord = vCoord >> 2;
+        uint brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        if ((brickMask & 1u) == 0u) {
+            vec3 tMax = ((vec3(bCoord) + dirStep) * 4.0 - p) * invDir;
+            float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+            p += rayDir * dt;
+            t += dt;
+            continue;
+        }
+        if (vCoord != startVoxel) {
+            ivec3 texCoord = (vCoord + originMod) & 127;
+            uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+            if (occ != 0u) {
+                uint vtype = occ >> 28u;
+                if (vtype == 2u) {
+                    transmittance *= 0.45;
+                    if (transmittance < 0.05) {
+                        return 0.0;
+                    }
+                } else if (vtype == 5u) {
+                    float subT;
+                    vec3 subN;
+                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN) && (t + subT < targetDist)) {
+                        return 0.0;
+                    }
+                } else if (vtype != 3u && vtype != 6u) {
+                    return 0.0;
+                }
+            }
+        }
+        vec3 tMax = (vec3(vCoord) + dirStep - p) * invDir;
+        float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+        p += rayDir * dt;
+        t += dt;
+    }
+    return transmittance;
+}
+
+vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint rng) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    vec3 posGridLocal = winPos - params.voxelCamOffset.xyz + params.lightGridCamOffset.xyz;
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 toroidalCell = ivec3(
+        (params.lightGridOriginCell.x + relCell.x) & 63,
+        (params.lightGridOriginCell.y + relCell.y) & 31,
+        (params.lightGridOriginCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 8u;
+    uint count = min(cells[cellBase], 7u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+
+    vec3 selRad = vec3(0.0);
+    vec3 selPosWin = vec3(0.0);
+    float selW = 0.0;
+    float wSum = 0.0;
+    uint checks = min(count, 4u);
+    for (uint i = 0u; i < checks; ++i) {
+        uint lightIdx = cells[cellBase + 1u + i];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - camRelPos;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) {
+            continue;
+        }
+        float dist = sqrt(max(dist2, 0.25));
+        vec3 L = toL / dist;
+        float ndotl = max(dot(hitNormal, L), 0.0);
+        if (ndotl <= 0.0) {
+            continue;
+        }
+        float rRatio = dist / max(radius, 1.0);
+        float r4 = rRatio * rRatio * rRatio * rRatio;
+        float window = clamp(1.0 - r4, 0.0, 1.0);
+        window *= window;
+        float atten = window / max(dist2, 0.5);
+        vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.75 * ndotl * atten);
+        float w = max(dot(contrib, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        wSum += w;
+        if (nextRand(rng) * wSum < w) {
+            selRad = contrib;
+            selPosWin = lPosCamRel + params.voxelCamOffset.xyz;
+            selW = w;
+        }
+    }
+    if (selW <= 0.0 || wSum <= 0.02) {
+        return vec3(0.0);
+    }
+    ivec3 startVoxel = ivec3(floor(winPos - hitNormal * 0.02));
+    float vis = traceWinVisibility(winPos + hitNormal * 0.08, startVoxel, selPosWin);
+    return selRad * ((wSum / selW) * vis);
+}
+
+vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
+    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+    vec3 horizon = mix(vec3(0.025, 0.04, 0.09), vec3(0.45, 0.58, 0.78), dayFactor);
+    vec3 zenith = mix(vec3(0.012, 0.02, 0.06), vec3(0.24, 0.42, 0.74), dayFactor);
+    vec3 sky = mix(horizon, zenith, clamp(rayDir.y * 0.8 + 0.2, 0.0, 1.0));
+    bool exitedTopOrOpenSky = (p.y >= 127.5) || (exitedBox && rayDir.y > 0.08);
+    if (exitedTopOrOpenSky) {
+        return sky;
+    }
+    vec3 caveFloor = vec3(0.006, 0.008, 0.012);
+    return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
+}
+
+vec3 traceDiffuseRay(
+        vec3 camRelPos, vec3 N, uint matId, float skyLight,
+        ivec2 renderSize, int frameCounter,
+        float u1, float u2, float subPick, inout uint rng
+) {
+    vec3 rayOrigin = camRelPos + N * 0.06;
+    vec3 rayDir = sampleCosineHemisphere(N, u1, u2);
+    if ((matId == 2u || matId == 5u) && subPick < 0.14) {
+        rayDir = sampleCosineHemisphere(-N, u1, u2);
+        rayOrigin = camRelPos - N * 0.06;
+    }
+
+    // 1. 6-step Screen-Space Tracing (SST) for tight corner AO and near bounce bleeding
+    for (int s = 0; s < 6; ++s) {
+        float t = SST_STEPS[s];
+        vec3 sp = rayOrigin + rayDir * t;
+        vec4 clip = params.currJitteredVP * vec4(sp, 1.0);
+        if (clip.w <= 0.001) {
+            break;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(lessThan(sUV, vec2(0.0))) || any(greaterThan(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            break;
+        }
+
+        ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+        float sDepth = texelFetch(gDepth, sPx, 0).r;
+        if (sDepth >= 0.999999) {
+            continue;
+        }
+        if (ndc.z > sDepth) {
+            vec3 hitPos = reconstructCamRelPos((vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
+            float thickness = length(sp) - length(hitPos);
+            if (thickness > 0.01 && thickness < 0.65) {
+                vec3 hitAlbedo = pow(max(texelFetch(gAlbedo, sPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                vec3 hitDirect = texelFetch(directIrradiance, sPx, 0).rgb;
+                vec3 hitEmit = texelFetch(gEmissive, sPx, 0).rgb;
+                vec3 hitWin = clamp(hitPos + params.voxelCamOffset.xyz - rayDir * 0.15, vec3(0.5), vec3(127.5));
+                vec3 hitIrc = sampleIrcAirOnly(hitWin, params.voxelOriginMod.xyz) * 0.95;
+                return bounceReflectance(hitAlbedo) * (hitDirect * 1.15 + hitIrc) + hitEmit;
+            }
+        }
+    }
+
+    // 2. 64-step Hierarchical Voxel DDA (voxelSupermask + voxelOccupancy + IRC)
+    // Start immediately from 0.06 (NOT lastSstT=1.45) so adjacent walls 0.1..1.45m away are never skipped!
+    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    ivec3 brickOriginMod = originMod >> 2;
+    ivec3 startVoxel = ivec3(floor(camRelPos - N * 0.02 + params.voxelCamOffset.xyz));
+
+    vec3 p = rayOrigin + params.voxelCamOffset.xyz + rayDir * 0.06;
+    vec3 hitNormal = -rayDir;
+    bool exitedBox = false;
+
+    for (int iter = 0; iter < 64; ++iter) {
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            exitedBox = true;
+            break;
+        }
+
+        ivec3 vCoord = ivec3(floor(p));
+        ivec3 bCoord = vCoord >> 2;
+        ivec3 brickTex = (bCoord + brickOriginMod) & 31;
+        uint brickMask = texelFetch(voxelSupermask, brickTex, 0).r;
+
+        if ((brickMask & 1u) == 0u) {
+            vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
+            vec3 tMax = (nextBrick - p) * invDir;
+            float dt = min(tMax.x, min(tMax.y, tMax.z));
+            if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+                hitNormal = vec3(-sign(rayDir.x), 0.0, 0.0);
+            } else if (tMax.y <= tMax.z) {
+                hitNormal = vec3(0.0, -sign(rayDir.y), 0.0);
+            } else {
+                hitNormal = vec3(0.0, 0.0, -sign(rayDir.z));
+            }
+            p += rayDir * (max(dt, 0.001) + 1e-3);
+            continue;
+        }
+
+        ivec3 texCoord = (vCoord + originMod) & 127;
+        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+        if (occ != 0u && vCoord != startVoxel) {
+            uint vType = (occ >> 28u) & 0xFu;
+            if (vType != 3u) {
+                vec3 hitP = p;
+                vec3 surfN = hitNormal;
+                bool subHit = true;
+                if (vType == 5u || vType == 6u) {
+                    float subT;
+                    vec3 subN;
+                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN);
+                    if (subHit) {
+                        hitP = p + rayDir * subT;
+                        surfN = subN;
+                    }
+                }
+                if (subHit) {
+                    vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
+                    vec3 hitCamRel = hitP - params.voxelCamOffset.xyz;
+
+                    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                    float ndotl = (vType == 2u)
+                        ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                        : max(dot(surfN, sunDir), 0.0);
+                    float vis = (ndotl > 0.0) ? evalSunShadowFast(hitCamRel, surfN, skyLight) : 0.0;
+                    vec3 directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+
+                    vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, hitCamRel, rng);
+
+                    vec3 sampleWin = clamp(hitP + surfN * 0.65, vec3(0.5), vec3(127.5));
+                    vec3 ircBounce = sampleIrcAirOnly(sampleWin, originMod) * 0.95;
+
+                    vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+                    return bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow;
+                }
+            }
+        }
+
+        vec3 nextVoxel = vec3(vCoord) + dirStep;
+        vec3 tMax = (nextVoxel - p) * invDir;
+        float dt = min(tMax.x, min(tMax.y, tMax.z));
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            hitNormal = vec3(-sign(rayDir.x), 0.0, 0.0);
+        } else if (tMax.y <= tMax.z) {
+            hitNormal = vec3(0.0, -sign(rayDir.y), 0.0);
+        } else {
+            hitNormal = vec3(0.0, 0.0, -sign(rayDir.z));
+        }
+        p += rayDir * (max(dt, 0.001) + 1e-3);
+    }
+
+    return computeSkyGi(rayDir, p, exitedBox, skyLight);
+}
+
+void main() {
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = params.renderAndGiSize.zw;
+    if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
+        return;
+    }
+
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    int frameCounter = params.voxelOriginMod.w;
+    ivec2 fullPx = clamp(giPx * 2, ivec2(0), renderSize - 1);
+
+    float depth = texelFetch(gDepth, fullPx, 0).r;
+    if (depth >= 0.999999) {
+        imageStore(outGiDiffuseHalf, giPx, vec4(0.0));
+        return;
+    }
+
+    vec4 nm = texelFetch(gNormalMat, fullPx, 0);
+    vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
+    uint matId = uint(floor(nm.a + 0.001));
+    float skyLight = fract(nm.a) * (16.0 / 15.0);
+
+    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec3 camRelPos = reconstructCamRelPos(fullUV, depth);
+
+    uint rng = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ uint(frameCounter) * 14293u ^ 0x9e3779b9u);
+    int phase = frameCounter & 31;
+    float spatialHash1 = fract(52.9829189 * fract(dot(vec2(giPx), vec2(0.06711056, 0.00583715))));
+    float spatialHash2 = fract(37.719 * fract(dot(vec2(giPx), vec2(0.09371, 0.02113))));
+    float u1_0 = fract(spatialHash1 + fract(float(phase) * 0.7548776662) * 0.5);
+    float u2_0 = fract(spatialHash2 + fract(float(phase) * 0.5698402910));
+    float u1_1 = fract(u1_0 + 0.5);
+    float u2_1 = fract(u2_0 + 0.3819660113);
+
+    // 2 stratified QMC cosine hemisphere rays per half-res GI pixel (32-frame R2 + spatial blue-noise cycle)
+    vec3 r0 = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1_0, u2_0, nextRand(rng), rng);
+    vec3 r1 = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1_1, u2_1, nextRand(rng), rng);
+
+    vec3 avgRad = 0.5 * (r0 + r1);
+    float maxComp = max(avgRad.r, max(avgRad.g, avgRad.b));
+    avgRad = avgRad / (1.0 + maxComp * 0.08);
+    imageStore(outGiDiffuseHalf, giPx, vec4(min(avgRad, vec3(10.0)), 1.0));
+}

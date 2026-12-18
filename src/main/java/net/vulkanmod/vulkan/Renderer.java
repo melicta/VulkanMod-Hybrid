@@ -14,8 +14,11 @@ import net.vulkanmod.render.profiling.Profiler;
 import net.vulkanmod.render.texture.ImageUploadHelper;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.framebuffer.RenderPass;
 import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.pass.DefaultMainPass;
 import net.vulkanmod.vulkan.pass.MainPass;
@@ -102,6 +105,14 @@ public class Renderer {
     int recursion = 0;
 
     MainPass mainPass;
+    private final GpuPassProfiler gpuPassProfiler = new GpuPassProfiler();
+    private final HybridStep1Test hybridStep1Test = HybridStep1Test.ENABLED ? new HybridStep1Test() : null;
+    private final HybridWorldRenderer hybridWorldRenderer = HybridConfig.ENABLED ? new HybridWorldRenderer() : null;
+
+    private int activeTargetSignature = 0;
+    private MrtGbuffer activeMrtGbuffer;
+    private boolean mrtBound = false;
+    private boolean hybridWorldPassActive = false;
 
     private final List<Runnable> onResizeCallbacks = new ObjectArrayList<>();
 
@@ -128,11 +139,18 @@ public class Renderer {
         drawer.createResources(framesNum);
 
         Uniforms.setupDefaultUniforms();
+        if (HybridConfig.ENABLED) {
+            HybridWorldRenderer.registerUniforms();
+        }
         PipelineManager.init();
+        if (hybridWorldRenderer != null) {
+            hybridWorldRenderer.init();
+        }
         UploadManager.createInstance();
 
         allocateCommandBuffers();
         createSyncObjects();
+        gpuPassProfiler.init(framesNum);
     }
 
     private void allocateCommandBuffers() {
@@ -249,6 +267,7 @@ public class Renderer {
         p.push("Frame_fence");
 
         vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+        gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
         p.pop();
         p.push("Begin_rendering");
@@ -305,6 +324,8 @@ public class Renderer {
         }
 
         recordingCmds = true;
+        gpuPassProfiler.resetFrame(commandBuffer, currentFrame);
+        gpuPassProfiler.beginPass(commandBuffer, currentFrame, GpuPassProfiler.Pass.FRAME_TOTAL);
         mainPass.begin(commandBuffer, stack);
 
         resetDynamicState(commandBuffer);
@@ -322,12 +343,33 @@ public class Renderer {
         Profiler p = Profiler.getMainProfiler();
         p.push("End_rendering");
 
+        if (hybridStep1Test != null) {
+            hybridStep1Test.run(currentCmdBuffer, currentFrame, swapChain);
+        }
+
+        if (hybridWorldRenderer != null) {
+            hybridWorldRenderer.finishTonemapHudProfile();
+        }
+        this.hybridWorldPassActive = false;
+        this.mrtBound = false;
+        this.activeTargetSignature = 0;
+
+        boolean capturingScreenshot = hybridWorldRenderer != null && hybridWorldRenderer.shouldCaptureScreenshot();
+        if (capturingScreenshot) {
+            hybridWorldRenderer.recordScreenshotCopy(currentCmdBuffer, swapChain);
+        }
+        long submittedFence = inFlightFences.get(currentFrame);
+
+        gpuPassProfiler.endPass(currentCmdBuffer, currentFrame, GpuPassProfiler.Pass.FRAME_TOTAL);
         mainPass.end(currentCmdBuffer);
 
         submitUploads();
         waitFences();
 
         submitFrame();
+        if (capturingScreenshot) {
+            hybridWorldRenderer.finalizeScreenshotAndQuitIfRequested(submittedFence, swapChain);
+        }
         recordingCmds = false;
         this.boundRenderPass = null;
         this.boundFramebuffer = null;
@@ -463,6 +505,7 @@ public class Renderer {
             }
 
             vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+            gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
             this.beginMainRenderPass(stack);
         }
@@ -490,10 +533,26 @@ public class Renderer {
     }
 
     public void endRenderPass(VkCommandBuffer commandBuffer) {
-        if (!recordingCmds || this.boundFramebuffer == null)
+        if (!recordingCmds) {
+            return;
+        }
+
+        if (this.mrtBound && this.activeMrtGbuffer != null) {
+            this.activeMrtGbuffer.endDynamicRendering(commandBuffer);
+            this.mrtBound = false;
+            this.activeTargetSignature = 0;
+            this.boundRenderPass = null;
+            this.boundFramebuffer = null;
+            VkGlFramebuffer.resetBoundFramebuffer();
+            return;
+        }
+
+        if (this.boundFramebuffer == null)
             return;
 
-        this.boundRenderPass.endRenderPass(commandBuffer);
+        if (this.boundRenderPass != null) {
+            this.boundRenderPass.endRenderPass(commandBuffer);
+        }
 
         this.boundRenderPass = null;
         this.boundFramebuffer = null;
@@ -508,8 +567,9 @@ public class Renderer {
             recordingCmds = true;
         }
 
-        if (this.boundFramebuffer != framebuffer) {
+        if (this.boundFramebuffer != framebuffer || this.mrtBound) {
             this.endRenderPass(currentCmdBuffer);
+            this.activeTargetSignature = 0;
 
             try (MemoryStack stack = stackPush()) {
                 framebuffer.beginRenderPass(currentCmdBuffer, renderPass, stack);
@@ -523,6 +583,74 @@ public class Renderer {
         }
 
         return true;
+    }
+
+    public void beginMrtRenderPass(MrtGbuffer gbuffer, boolean clear) {
+        if (!recordingCmds) {
+            this.beginFrame();
+            recordingCmds = true;
+        }
+
+        if (this.mrtBound && this.activeMrtGbuffer == gbuffer && !clear) {
+            return;
+        }
+
+        this.endRenderPass(currentCmdBuffer);
+
+        try (MemoryStack stack = stackPush()) {
+            gbuffer.beginDynamicRendering(currentCmdBuffer, stack, clear);
+        }
+
+        this.activeMrtGbuffer = gbuffer;
+        this.mrtBound = true;
+        this.activeTargetSignature = 1;
+        this.boundRenderPass = null;
+        this.boundFramebuffer = gbuffer.asFramebuffer();
+
+        Renderer.setViewportState(0, 0, gbuffer.getWidth(), gbuffer.getHeight());
+        Renderer.setScissor(0, 0, gbuffer.getWidth(), gbuffer.getHeight());
+    }
+
+    public void resumeMrtRenderPass() {
+        if (this.activeMrtGbuffer != null) {
+            beginMrtRenderPass(this.activeMrtGbuffer, false);
+        }
+    }
+
+    public void endMrtPass(VkCommandBuffer commandBuffer) {
+        if (this.mrtBound) {
+            endRenderPass(commandBuffer);
+        }
+        this.hybridWorldPassActive = false;
+        this.activeTargetSignature = 0;
+    }
+
+    public void setActiveTargetSignature(int signature) {
+        this.activeTargetSignature = signature;
+    }
+
+    public int getActiveTargetSignature() {
+        return this.activeTargetSignature;
+    }
+
+    public boolean isMrtBound() {
+        return this.mrtBound;
+    }
+
+    public MrtGbuffer getActiveMrtGbuffer() {
+        return this.activeMrtGbuffer;
+    }
+
+    public boolean isHybridWorldPassActive() {
+        return this.hybridWorldPassActive;
+    }
+
+    public void setHybridWorldPassActive(boolean active) {
+        this.hybridWorldPassActive = active;
+    }
+
+    public HybridWorldRenderer getHybridWorldRenderer() {
+        return this.hybridWorldRenderer;
     }
 
     public void addUsedPipeline(Pipeline pipeline) {
@@ -570,6 +698,7 @@ public class Renderer {
         submitUploads();
         waitFences();
         Vulkan.waitIdle();
+        gpuPassProfiler.invalidateAllFrames();
 
         mainCommandBuffers.forEach(commandBuffer -> vkResetCommandBuffer(commandBuffer, 0));
         recordingCmds = false;
@@ -593,10 +722,20 @@ public class Renderer {
             Pipeline.recreateDescriptorSets(framesNum);
 
             drawer.createResources(framesNum);
+            gpuPassProfiler.recreate(framesNum);
+            if (hybridStep1Test != null) {
+                hybridStep1Test.recreateForFrames();
+            }
+            if (hybridWorldRenderer != null) {
+                hybridWorldRenderer.recreateForFrames(framesNum);
+            }
         }
 
         createSyncObjects();
         this.mainPass.onResize();
+        if (hybridWorldRenderer != null) {
+            hybridWorldRenderer.onResize(swapChain.getWidth(), swapChain.getHeight());
+        }
 
         this.onResizeCallbacks.forEach(Runnable::run);
         ((WindowAccessor) (Object) Minecraft.getInstance().getWindow()).getEventHandler().resizeDisplay();
@@ -606,6 +745,13 @@ public class Renderer {
 
     public void cleanUpResources() {
         WorldRenderer.getInstance().cleanUp();
+        if (hybridStep1Test != null) {
+            hybridStep1Test.cleanUp();
+        }
+        if (hybridWorldRenderer != null) {
+            hybridWorldRenderer.cleanUp();
+        }
+        gpuPassProfiler.cleanUp();
         destroySyncObjects();
 
         drawer.cleanUpResources();
@@ -693,6 +839,10 @@ public class Renderer {
 
     public MainPass getMainPass() {
         return this.mainPass;
+    }
+
+    public GpuPassProfiler getGpuPassProfiler() {
+        return this.gpuPassProfiler;
     }
 
     public SwapChain getSwapChain() {

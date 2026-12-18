@@ -1,0 +1,46 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer TonemapParams {
+    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
+    vec4 exposureParams;        // x = sunElevation, y = instantReset, z = fallbackExposure, w = emaAlpha
+} params;
+
+layout (binding = 1) uniform sampler2D inUpscaledHdr;
+layout (binding = 2, rgba8) uniform writeonly image2D outLdrDisplay;
+layout (binding = 3, std430) readonly buffer ExposureState {
+    vec4 state;
+} exposureIn;
+
+vec3 acesFilmic(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dispSize = params.displayAndRenderSize.xy;
+    if (px.x >= dispSize.x || px.y >= dispSize.y) {
+        return;
+    }
+
+    vec3 hdr = texelFetch(inUpscaledHdr, px, 0).rgb;
+    hdr = vec3(
+        isnan(hdr.r) || isinf(hdr.r) ? 0.0 : clamp(hdr.r, 0.0, 60000.0),
+        isnan(hdr.g) || isinf(hdr.g) ? 0.0 : clamp(hdr.g, 0.0, 60000.0),
+        isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
+    );
+
+    float exposure = (exposureIn.state.z > 0.5)
+            ? clamp(exposureIn.state.x, 0.75, 2.0)
+            : params.exposureParams.z;
+    hdr *= exposure;
+    vec3 ldr = acesFilmic(hdr);
+    vec3 srgb = pow(ldr, vec3(1.0 / 2.2));
+    imageStore(outLdrDisplay, px, vec4(srgb, 1.0));
+}

@@ -6,6 +6,7 @@ import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.BufferSlice;
 import net.vulkanmod.vulkan.memory.buffer.UniformBuffer;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
@@ -32,6 +33,9 @@ public class DescriptorSets {
 
     private final long[] boundUBs;
     private final ImageDescriptor.State[] boundTextures;
+    private final long[] boundSSBOs;
+    private final long[] boundSSBOOffsets;
+    private final long[] boundSSBORanges;
     private final IntBuffer dynamicOffsets;
 
     DescriptorSets(Pipeline pipeline) {
@@ -39,6 +43,9 @@ public class DescriptorSets {
         this.boundTextures = new ImageDescriptor.State[pipeline.imageDescriptors.size()];
         this.dynamicOffsets = MemoryUtil.memAllocInt(pipeline.buffers.size());
         this.boundUBs = new long[pipeline.buffers.size()];
+        this.boundSSBOs = new long[pipeline.storageBuffers.size()];
+        this.boundSSBOOffsets = new long[pipeline.storageBuffers.size()];
+        this.boundSSBORanges = new long[pipeline.storageBuffers.size()];
 
         Arrays.setAll(boundTextures, i -> new ImageDescriptor.State(0, 0));
 
@@ -132,6 +139,23 @@ public class DescriptorSets {
             }
         }
 
+        for (int j = 0; j < pipeline.storageBuffers.size(); ++j) {
+            StorageBufferDescriptor ssbo = pipeline.storageBuffers.get(j);
+            Buffer buffer = ssbo.getBuffer();
+            if (buffer == null) {
+                throw new NullPointerException(
+                        "Pipeline %s: storage buffer %s (binding %d) has no buffer bound"
+                                .formatted(pipeline.name, ssbo.getName(), ssbo.getBinding()));
+            }
+            long offset = ssbo.getOffset();
+            long range = ssbo.getEffectiveRange(buffer);
+            if (this.boundSSBOs[j] != buffer.getId()
+                    || this.boundSSBOOffsets[j] != offset
+                    || this.boundSSBORanges[j] != range) {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -158,7 +182,8 @@ public class DescriptorSets {
 
         this.currentSet = this.sets[this.currentIdx];
 
-        VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(pipeline.buffers.size() + pipeline.imageDescriptors.size(), stack);
+        int totalWrites = pipeline.buffers.size() + pipeline.imageDescriptors.size() + pipeline.storageBuffers.size();
+        VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(totalWrites, stack);
         VkDescriptorBufferInfo.Buffer[] bufferInfos = new VkDescriptorBufferInfo.Buffer[pipeline.buffers.size()];
 
         //TODO maybe ubo update is not needed everytime
@@ -223,6 +248,41 @@ public class DescriptorSets {
             ++i;
         }
 
+        VkDescriptorBufferInfo.Buffer[] ssboInfos = new VkDescriptorBufferInfo.Buffer[pipeline.storageBuffers.size()];
+        for (int j = 0; j < pipeline.storageBuffers.size(); ++j) {
+            StorageBufferDescriptor ssbo = pipeline.storageBuffers.get(j);
+            Buffer buffer = ssbo.getBuffer();
+            if (buffer == null) {
+                throw new NullPointerException(
+                        "Pipeline %s: storage buffer %s (binding %d) has no buffer bound"
+                                .formatted(pipeline.name, ssbo.getName(), ssbo.getBinding()));
+            }
+
+            long bufferId = buffer.getId();
+            long offset = ssbo.getOffset();
+            long range = ssbo.getEffectiveRange(buffer);
+
+            this.boundSSBOs[j] = bufferId;
+            this.boundSSBOOffsets[j] = offset;
+            this.boundSSBORanges[j] = range;
+
+            ssboInfos[j] = VkDescriptorBufferInfo.calloc(1, stack);
+            ssboInfos[j].buffer(bufferId);
+            ssboInfos[j].offset(offset);
+            ssboInfos[j].range(range);
+
+            VkWriteDescriptorSet descriptorWrite = descriptorWrites.get(i);
+            descriptorWrite.sType$Default();
+            descriptorWrite.dstBinding(ssbo.getBinding());
+            descriptorWrite.dstArrayElement(0);
+            descriptorWrite.descriptorType(ssbo.getType());
+            descriptorWrite.descriptorCount(1);
+            descriptorWrite.pBufferInfo(ssboInfos[j]);
+            descriptorWrite.dstSet(currentSet);
+
+            ++i;
+        }
+
         vkUpdateDescriptorSets(DEVICE, descriptorWrites, null);
     }
 
@@ -250,7 +310,7 @@ public class DescriptorSets {
     }
 
     private void createDescriptorPool(MemoryStack stack) {
-        int size = pipeline.buffers.size() + pipeline.imageDescriptors.size();
+        int size = pipeline.buffers.size() + pipeline.imageDescriptors.size() + pipeline.storageBuffers.size();
 
         VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(size, stack);
 
@@ -267,6 +327,14 @@ public class DescriptorSets {
             VkDescriptorPoolSize textureSamplerPoolSize = poolSizes.get(i);
             textureSamplerPoolSize.type(imageDescriptor.getType());
             textureSamplerPoolSize.descriptorCount(this.poolSize);
+
+            ++i;
+        }
+
+        for (var ssbo : pipeline.getStorageBuffers()) {
+            VkDescriptorPoolSize ssboPoolSize = poolSizes.get(i);
+            ssboPoolSize.type(ssbo.getType());
+            ssboPoolSize.descriptorCount(this.poolSize);
 
             ++i;
         }

@@ -13,6 +13,7 @@ import net.vulkanmod.config.video.WindowMode;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
@@ -61,14 +62,45 @@ public abstract class WindowMixin {
     private void vulkanHint(WindowEventHandler windowEventHandler, ScreenManager screenManager, DisplayData displayData, String string, String string2, CallbackInfo ci) {
         GLFW.glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 
+        if (HybridConfig.TEST_WINDOW_WIDTH > 0 && HybridConfig.TEST_WINDOW_HEIGHT > 0) {
+            GLFW.glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+            return;
+        }
+
         //Fix Gnome Client-Side Decorators
         boolean b = (Platform.isGnome() | Platform.isWeston() | Platform.isGeneric()) && Platform.isWayLand();
         GLFW.glfwWindowHint(GLFW_DECORATED, (b ? GLFW_FALSE : GLFW_TRUE));
     }
 
+    @Redirect(method = "<init>", at = @At(value = "INVOKE", target = "Lorg/lwjgl/glfw/GLFW;glfwCreateWindow(IILjava/lang/CharSequence;JJ)J"))
+    private long hybridCreateWindow(int width, int height, CharSequence title, long monitor, long share) {
+        if (HybridConfig.TEST_WINDOW_WIDTH > 0 && HybridConfig.TEST_WINDOW_HEIGHT > 0) {
+            width = HybridConfig.TEST_WINDOW_WIDTH;
+            height = HybridConfig.TEST_WINDOW_HEIGHT;
+            this.width = width;
+            this.height = height;
+            this.windowedWidth = width;
+            this.windowedHeight = height;
+            this.framebufferWidth = width;
+            this.framebufferHeight = height;
+        }
+        return GLFW.glfwCreateWindow(width, height, title, monitor, share);
+    }
+
     @Inject(method = "<init>", at = @At(value = "RETURN"))
     private void getHandle(WindowEventHandler windowEventHandler, ScreenManager screenManager, DisplayData displayData, String string, String string2, CallbackInfo ci) {
         VRenderSystem.setWindow(this.handle);
+        if (HybridConfig.TEST_WINDOW_WIDTH > 0 && HybridConfig.TEST_WINDOW_HEIGHT > 0) {
+            GLFW.glfwSetWindowSize(this.handle, HybridConfig.TEST_WINDOW_WIDTH, HybridConfig.TEST_WINDOW_HEIGHT);
+            int[] fbW = new int[1];
+            int[] fbH = new int[1];
+            GLFW.glfwGetFramebufferSize(this.handle, fbW, fbH);
+            if (fbW[0] > 0 && fbH[0] > 0) {
+                this.framebufferWidth = fbW[0];
+                this.framebufferHeight = fbH[0];
+            }
+        }
     }
 
     /**

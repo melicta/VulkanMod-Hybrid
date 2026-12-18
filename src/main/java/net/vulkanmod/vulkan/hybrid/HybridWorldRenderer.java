@@ -1,0 +1,888 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import com.mojang.blaze3d.opengl.GlStateManager;
+import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.vulkanmod.Initializer;
+import net.vulkanmod.render.shader.PipelineManager;
+import net.vulkanmod.render.vertex.CustomVertexFormat;
+import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.framebuffer.Framebuffer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
+import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import net.vulkanmod.vulkan.shader.GraphicsPipeline;
+import net.vulkanmod.vulkan.shader.PipelineConfig;
+import net.vulkanmod.vulkan.shader.SpirvCompiler;
+import net.vulkanmod.vulkan.shader.Uniforms;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.ImageUtil;
+import net.vulkanmod.vulkan.texture.VTextureSelector;
+import net.vulkanmod.vulkan.texture.VulkanImage;
+import net.vulkanmod.vulkan.util.ColorUtil;
+import net.vulkanmod.vulkan.util.MappedBuffer;
+import net.vulkanmod.vulkan.util.VUtil;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Coordinates Step 2 hybrid rendering: texel-snapped directional {@link ShadowMap},
+ * half-resolution {@link MrtGbuffer} world pass with Halton(2,3) projection jitter,
+ * and fullscreen composite into the native {@link SwapChain} prior to HUD/GUI rendering.
+ */
+public class HybridWorldRenderer {
+
+    private static final int HALTON_SEQUENCE_LENGTH = 16;
+
+    private static final MappedBuffer currUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
+    private static final MappedBuffer prevUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
+    private static final MappedBuffer invCurrUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
+    private static final MappedBuffer invCurrMVPBuffer = new MappedBuffer(16 * Float.BYTES);
+    private static final MappedBuffer cameraDeltaBuffer = new MappedBuffer(3 * Float.BYTES);
+    private static final MappedBuffer renderSizeBuffer = new MappedBuffer(2 * Float.BYTES);
+    private static final MappedBuffer voxelCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer voxelOriginModBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer lightGridCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer lightGridOriginInfoBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer sunColorAndElevBuffer = new MappedBuffer(4 * Float.BYTES);
+
+    private static HybridWorldRenderer instance;
+
+    private final Matrix4f currUnjitteredProj = new Matrix4f();
+    private final Matrix4f currJitteredProj = new Matrix4f();
+    private final Matrix4f currUnjitteredVP = new Matrix4f();
+    private final Matrix4f currJitteredVP = new Matrix4f();
+    private final Matrix4f prevUnjitteredVP = new Matrix4f();
+    private final Matrix4f invCurrUnjitteredVP = new Matrix4f();
+    private final Matrix4f invCurrMVP = new Matrix4f();
+    private final Vector3f cameraDelta = new Vector3f();
+
+    private MrtGbuffer mrtGbuffer;
+    private ShadowMap shadowMap;
+    private VoxelWorldManager voxelWorldManager;
+    private LightGridManager lightGridManager;
+    private DirectLightManager directLightManager;
+    private GiManager giManager;
+    private SvgfDenoiserManager svgfDenoiserManager;
+    private VolumetricManager volumetricManager;
+    private UpscalerManager upscalerManager;
+    private GraphicsPipeline debugCompositePipeline;
+    private StorageBufferDescriptor debugLightGridDesc;
+
+    private int displayWidth;
+    private int displayHeight;
+    private int renderWidth;
+    private int renderHeight;
+    private float currJitterX = 0.0f;
+    private float currJitterY = 0.0f;
+    private int frameCounter = 0;
+    private int worldFrameCounter = 0;
+
+    private double prevCamX;
+    private double prevCamY;
+    private double prevCamZ;
+    private double pendingCamX;
+    private double pendingCamY;
+    private double pendingCamZ;
+    private boolean hasPrevFrame = false;
+    private boolean tonemapHudActive = false;
+    private boolean screenshotCaptured = false;
+    private boolean screenshot2Captured = false;
+    private StorageBuffer screenshotStagingBuffer;
+    private int screenshotWidth;
+    private int screenshotHeight;
+    private String pendingScreenshotPath;
+    private boolean pendingQuitAfterScreenshot = false;
+    private int burstCapturedCount = 0;
+    private int burstPendingIndex = -1;
+    private StorageBuffer[] burstStagingBuffers;
+
+    public static void registerUniforms() {
+        Uniforms.mat4f_uniformMap.put("CurrUnjitteredVP", HybridWorldRenderer::getCurrUnjitteredVP);
+        Uniforms.mat4f_uniformMap.put("PrevUnjitteredVP", HybridWorldRenderer::getPrevUnjitteredVP);
+        Uniforms.mat4f_uniformMap.put("InvCurrUnjitteredVP", HybridWorldRenderer::getInvCurrUnjitteredVP);
+        Uniforms.mat4f_uniformMap.put("InvCurrMVP", HybridWorldRenderer::getInvCurrMVP);
+        Uniforms.mat4f_uniformMap.put("ShadowVP", ShadowMap::getShadowVP);
+        Uniforms.vec3f_uniformMap.put("CameraDelta", HybridWorldRenderer::getCameraDelta);
+        Uniforms.vec2f_uniformMap.put("RenderSize", HybridWorldRenderer::getRenderSize);
+        Uniforms.vec4f_uniformMap.put("VoxelCamOffset", HybridWorldRenderer::getVoxelCamOffset);
+        Uniforms.vec4f_uniformMap.put("VoxelOriginMod", HybridWorldRenderer::getVoxelOriginMod);
+        Uniforms.vec4f_uniformMap.put("LightGridCamOffset", HybridWorldRenderer::getLightGridCamOffset);
+        Uniforms.vec4f_uniformMap.put("LightGridOriginInfo", HybridWorldRenderer::getLightGridOriginInfo);
+        Uniforms.vec4f_uniformMap.put("SunColorAndElev", HybridWorldRenderer::getSunColorAndElev);
+        Uniforms.vec1i_uniformMap.put("HybridDebugView", () -> HybridConfig.DEBUG_VIEW.ordinal());
+    }
+
+    public static HybridWorldRenderer getInstance() {
+        return instance;
+    }
+
+    public void init() {
+        instance = this;
+        HybridConfig.logStartupConfig();
+
+        SwapChain swapChain = Renderer.getInstance().getSwapChain();
+        this.displayWidth = Math.max(1, swapChain.getWidth());
+        this.displayHeight = Math.max(1, swapChain.getHeight());
+        this.renderWidth = HybridConfig.computeRenderWidth(this.displayWidth);
+        this.renderHeight = HybridConfig.computeRenderHeight(this.displayHeight);
+        updateRenderSizeUniform();
+
+        this.mrtGbuffer = new MrtGbuffer(this.renderWidth, this.renderHeight);
+        this.shadowMap = new ShadowMap();
+        this.shadowMap.init();
+
+        this.voxelWorldManager = new VoxelWorldManager();
+        this.voxelWorldManager.init(Renderer.getFramesNum());
+
+        this.lightGridManager = new LightGridManager();
+        this.lightGridManager.init(Renderer.getFramesNum());
+
+        this.directLightManager = new DirectLightManager();
+        this.directLightManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
+
+        this.giManager = new GiManager();
+        this.giManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
+
+        this.svgfDenoiserManager = new SvgfDenoiserManager();
+        this.svgfDenoiserManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
+
+        this.volumetricManager = new VolumetricManager();
+        this.volumetricManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
+
+        this.upscalerManager = new UpscalerManager();
+        this.upscalerManager.init(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, Renderer.getFramesNum());
+
+        createDebugCompositePipeline();
+    }
+
+    private void createDebugCompositePipeline() {
+        Framebuffer mainFb = Renderer.getInstance().getMainPass().getMainFramebuffer();
+
+        PipelineConfig config = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "gbuffer_debug")
+                .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "gbuffer_debug")
+                .addUB(PipelineConfig.UB.builder(0, VK_SHADER_STAGE_FRAGMENT_BIT)
+                        .addUniform("int", "HybridDebugView")
+                        .addUniform("mat4", "InvCurrUnjitteredVP")
+                        .addUniform("vec4", "VoxelCamOffset")
+                        .addUniform("vec4", "VoxelOriginMod")
+                        .addUniform("vec4", "LightGridCamOffset")
+                        .addUniform("vec4", "LightGridOriginInfo")
+                        .addUniform("vec4", "SunColorAndElev")
+                        .build())
+                .addImageDescriptor(1, "sampler2D", "GAlbedo", 0)
+                .addImageDescriptor(2, "sampler2D", "GNormalMat", 1)
+                .addImageDescriptor(3, "sampler2D", "GMotion", 2)
+                .addImageDescriptor(4, "sampler2D", "GEmissive", 3)
+                .addImageDescriptor(5, "sampler2D", "GShadow", 4)
+                .addImageDescriptor(6, "usampler3D", "VoxelOccupancy", 5)
+                .addImageDescriptor(7, "sampler3D", "VoxelAlbedoEmit", 6)
+                .addImageDescriptor(8, "usampler3D", "VoxelSupermask", 7)
+                .addImageDescriptor(10, "sampler2D", "GDepth", 8)
+                .addImageDescriptor(11, "sampler2D", "GDenoisedLight", 9)
+                .addImageDescriptor(12, "sampler2D", "GSpecularLight", 10)
+                .addImageDescriptor(13, "sampler2D", "GGiHalf", 11)
+                .addImageDescriptor(14, "sampler2D", "GSunLight", 12)
+                .addImageDescriptor(15, "sampler2D", "GHdrColor", 13)
+                .addImageDescriptor(16, "sampler2D", "GLdrDisplay", 14)
+                .build();
+
+        this.debugLightGridDesc = new StorageBufferDescriptor(9, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+
+        this.debugCompositePipeline = PipelineManager.createHybridPipeline(
+                "gbuffer_debug",
+                "hybrid",
+                config,
+                CustomVertexFormat.NONE,
+                new int[]{mainFb.getFormat()},
+                mainFb.getDepthFormat(),
+                this.debugLightGridDesc
+        );
+    }
+
+    public void recreateForFrames(int newFramesNum) {
+        if (this.voxelWorldManager != null) {
+            this.voxelWorldManager.recreateForFrames(newFramesNum);
+        }
+        if (this.lightGridManager != null) {
+            this.lightGridManager.recreateForFrames(newFramesNum);
+        }
+        if (this.directLightManager != null) {
+            this.directLightManager.recreateForFrames(newFramesNum);
+        }
+        if (this.giManager != null) {
+            this.giManager.recreateForFrames(newFramesNum);
+        }
+        if (this.svgfDenoiserManager != null) {
+            this.svgfDenoiserManager.recreateForFrames(newFramesNum);
+        }
+        if (this.volumetricManager != null) {
+            this.volumetricManager.recreateForFrames(newFramesNum);
+        }
+        if (this.upscalerManager != null) {
+            this.upscalerManager.recreateForFrames(newFramesNum);
+        }
+    }
+
+    public void onResize(int swapWidth, int swapHeight) {
+        int newDisplayW = Math.max(1, swapWidth);
+        int newDisplayH = Math.max(1, swapHeight);
+        int newWidth = HybridConfig.computeRenderWidth(newDisplayW);
+        int newHeight = HybridConfig.computeRenderHeight(newDisplayH);
+        if (newWidth == this.renderWidth && newHeight == this.renderHeight
+                && newDisplayW == this.displayWidth && newDisplayH == this.displayHeight) {
+            return;
+        }
+        this.displayWidth = newDisplayW;
+        this.displayHeight = newDisplayH;
+        this.renderWidth = newWidth;
+        this.renderHeight = newHeight;
+        updateRenderSizeUniform();
+
+        if (this.mrtGbuffer != null) {
+            this.mrtGbuffer.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.directLightManager != null) {
+            this.directLightManager.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.giManager != null) {
+            this.giManager.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.svgfDenoiserManager != null) {
+            this.svgfDenoiserManager.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.volumetricManager != null) {
+            this.volumetricManager.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.upscalerManager != null) {
+            this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+        }
+        this.hasPrevFrame = false;
+    }
+
+    /**
+     * Saves the unjittered camera projection matrix and applies a 16-sample Halton(2,3)
+     * subpixel offset directly to {@code proj} in-place for half-resolution G-Buffer jitter.
+     */
+    public void saveUnjitteredAndApplyJitter(Matrix4f proj) {
+        this.currUnjitteredProj.set(proj);
+
+        if (HybridConfig.JITTER_ENABLED) {
+            int haltonIdx = (this.frameCounter % HALTON_SEQUENCE_LENGTH) + 1;
+            float jitterPxX = halton(haltonIdx, 2) - 0.5f;
+            float jitterPxY = halton(haltonIdx, 3) - 0.5f;
+
+            // VulkanMod renders with inverted-Y viewport: positive screen-down jitterPxY corresponds to +ndcY.
+            float ndcJitterX = -(jitterPxX * 2.0f) / Math.max(1, this.renderWidth);
+            float ndcJitterY = +(jitterPxY * 2.0f) / Math.max(1, this.renderHeight);
+
+            proj.translateLocal(ndcJitterX, ndcJitterY, 0.0f);
+            this.currJitterX = jitterPxX;
+            this.currJitterY = jitterPxY;
+        } else {
+            this.currJitterX = 0.0f;
+            this.currJitterY = 0.0f;
+        }
+        this.currJitteredProj.set(proj);
+    }
+
+    /** Updates unjittered/jittered VP matrices, inverse matrices, and double-precision camera delta. */
+    public void updateCameraMatrices(Matrix4f modelView, double camX, double camY, double camZ) {
+        this.currUnjitteredVP.set(this.currUnjitteredProj).mul(modelView);
+        this.currJitteredVP.set(this.currJitteredProj).mul(modelView);
+        this.currJitteredVP.invert(this.invCurrMVP);
+
+        if (!this.hasPrevFrame) {
+            this.prevUnjitteredVP.set(this.currUnjitteredVP);
+            this.prevCamX = camX;
+            this.prevCamY = camY;
+            this.prevCamZ = camZ;
+            this.hasPrevFrame = true;
+        }
+
+        this.pendingCamX = camX;
+        this.pendingCamY = camY;
+        this.pendingCamZ = camZ;
+
+        this.currUnjitteredVP.get(currUnjitteredVPBuffer.buffer.asFloatBuffer());
+        this.prevUnjitteredVP.get(prevUnjitteredVPBuffer.buffer.asFloatBuffer());
+        this.invCurrMVP.get(invCurrMVPBuffer.buffer.asFloatBuffer());
+
+        this.cameraDelta.set(
+                (float) (camX - this.prevCamX),
+                (float) (camY - this.prevCamY),
+                (float) (camZ - this.prevCamZ)
+        );
+        cameraDeltaBuffer.buffer.asFloatBuffer()
+                .put(0, this.cameraDelta.x)
+                .put(1, this.cameraDelta.y)
+                .put(2, this.cameraDelta.z);
+    }
+
+    public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
+        Renderer renderer = Renderer.getInstance();
+        VkCommandBuffer cmd = Renderer.getCommandBuffer();
+        int frameIndex = Renderer.getCurrentFrame();
+
+        renderer.endRenderPass(cmd);
+
+        if (this.voxelWorldManager != null) {
+            this.voxelWorldManager.update(cmd, frameIndex, level, camX, camY, camZ);
+        }
+        if (this.lightGridManager != null) {
+            this.lightGridManager.update(cmd, frameIndex, level, camX, camY, camZ);
+        }
+        updateWorldVolumeUniforms(camX, camY, camZ);
+
+        if (this.shadowMap != null) {
+            this.shadowMap.render(level, camX, camY, camZ, partialTick);
+        }
+
+        renderer.setHybridWorldPassActive(true);
+        renderer.beginMrtRenderPass(this.mrtGbuffer, true);
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.GBUFFER);
+        Renderer.pushDebugSection("Hybrid_GBuffer");
+    }
+
+    private void updateWorldVolumeUniforms(double camX, double camY, double camZ) {
+        this.currUnjitteredVP.invert(this.invCurrUnjitteredVP);
+        this.invCurrUnjitteredVP.get(invCurrUnjitteredVPBuffer.buffer.asFloatBuffer());
+
+        if (this.voxelWorldManager != null) {
+            int vx = this.voxelWorldManager.getOriginBlockX();
+            int vy = this.voxelWorldManager.getOriginBlockY();
+            int vz = this.voxelWorldManager.getOriginBlockZ();
+            voxelCamOffsetBuffer.buffer.asFloatBuffer()
+                    .put(0, (float) (camX - vx))
+                    .put(1, (float) (camY - vy))
+                    .put(2, (float) (camZ - vz))
+                    .put(3, 0.0f);
+            voxelOriginModBuffer.buffer.asFloatBuffer()
+                    .put(0, (float) (vx & 127))
+                    .put(1, (float) (vy & 127))
+                    .put(2, (float) (vz & 127))
+                    .put(3, 0.0f);
+        }
+
+        if (this.lightGridManager != null) {
+            int gx = this.lightGridManager.getGridOriginBlockX();
+            int gy = this.lightGridManager.getGridOriginBlockY();
+            int gz = this.lightGridManager.getGridOriginBlockZ();
+            lightGridCamOffsetBuffer.buffer.asFloatBuffer()
+                    .put(0, (float) (camX - gx))
+                    .put(1, (float) (camY - gy))
+                    .put(2, (float) (camZ - gz))
+                    .put(3, 0.0f);
+            lightGridOriginInfoBuffer.buffer.asFloatBuffer()
+                    .put(0, (float) this.lightGridManager.getGridOriginCellX())
+                    .put(1, (float) this.lightGridManager.getGridOriginCellY())
+                    .put(2, (float) this.lightGridManager.getGridOriginCellZ())
+                    .put(3, (float) this.lightGridManager.getActiveLightCount());
+        }
+    }
+
+    public void endGbufferAndComposite() {
+        Renderer renderer = Renderer.getInstance();
+        if (!renderer.isHybridWorldPassActive()) {
+            return;
+        }
+
+        Renderer.popDebugSection();
+        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);
+
+        VkCommandBuffer cmd = Renderer.getCommandBuffer();
+        renderer.endMrtPass(cmd);
+
+        try (MemoryStack stack = stackPush()) {
+            this.mrtGbuffer.transitionToShaderRead(stack, cmd);
+        }
+
+        int currentFrame = Renderer.getCurrentFrame();
+        if (this.directLightManager != null) {
+            this.directLightManager.render(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.shadowMap,
+                    this.voxelWorldManager,
+                    this.lightGridManager,
+                    this.invCurrMVP,
+                    this.cameraDelta,
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ
+            );
+        }
+
+        float timeSec = (float) ((System.currentTimeMillis() % 600_000L) / 1000.0);
+        if (this.giManager != null && this.directLightManager != null) {
+            this.giManager.render(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.shadowMap,
+                    this.voxelWorldManager,
+                    this.lightGridManager,
+                    this.directLightManager.getSunIrradiance(),
+                    this.invCurrMVP,
+                    this.currJitteredVP,
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                    timeSec
+            );
+        }
+
+        if (this.svgfDenoiserManager != null && this.directLightManager != null && this.giManager != null) {
+            this.svgfDenoiserManager.render(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.directLightManager,
+                    this.giManager
+            );
+        }
+
+        if (this.volumetricManager != null && this.directLightManager != null
+                && this.giManager != null && this.svgfDenoiserManager != null) {
+            this.volumetricManager.render(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.shadowMap,
+                    this.lightGridManager,
+                    this.directLightManager,
+                    this.giManager,
+                    this.svgfDenoiserManager,
+                    this.invCurrMVP,
+                    this.prevUnjitteredVP,
+                    this.cameraDelta,
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                    timeSec
+            );
+        }
+
+        if (this.shadowMap != null) {
+            var sunColor = this.shadowMap.getSunColor();
+            float intensity = this.shadowMap.getSunIntensity();
+            sunColorAndElevBuffer.buffer.asFloatBuffer()
+                    .put(0, sunColor.x * intensity)
+                    .put(1, sunColor.y * intensity)
+                    .put(2, sunColor.z * intensity)
+                    .put(3, this.shadowMap.getRawSunElevation());
+        }
+
+        if (this.upscalerManager != null && this.volumetricManager != null) {
+            float fovVerticalRad = 2.0f * (float) Math.atan(1.0 / Math.max(1e-4, Math.abs(this.currUnjitteredProj.m11())));
+            boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
+            this.upscalerManager.upscale(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.volumetricManager.getHdrColor(),
+                    -this.currJitterX,
+                    -this.currJitterY,
+                    fovVerticalRad,
+                    cameraCut
+            );
+        }
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
+        this.tonemapHudActive = true;
+        if (this.upscalerManager != null) {
+            boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
+            this.upscalerManager.tonemap(cmd, currentFrame, this.shadowMap.getRawSunElevation(), cameraCut);
+        }
+
+        // Switch back to native SwapChain for final full-res composite / debug view and vanilla HUD/GUI.
+        renderer.getMainPass().rebindMainTarget();
+
+        Renderer.pushDebugSection("Hybrid_DebugComposite");
+
+        drawDebugComposite(renderer, cmd);
+
+        Renderer.popDebugSection();
+
+        this.prevUnjitteredVP.set(this.currUnjitteredVP);
+        this.prevCamX = this.pendingCamX;
+        this.prevCamY = this.pendingCamY;
+        this.prevCamZ = this.pendingCamZ;
+        this.frameCounter++;
+        this.worldFrameCounter++;
+    }
+
+    private void drawDebugComposite(Renderer renderer, VkCommandBuffer cmd) {
+        if (this.debugCompositePipeline == null) {
+            return;
+        }
+
+        GlStateManager._disableBlend();
+        GlStateManager._disableDepthTest();
+        GlStateManager._depthMask(false);
+        GlStateManager._colorMask(true, true, true, true);
+        VRenderSystem.disableCull();
+        VRenderSystem.setPrimitiveTopologyGL(GL11.GL_TRIANGLES);
+        VRenderSystem.setPolygonModeGL(GL11.GL_FILL);
+
+        renderer.bindGraphicsPipeline(this.debugCompositePipeline);
+
+        VTextureSelector.bindTexture(0, this.mrtGbuffer.getAlbedo());
+        VTextureSelector.bindTexture(1, this.mrtGbuffer.getNormalMat());
+        VTextureSelector.bindTexture(2, this.mrtGbuffer.getMotion());
+        VTextureSelector.bindTexture(3, this.mrtGbuffer.getEmissive());
+        VTextureSelector.bindTexture(4, this.shadowMap.getDepthImage());
+        VTextureSelector.bindTexture(5, this.voxelWorldManager.getVoxelOccupancy());
+        VTextureSelector.bindTexture(6, this.voxelWorldManager.getVoxelAlbedoEmit());
+        VTextureSelector.bindTexture(7, this.voxelWorldManager.getVoxelSupermask());
+        VTextureSelector.bindTexture(8, this.mrtGbuffer.getDepth());
+        VTextureSelector.bindTexture(9, this.svgfDenoiserManager.getDenoisedIrradiance());
+        VTextureSelector.bindTexture(10, this.giManager.getSpecularIrradiance());
+        VTextureSelector.bindTexture(11, this.giManager.getGiPrefilteredHalf());
+        VTextureSelector.bindTexture(12, this.directLightManager.getSunIrradiance());
+        VTextureSelector.bindTexture(13, this.volumetricManager.getHdrColor());
+        VTextureSelector.bindTexture(14, this.upscalerManager.getLdrDisplay());
+        this.debugLightGridDesc.setBuffer(this.lightGridManager.getLightGridBuffer());
+
+        renderer.uploadAndBindUBOs(this.debugCompositePipeline);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        VRenderSystem.enableCull();
+        GlStateManager._enableDepthTest();
+        GlStateManager._depthMask(true);
+    }
+
+    public void finishTonemapHudProfile() {
+        if (this.tonemapHudActive) {
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
+            this.tonemapHudActive = false;
+        }
+    }
+
+    public boolean shouldCaptureScreenshot() {
+        if (HybridConfig.AUTO_SCREENSHOT_BURST_COUNT > 0
+                && !HybridConfig.AUTO_SCREENSHOT_BURST_PREFIX.isBlank()
+                && this.burstCapturedCount < HybridConfig.AUTO_SCREENSHOT_BURST_COUNT
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES) {
+            this.burstPendingIndex = this.burstCapturedCount++;
+            return true;
+        }
+        if (!this.screenshotCaptured
+                && !HybridConfig.AUTO_SCREENSHOT.isBlank()
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES) {
+            this.pendingScreenshotPath = HybridConfig.AUTO_SCREENSHOT;
+            this.pendingQuitAfterScreenshot = HybridConfig.AUTO_SCREENSHOT_2.isBlank() && HybridConfig.AUTO_QUIT;
+            this.screenshotCaptured = true;
+            return true;
+        }
+        if (this.screenshotCaptured && !this.screenshot2Captured
+                && !HybridConfig.AUTO_SCREENSHOT_2.isBlank()
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES_2) {
+            this.pendingScreenshotPath = HybridConfig.AUTO_SCREENSHOT_2;
+            this.pendingQuitAfterScreenshot = HybridConfig.AUTO_QUIT;
+            this.screenshot2Captured = true;
+            return true;
+        }
+        return false;
+    }
+
+    public void recordScreenshotCopy(VkCommandBuffer cmd, SwapChain swapChain) {
+        if (!swapChain.hasImages()) {
+            return;
+        }
+        Renderer.getInstance().endRenderPass(cmd);
+
+        VulkanImage swapColor = swapChain.getColorAttachment();
+        this.screenshotWidth = swapChain.getWidth();
+        this.screenshotHeight = swapChain.getHeight();
+        long byteSize = (long) this.screenshotWidth * this.screenshotHeight * 4L;
+
+        StorageBuffer targetBuffer;
+        if (this.burstPendingIndex >= 0) {
+            if (this.burstStagingBuffers == null) {
+                this.burstStagingBuffers = new StorageBuffer[HybridConfig.AUTO_SCREENSHOT_BURST_COUNT];
+            }
+            targetBuffer = new StorageBuffer(
+                    "Hybrid BurstScreenshot_" + this.burstPendingIndex, byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.HOST_MEM
+            );
+            this.burstStagingBuffers[this.burstPendingIndex] = targetBuffer;
+        } else {
+            if (this.screenshotStagingBuffer != null) {
+                this.screenshotStagingBuffer.scheduleFree();
+            }
+            this.screenshotStagingBuffer = new StorageBuffer(
+                    "Hybrid AutoScreenshot", byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.HOST_MEM
+            );
+            targetBuffer = this.screenshotStagingBuffer;
+        }
+
+        try (MemoryStack stack = stackPush()) {
+            swapColor.transitionLayout2(
+                    stack, cmd,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            );
+
+            ImageUtil.copyImageToBuffer(
+                    stack, cmd, targetBuffer.getId(), swapColor.getId(),
+                    0, this.screenshotWidth, this.screenshotHeight, 0, 0, 0L, this.screenshotWidth, this.screenshotHeight
+            );
+
+            swapColor.transitionLayout2(
+                    stack, cmd,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            );
+        }
+    }
+
+    public void finalizeScreenshotAndQuitIfRequested(long submittedFence, SwapChain swapChain) {
+        if (this.burstPendingIndex >= 0) {
+            int idx = this.burstPendingIndex;
+            this.burstPendingIndex = -1;
+            int total = HybridConfig.AUTO_SCREENSHOT_BURST_COUNT;
+            if (idx < total - 1) {
+                // Defer waiting and disk I/O until all burst frames finish GPU submission -> zero stall between frames.
+                return;
+            }
+            vkDeviceWaitIdle(DeviceManager.vkDevice);
+            for (int i = 0; i < total; i++) {
+                StorageBuffer buf = this.burstStagingBuffers != null ? this.burstStagingBuffers[i] : null;
+                if (buf != null) {
+                    writeStagingBufferToPng(buf, swapChain, HybridConfig.AUTO_SCREENSHOT_BURST_PREFIX + i + ".png");
+                    buf.scheduleFree();
+                    this.burstStagingBuffers[i] = null;
+                }
+            }
+            if (HybridConfig.AUTO_QUIT) {
+                HybridBenchmarkHelper.logBenchmarkSummaryIfEnabled();
+                Initializer.LOGGER.info("[GpuPassProfiler] {}", Renderer.getInstance().getGpuPassProfiler().getSummary());
+                Initializer.LOGGER.info("[HybridConfig] autoQuit=true -> stopping Minecraft cleanly.");
+                Minecraft.getInstance().stop();
+            }
+            return;
+        }
+
+        if (this.screenshotStagingBuffer == null || this.pendingScreenshotPath == null) {
+            return;
+        }
+        String savePath = this.pendingScreenshotPath;
+        boolean shouldQuit = this.pendingQuitAfterScreenshot;
+        this.pendingScreenshotPath = null;
+        this.pendingQuitAfterScreenshot = false;
+
+        vkWaitForFences(DeviceManager.vkDevice, submittedFence, true, VUtil.UINT64_MAX);
+        writeStagingBufferToPng(this.screenshotStagingBuffer, swapChain, savePath);
+        this.screenshotStagingBuffer.scheduleFree();
+        this.screenshotStagingBuffer = null;
+
+        if (shouldQuit) {
+            HybridBenchmarkHelper.logBenchmarkSummaryIfEnabled();
+            Initializer.LOGGER.info("[GpuPassProfiler] {}", Renderer.getInstance().getGpuPassProfiler().getSummary());
+            Initializer.LOGGER.info("[HybridConfig] autoQuit=true -> stopping Minecraft cleanly.");
+            Minecraft.getInstance().stop();
+        }
+    }
+
+    private void writeStagingBufferToPng(StorageBuffer staging, SwapChain swapChain, String savePath) {
+        try {
+            long ptr = staging.getDataPtr();
+            int w = this.screenshotWidth;
+            int h = this.screenshotHeight;
+            int fmt = swapChain.getFormat();
+            boolean isBgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
+
+            try (NativeImage image = new NativeImage(w, h, false)) {
+                for (int y = 0; y < h; y++) {
+                    long rowPtr = ptr + (long) y * w * 4L;
+                    for (int x = 0; x < w; x++) {
+                        int pixel = MemoryUtil.memGetInt(rowPtr + (long) x * 4L);
+                        if (isBgra) {
+                            pixel = ColorUtil.BGRAtoRGBA(pixel);
+                        }
+                        image.setPixelABGR(x, y, pixel | 0xFF000000);
+                    }
+                }
+                Path outPath = Path.of(savePath);
+                if (outPath.getParent() != null) {
+                    Files.createDirectories(outPath.getParent());
+                }
+                image.writeToFile(outPath);
+                Initializer.LOGGER.info(
+                        "[HybridConfig] Saved autoScreenshot ({}x{}, worldFrames={}) -> {}",
+                        w, h, this.worldFrameCounter, outPath.toAbsolutePath()
+                );
+            }
+        } catch (Exception e) {
+            Initializer.LOGGER.error("[HybridConfig] Failed to save autoScreenshot: {}", savePath, e);
+        }
+    }
+
+    private void updateRenderSizeUniform() {
+        renderSizeBuffer.buffer.asFloatBuffer()
+                .put(0, (float) this.renderWidth)
+                .put(1, (float) this.renderHeight);
+    }
+
+    private static float halton(int index, int base) {
+        float result = 0.0f;
+        float f = 1.0f;
+        int i = index;
+        while (i > 0) {
+            f /= base;
+            result += f * (i % base);
+            i /= base;
+        }
+        return result;
+    }
+
+    public void cleanUp() {
+        if (this.debugCompositePipeline != null) {
+            this.debugCompositePipeline.cleanUp();
+            this.debugCompositePipeline = null;
+        }
+        if (this.upscalerManager != null) {
+            this.upscalerManager.cleanUp();
+            this.upscalerManager = null;
+        }
+        if (this.volumetricManager != null) {
+            this.volumetricManager.cleanUp();
+            this.volumetricManager = null;
+        }
+        if (this.svgfDenoiserManager != null) {
+            this.svgfDenoiserManager.cleanUp();
+            this.svgfDenoiserManager = null;
+        }
+        if (this.giManager != null) {
+            this.giManager.cleanUp();
+            this.giManager = null;
+        }
+        if (this.directLightManager != null) {
+            this.directLightManager.cleanUp();
+            this.directLightManager = null;
+        }
+        if (this.lightGridManager != null) {
+            this.lightGridManager.cleanUp();
+            this.lightGridManager = null;
+        }
+        if (this.voxelWorldManager != null) {
+            this.voxelWorldManager.cleanUp();
+            this.voxelWorldManager = null;
+        }
+        if (this.shadowMap != null) {
+            this.shadowMap.cleanUp();
+            this.shadowMap = null;
+        }
+        if (this.mrtGbuffer != null) {
+            this.mrtGbuffer.cleanUp();
+            this.mrtGbuffer = null;
+        }
+        if (this.screenshotStagingBuffer != null) {
+            this.screenshotStagingBuffer.scheduleFree();
+            this.screenshotStagingBuffer = null;
+        }
+        if (this.burstStagingBuffers != null) {
+            for (int i = 0; i < this.burstStagingBuffers.length; i++) {
+                if (this.burstStagingBuffers[i] != null) {
+                    this.burstStagingBuffers[i].scheduleFree();
+                    this.burstStagingBuffers[i] = null;
+                }
+            }
+            this.burstStagingBuffers = null;
+        }
+        if (instance == this) {
+            instance = null;
+        }
+    }
+
+    public MrtGbuffer getMrtGbuffer() {
+        return this.mrtGbuffer;
+    }
+
+    public ShadowMap getShadowMap() {
+        return this.shadowMap;
+    }
+
+    public int getRenderWidth() {
+        return this.renderWidth;
+    }
+
+    public int getRenderHeight() {
+        return this.renderHeight;
+    }
+
+    public static MappedBuffer getCurrUnjitteredVP() {
+        return currUnjitteredVPBuffer;
+    }
+
+    public static MappedBuffer getPrevUnjitteredVP() {
+        return prevUnjitteredVPBuffer;
+    }
+
+    public static MappedBuffer getCameraDelta() {
+        return cameraDeltaBuffer;
+    }
+
+    public static MappedBuffer getRenderSize() {
+        return renderSizeBuffer;
+    }
+
+    public static MappedBuffer getInvCurrUnjitteredVP() {
+        return invCurrUnjitteredVPBuffer;
+    }
+
+    public static MappedBuffer getInvCurrMVP() {
+        return invCurrMVPBuffer;
+    }
+
+    public static MappedBuffer getSunColorAndElev() {
+        return sunColorAndElevBuffer;
+    }
+
+    public static MappedBuffer getVoxelCamOffset() {
+        return voxelCamOffsetBuffer;
+    }
+
+    public static MappedBuffer getVoxelOriginMod() {
+        return voxelOriginModBuffer;
+    }
+
+    public static MappedBuffer getLightGridCamOffset() {
+        return lightGridCamOffsetBuffer;
+    }
+
+    public static MappedBuffer getLightGridOriginInfo() {
+        return lightGridOriginInfoBuffer;
+    }
+
+    public VoxelWorldManager getVoxelWorldManager() {
+        return this.voxelWorldManager;
+    }
+
+    public LightGridManager getLightGridManager() {
+        return this.lightGridManager;
+    }
+
+    public int getWorldFrameCounter() {
+        return this.worldFrameCounter;
+    }
+
+    public UpscalerManager getUpscalerManager() {
+        return this.upscalerManager;
+    }
+}

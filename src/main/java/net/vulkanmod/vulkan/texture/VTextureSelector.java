@@ -12,7 +12,7 @@ import org.lwjgl.system.MemoryUtil;
 import java.nio.ByteBuffer;
 
 public abstract class VTextureSelector {
-    public static final int SIZE = 12;
+    public static final int SIZE = 16;
 
     private static final VulkanImage[] boundTextures = new VulkanImage[SIZE];
 

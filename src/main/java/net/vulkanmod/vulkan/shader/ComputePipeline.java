@@ -1,0 +1,248 @@
+package net.vulkanmod.vulkan.shader;
+
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.UBO;
+import net.vulkanmod.vulkan.shader.layout.PushConstants;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkComputePipelineCreateInfo;
+import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.LongBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Vulkan compute pipeline supporting UBOs, SSBOs ({@link StorageBufferDescriptor}),
+ * storage/sampled images ({@link ImageDescriptor}), and push constants.
+ */
+public class ComputePipeline extends Pipeline {
+
+    private long computeShaderModule = VK_NULL_HANDLE;
+    private long computePipeline = VK_NULL_HANDLE;
+
+    private ComputePipeline(Builder builder) {
+        super(builder.name);
+        this.buffers = builder.ubos;
+        this.imageDescriptors = builder.imageDescriptors;
+        this.storageBuffers = builder.storageBuffers;
+        this.pushConstants = builder.pushConstants;
+
+        createDescriptorSetLayout();
+        createPipelineLayout();
+
+        createComputeShaderModule(builder);
+        createComputePipeline();
+        createDescriptorSets(Renderer.getFramesNum());
+
+        PIPELINES.add(this);
+    }
+
+    public static Builder builder(String name) {
+        return new Builder(name);
+    }
+
+    public long getHandle() {
+        return this.computePipeline;
+    }
+
+    public void bind(VkCommandBuffer cmd, int frameIndex) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, this.computePipeline);
+        if (this.descriptorSets != null) {
+            bindDescriptorSets(cmd, frameIndex, VK_PIPELINE_BIND_POINT_COMPUTE);
+            Renderer.getInstance().addUsedPipeline(this);
+        }
+    }
+
+    public void pushConstants(VkCommandBuffer cmd) {
+        if (this.pushConstants == null) {
+            return;
+        }
+        try (MemoryStack stack = stackPush()) {
+            ByteBuffer buffer = stack.malloc(this.pushConstants.getSize());
+            long ptr = MemoryUtil.memAddress0(buffer);
+            this.pushConstants.update(ptr);
+            nvkCmdPushConstants(cmd, this.pipelineLayout, this.pushConstants.stages, 0, this.pushConstants.getSize(), ptr);
+        }
+    }
+
+    public void dispatch(VkCommandBuffer cmd, int gx, int gy, int gz) {
+        vkCmdDispatch(cmd, gx, gy, gz);
+    }
+
+    public void dispatch(VkCommandBuffer cmd, int frameIndex, int gx, int gy, int gz) {
+        bind(cmd, frameIndex);
+        pushConstants(cmd);
+        vkCmdDispatch(cmd, gx, gy, gz);
+    }
+
+    @Override
+    public void cleanUp() {
+        if (this.computeShaderModule != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(DeviceManager.vkDevice, this.computeShaderModule, null);
+            this.computeShaderModule = VK_NULL_HANDLE;
+        }
+
+        destroyDescriptorSets();
+
+        if (this.computePipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(DeviceManager.vkDevice, this.computePipeline, null);
+            this.computePipeline = VK_NULL_HANDLE;
+        }
+
+        if (this.descriptorSetLayout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(DeviceManager.vkDevice, this.descriptorSetLayout, null);
+            this.descriptorSetLayout = VK_NULL_HANDLE;
+        }
+
+        if (this.pipelineLayout != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(DeviceManager.vkDevice, this.pipelineLayout, null);
+            this.pipelineLayout = VK_NULL_HANDLE;
+        }
+
+        PIPELINES.remove(this);
+        if (Renderer.getInstance() != null) {
+            Renderer.getInstance().removeUsedPipeline(this);
+        }
+    }
+
+    private void createComputeShaderModule(Builder builder) {
+        ByteBuffer spirv = builder.shaderSpirv;
+        if (spirv == null) {
+            String src = builder.shaderSrc;
+            if (src == null && builder.shaderResource != null) {
+                src = loadResourceString(builder.shaderResource);
+            }
+            if (src == null) {
+                throw new IllegalStateException("ComputePipeline '%s' has no shader source or SPIR-V".formatted(this.name));
+            }
+            SpirvCompiler.SPIRV compiled = SpirvCompiler.compileShader(
+                    "%s.comp".formatted(this.name), src, SpirvCompiler.ShaderKind.COMPUTE_SHADER
+            );
+            spirv = compiled.bytecode();
+        }
+        this.computeShaderModule = createShaderModule(spirv);
+    }
+
+    private void createComputePipeline() {
+        try (MemoryStack stack = stackPush()) {
+            VkPipelineShaderStageCreateInfo stageInfo = VkPipelineShaderStageCreateInfo.calloc(stack);
+            stageInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            stageInfo.stage(VK_SHADER_STAGE_COMPUTE_BIT);
+            stageInfo.module(this.computeShaderModule);
+            stageInfo.pName(stack.UTF8("main"));
+
+            VkComputePipelineCreateInfo.Buffer pipelineInfo = VkComputePipelineCreateInfo.calloc(1, stack);
+            pipelineInfo.sType(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+            pipelineInfo.stage(stageInfo);
+            pipelineInfo.layout(this.pipelineLayout);
+            pipelineInfo.basePipelineHandle(VK_NULL_HANDLE);
+            pipelineInfo.basePipelineIndex(-1);
+
+            LongBuffer pPipeline = stack.mallocLong(1);
+            Vulkan.checkResult(
+                    vkCreateComputePipelines(DeviceManager.vkDevice, PIPELINE_CACHE, pipelineInfo, null, pPipeline),
+                    "Failed to create compute pipeline " + this.name
+            );
+            this.computePipeline = pPipeline.get(0);
+        }
+    }
+
+    private static String loadResourceString(String resourcePath) {
+        String normalized = resourcePath.startsWith("/") ? resourcePath : "/" + resourcePath;
+        try (InputStream is = ComputePipeline.class.getResourceAsStream(normalized)) {
+            if (is == null) {
+                throw new RuntimeException("Compute shader resource not found: " + normalized);
+            }
+            return new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to read compute shader resource: " + normalized, e);
+        }
+    }
+
+    public static class Builder {
+        private final String name;
+        private final List<UBO> ubos = new ArrayList<>();
+        private final List<ImageDescriptor> imageDescriptors = new ArrayList<>();
+        private final List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
+        private PushConstants pushConstants;
+
+        private String shaderSrc;
+        private String shaderResource;
+        private ByteBuffer shaderSpirv;
+
+        public Builder(String name) {
+            this.name = name;
+        }
+
+        public Builder setShaderSrc(String src) {
+            this.shaderSrc = src;
+            return this;
+        }
+
+        public Builder setShaderResource(String resourcePath) {
+            this.shaderResource = resourcePath;
+            return this;
+        }
+
+        public Builder setShaderSpirv(ByteBuffer spirv) {
+            this.shaderSpirv = spirv;
+            return this;
+        }
+
+        public Builder addUBO(UBO ubo) {
+            this.ubos.add(ubo);
+            return this;
+        }
+
+        public Builder addImageDescriptor(ImageDescriptor descriptor) {
+            this.imageDescriptors.add(descriptor);
+            return this;
+        }
+
+        public Builder addStorageImage(int binding, String name) {
+            this.imageDescriptors.add(new ImageDescriptor(binding, "image2D", name, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+            return this;
+        }
+
+        public Builder addCombinedSampler(int binding, String name) {
+            this.imageDescriptors.add(new ImageDescriptor(binding, "sampler", name, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+            return this;
+        }
+
+        public Builder addStorageBuffer(StorageBufferDescriptor descriptor) {
+            this.storageBuffers.add(descriptor);
+            return this;
+        }
+
+        public Builder addStorageBuffer(int binding, String name) {
+            this.storageBuffers.add(new StorageBufferDescriptor(binding, name, VK_SHADER_STAGE_COMPUTE_BIT));
+            return this;
+        }
+
+        public Builder setPushConstants(PushConstants pushConstants) {
+            this.pushConstants = pushConstants;
+            return this;
+        }
+
+        public ComputePipeline build() {
+            this.ubos.sort(Comparator.comparingInt(UBO::getBinding));
+            this.imageDescriptors.sort(Comparator.comparingInt(ImageDescriptor::getBinding));
+            this.storageBuffers.sort(Comparator.comparingInt(StorageBufferDescriptor::getBinding));
+            return new ComputePipeline(this);
+        }
+    }
+}

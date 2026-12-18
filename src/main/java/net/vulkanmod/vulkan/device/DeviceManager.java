@@ -179,10 +179,15 @@ public abstract class DeviceManager {
             deviceVulkan12Features.sType$Default();
             deviceVulkan12Features.hostQueryReset(true);
 
+            VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2Features = VkPhysicalDeviceSynchronization2FeaturesKHR.calloc(stack);
+            synchronization2Features.sType$Default();
+            synchronization2Features.synchronization2(true);
+
             VkPhysicalDeviceFeatures2 deviceFeatures = VkPhysicalDeviceFeatures2.calloc(stack);
             deviceFeatures.sType$Default();
             deviceFeatures.features().samplerAnisotropy(device.availableFeatures.features().samplerAnisotropy());
             deviceFeatures.features().logicOp(device.availableFeatures.features().logicOp());
+            deviceFeatures.features().independentBlend(device.availableFeatures.features().independentBlend());
             // TODO: Disable indirect draw option if unsupported.
             deviceFeatures.features().multiDrawIndirect(device.isDrawIndirectSupported());
 
@@ -195,6 +200,22 @@ public abstract class DeviceManager {
             if (device.availableFeatures12.samplerFilterMinmax()) {
                 deviceVulkan12Features.samplerFilterMinmax(true);
             }
+            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED) {
+                if (device.availableFeatures.features().shaderStorageImageWriteWithoutFormat()) {
+                    deviceFeatures.features().shaderStorageImageWriteWithoutFormat(true);
+                }
+                if (device.availableFeatures.features().shaderInt16()) {
+                    deviceFeatures.features().shaderInt16(true);
+                }
+                if (device.availableFeatures12.shaderFloat16()) {
+                    deviceVulkan12Features.shaderFloat16(true);
+                }
+            }
+            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
+                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
+                    && device.availableFeatures12.bufferDeviceAddress()) {
+                deviceVulkan12Features.bufferDeviceAddress(true);
+            }
 
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack);
             createInfo.sType$Default();
@@ -203,6 +224,7 @@ public abstract class DeviceManager {
             createInfo.pEnabledFeatures(deviceFeatures.features());
             createInfo.pNext(deviceVulkan11Features);
             createInfo.pNext(deviceVulkan12Features);
+            createInfo.pNext(synchronization2Features);
 
             if (Vulkan.DYNAMIC_RENDERING) {
                 VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeaturesKHR = VkPhysicalDeviceDynamicRenderingFeaturesKHR.calloc(stack);
@@ -234,10 +256,24 @@ public abstract class DeviceManager {
                 }
             }
 
-            createInfo.ppEnabledExtensionNames(asPointerBuffer(enabledExtensions));
-
             if (device.hasExtension("VK_EXT_multi_draw")) {
                 enabledExtensions.add("VK_EXT_multi_draw");
+            }
+
+            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
+                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
+                if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+                    enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                }
+                boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS;
+                for (String ext : net.vulkanmod.vulkan.hybrid.NativeUpscaler.getRequiredDeviceExtensions(
+                        Vulkan.getVkInstance(), physicalDevice, wantDlss)) {
+                    if (device.hasExtension(ext)) {
+                        enabledExtensions.add(ext);
+                    } else {
+                        Initializer.LOGGER.warn("[DeviceManager] Upscaler requested unsupported device extension: {}", ext);
+                    }
+                }
             }
 
             createInfo.ppEnabledExtensionNames(asPointerBuffer(enabledExtensions));

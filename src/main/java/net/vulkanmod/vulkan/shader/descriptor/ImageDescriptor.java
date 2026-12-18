@@ -17,6 +17,19 @@ public class ImageDescriptor implements Descriptor {
     public boolean isReadOnlyLayout;
     private int layout;
     private int mipLevel = -1;
+    private VulkanImage boundImage;
+
+    public ImageDescriptor(int binding, String type, String name, int descriptorType) {
+        this.binding = binding;
+        this.qualifier = type;
+        this.name = name;
+        this.imageIdx = -1;
+        this.descriptorType = descriptorType;
+
+        boolean isStorageImage = isStorageImage();
+        this.useSampler = !isStorageImage;
+        setLayout(isStorageImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
 
     public ImageDescriptor(int binding, String type, String name, int imageIdx, int descriptorType) {
         this.binding = binding;
@@ -67,8 +80,12 @@ public class ImageDescriptor implements Descriptor {
         return mipLevel;
     }
 
+    public void setImage(VulkanImage image) {
+        this.boundImage = image;
+    }
+
     public VulkanImage getImage() {
-        return VTextureSelector.getImage(this.imageIdx);
+        return this.boundImage != null ? this.boundImage : VTextureSelector.getImage(this.imageIdx);
     }
 
     public long getImageView(VulkanImage image) {

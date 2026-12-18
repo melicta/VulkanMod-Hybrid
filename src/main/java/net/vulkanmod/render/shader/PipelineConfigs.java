@@ -34,6 +34,24 @@ public class PipelineConfigs {
                                                                  .addUniform("vec3", "ModelOffset")
                                                                   .build();
 
+    public static final PipelineConfig.UB TERRAIN_GBUFFER_UB0 = PipelineConfig.UB.builder(0, VK_SHADER_STAGE_VERTEX_BIT)
+                                                                          .addUniform("mat4", "MVP")
+                                                                          .addUniform("mat4", "CurrUnjitteredVP")
+                                                                          .addUniform("mat4", "PrevUnjitteredVP")
+                                                                          .addUniform("vec3", "CameraDelta")
+                                                                          .addUniform("int", "CurrentTime")
+                                                                          .build();
+
+    public static final PipelineConfig TERRAIN_GBUFFER = PipelineConfig.builder()
+                                                                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain_gbuffer")
+                                                                 .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain_gbuffer")
+                                                                 .addUB(TERRAIN_GBUFFER_UB0)
+                                                                 .addUB(TERRAIN_UB1)
+                                                                 .addUB(TERRAIN_UB2)
+                                                                 .setPushConstants(TERRAIN_PC)
+                                                                 .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                                                                 .build();
+
     public static final PipelineConfig TERRAIN = PipelineConfig.builder()
                                                         .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain/terrain")
                                                         .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain/terrain")

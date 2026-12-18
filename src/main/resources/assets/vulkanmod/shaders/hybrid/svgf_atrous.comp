@@ -1,0 +1,104 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer SvgfParams {
+    ivec4 renderAndGiSize;
+    ivec4 flags; // x = stepSize, y = hasPrevHistory, z = frameCounter
+} params;
+
+layout (binding = 1) uniform sampler2D gNormalMat;
+layout (binding = 2) uniform sampler2D currDistHistory;
+layout (binding = 3) uniform sampler2D inAtrous;
+
+layout (binding = 4, rgba16f) uniform writeonly image2D outAtrous;
+
+const float KERNEL[3] = float[](1.0, 2.0 / 3.0, 1.0 / 6.0);
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float computeBlurredVariance(ivec2 px, ivec2 size) {
+    float sum = 0.0;
+    float wSum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sp = clamp(px + ivec2(dx, dy), ivec2(0), size - 1);
+            float w = KERNEL[abs(dx)] * KERNEL[abs(dy)];
+            sum += texelFetch(inAtrous, sp, 0).a * w;
+            wSum += w;
+        }
+    }
+    return max(0.0, sum / max(wSum, 1e-4));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = params.renderAndGiSize.xy;
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+
+    float centerDist = texelFetch(currDistHistory, px, 0).r;
+    vec4 centerSample = texelFetch(inAtrous, px, 0);
+    if (centerDist > 1e8) {
+        imageStore(outAtrous, px, vec4(0.0));
+        return;
+    }
+
+    vec4 centerNm = texelFetch(gNormalMat, px, 0);
+    vec3 centerN = length(centerNm.rgb) > 0.001 ? normalize(centerNm.rgb) : vec3(0.0, 1.0, 0.0);
+    uint centerMatId = uint(floor(centerNm.a + 0.001));
+    float centerLum = luminance(centerSample.rgb);
+
+    float blurredVar = computeBlurredVariance(px, size);
+    float phiLum = 3.0 * sqrt(max(blurredVar, 1e-6)) + 0.12;
+    int stepSize = max(1, params.flags.x);
+    float phiDist = max(0.05 * centerDist, 0.03) * float(stepSize);
+
+    vec3 sumColor = centerSample.rgb;
+    float sumVar = centerSample.a;
+    float sumW = 1.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 sp = px + ivec2(dx, dy) * stepSize;
+            if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) {
+                continue;
+            }
+
+            float sDist = texelFetch(currDistHistory, sp, 0).r;
+            if (sDist > 1e8) {
+                continue;
+            }
+
+            vec4 sNm = texelFetch(gNormalMat, sp, 0);
+            vec3 sN = length(sNm.rgb) > 0.001 ? normalize(sNm.rgb) : vec3(0.0);
+            uint sMatId = uint(floor(sNm.a + 0.001));
+            if ((centerMatId == 3u) != (sMatId == 3u)) {
+                continue;
+            }
+
+            vec4 sVal = texelFetch(inAtrous, sp, 0);
+            float sLum = luminance(sVal.rgb);
+
+            float wKernel = KERNEL[abs(dx)] * KERNEL[abs(dy)];
+            float wNorm = pow(max(dot(centerN, sN), 0.0), 64.0);
+            float wDist = exp(-abs(centerDist - sDist) / phiDist);
+            float wLum = exp(-abs(centerLum - sLum) / phiLum);
+
+            float w = wKernel * wNorm * wDist * wLum;
+            sumColor += sVal.rgb * w;
+            sumVar += sVal.a * w * w;
+            sumW += w;
+        }
+    }
+
+    vec3 outColor = sumColor / max(sumW, 1e-4);
+    float outVar = sumVar / max(sumW * sumW, 1e-4);
+    imageStore(outAtrous, px, vec4(outColor, outVar));
+}

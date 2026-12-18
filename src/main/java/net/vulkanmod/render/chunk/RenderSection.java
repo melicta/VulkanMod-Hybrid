@@ -18,6 +18,7 @@ import net.vulkanmod.render.chunk.cull.QuadFacing;
 import net.vulkanmod.render.chunk.graph.GraphDirections;
 import net.vulkanmod.render.chunk.util.Util;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 import org.joml.Vector3d;
 
 import java.util.Collection;
@@ -46,6 +47,8 @@ public class RenderSection {
     public long visibility;
 
     public int xOffset, yOffset, zOffset;
+
+    private volatile VoxelSectionData voxelSectionData;
 
     // Graph-info
     public byte mainDir;
@@ -356,6 +359,14 @@ public class RenderSection {
         return this.containsBlockEntities;
     }
 
+    public VoxelSectionData getVoxelSectionData() {
+        return this.voxelSectionData;
+    }
+
+    public void setVoxelSectionData(VoxelSectionData voxelSectionData) {
+        this.voxelSectionData = voxelSectionData;
+    }
+
     public void updateGlobalBlockEntities(Collection<BlockEntity> fullSet) {
         Set<BlockEntity> sectionSet = compileStatus.globalBlockEntities;
 
@@ -379,6 +390,7 @@ public class RenderSection {
         this.dirty = true;
         this.visibility = 0;
         this.completelyEmpty = true;
+        this.voxelSectionData = null;
 
         this.resetDrawParameters();
     }

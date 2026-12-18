@@ -7,6 +7,7 @@ import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.build.UploadBuffer;
 import net.vulkanmod.render.vertex.QuadSorter;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -23,6 +24,7 @@ public class CompileResult {
     VisibilitySet visibilitySet;
     QuadSorter.SortState transparencyState;
     CompiledSection compiledSection;
+    VoxelSectionData voxelSectionData;
 
     CompileResult(RenderSection renderSection, boolean fullUpdate) {
         this.renderSection = renderSection;
@@ -35,5 +37,6 @@ public class CompileResult {
         this.renderSection.setVisibility(((VisibilitySetExtended)visibilitySet).getVisibility());
         this.renderSection.setCompletelyEmpty(compiledSection.isCompletelyEmpty);
         this.renderSection.setContainsBlockEntities(!blockEntities.isEmpty());
+        this.renderSection.setVoxelSectionData(voxelSectionData);
     }
 }

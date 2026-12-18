@@ -22,6 +22,9 @@ import net.vulkanmod.render.chunk.build.thread.ThreadBuilderPack;
 import net.vulkanmod.render.chunk.cull.QuadFacing;
 import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.VoxelBlockClassifier;
+import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3d;
 import org.joml.Vector3f;
@@ -99,6 +102,14 @@ public class BuildTask extends ChunkTask {
 
         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
 
+        final boolean collectVoxels = HybridConfig.ENABLED;
+        final int[] voxelData = collectVoxels ? new int[VoxelSectionData.VOXELS_PER_SECTION] : null;
+        int[] aabbData = null;
+        final int[] voxelExtra = collectVoxels ? new int[2] : null;
+        int[] emissiveBuf = null;
+        int emissiveIntCount = 0;
+        boolean voxelNonEmpty = false;
+
         for (int y = 0; y < 16; ++y) {
             for (int z = 0; z < 16; ++z) {
                 for (int x = 0; x < 16; ++x) {
@@ -121,12 +132,43 @@ public class BuildTask extends ChunkTask {
                         fluidRenderer.renderLiquid(blockState, fluidState, blockPos);
                     }
 
+                    if (collectVoxels) {
+                        int packedVoxel = VoxelBlockClassifier.classifyAndPack(blockState, fluidState, this.region, blockPos, voxelExtra);
+                        int vIdx = (y << 8) | (z << 4) | x;
+                        voxelData[vIdx] = packedVoxel;
+                        if (voxelExtra[0] != VoxelSectionData.FULL_AABB) {
+                            if (aabbData == null) {
+                                aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                                java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                            }
+                            aabbData[vIdx] = voxelExtra[0];
+                        }
+                        if (packedVoxel != 0) {
+                            voxelNonEmpty = true;
+                            int vtype = packedVoxel >>> 28;
+                            if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
+                                if (emissiveBuf == null) {
+                                    emissiveBuf = new int[32];
+                                } else if (emissiveIntCount + 2 > emissiveBuf.length) {
+                                    emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                                }
+                                int emission = (packedVoxel >>> 24) & 0xF;
+                                emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
+                                emissiveBuf[emissiveIntCount++] = packedVoxel & 0x00FFFFFF;
+                            }
+                        }
+                    }
+
                     if (blockState.getRenderShape() == RenderShape.MODEL) {
                         pos.set(blockPos.getX() & 15, blockPos.getY() & 15, blockPos.getZ() & 15);
                         blockRenderer.renderBlock(blockState, blockPos, pos);
                     }
                 }
             }
+        }
+
+        if (collectVoxels) {
+            compileResult.voxelSectionData = new VoxelSectionData(voxelData, aabbData, emissiveBuf, emissiveIntCount, voxelNonEmpty);
         }
 
         TerrainBuilder trasnlucentTerrainBuilder = bufferBuilders.builder(TerrainRenderType.TRANSLUCENT);

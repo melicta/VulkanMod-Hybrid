@@ -10,6 +10,8 @@ import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
@@ -26,6 +28,8 @@ public class GraphicsPipeline extends Pipeline {
 
     private final VertexFormat vertexFormat;
     private final VertexInputDescription vertexInputDescription;
+    private final int[] colorAttachmentFormats;
+    private final int depthAttachmentFormat;
 
     private long vertShaderModule = 0;
     private long fragShaderModule = 0;
@@ -34,8 +38,11 @@ public class GraphicsPipeline extends Pipeline {
         super(builder.name);
         this.buffers = builder.UBOs;
         this.imageDescriptors = builder.imageDescriptors;
+        this.storageBuffers = builder.storageBuffers;
         this.pushConstants = builder.pushConstants;
         this.vertexFormat = builder.vertexFormat;
+        this.colorAttachmentFormats = builder.colorAttachmentFormats;
+        this.depthAttachmentFormat = builder.depthAttachmentFormat;
 
         this.vertexInputDescription = new VertexInputDescription(this.vertexFormat);
 
@@ -138,29 +145,57 @@ public class GraphicsPipeline extends Pipeline {
             depthStencil.maxDepthBounds(1.0f); // Optional
             depthStencil.stencilTestEnable(false);
 
-            // ===> COLOR BLENDING <===
+            // ===> COLOR BLENDING & TARGET FORMATS <===
 
-            VkPipelineColorBlendAttachmentState.Buffer colorBlendAttachment = VkPipelineColorBlendAttachmentState.calloc(1, stack);
-            colorBlendAttachment.colorWriteMask(state.colorMask_i);
-
-            if (PipelineState.BlendState.enable(state.blendState_i)) {
-                colorBlendAttachment.blendEnable(true);
-                colorBlendAttachment.srcColorBlendFactor(PipelineState.BlendState.getSrcRgbFactor(state.blendState_i));
-                colorBlendAttachment.dstColorBlendFactor(PipelineState.BlendState.getDstRgbFactor(state.blendState_i));
-                colorBlendAttachment.colorBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
-                colorBlendAttachment.srcAlphaBlendFactor(PipelineState.BlendState.getSrcAlphaFactor(state.blendState_i));
-                colorBlendAttachment.dstAlphaBlendFactor(PipelineState.BlendState.getDstAlphaFactor(state.blendState_i));
-                colorBlendAttachment.alphaBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
-            }
-            else {
-                colorBlendAttachment.blendEnable(false);
+            int[] colorFormats;
+            int depthFormat;
+            boolean explicitMrt = this.colorAttachmentFormats != null;
+            if (explicitMrt) {
+                colorFormats = this.colorAttachmentFormats;
+                depthFormat = this.depthAttachmentFormat;
+            } else if (state.targetSignature == 1) {
+                colorFormats = MrtGbuffer.getDefaultColorFormats();
+                depthFormat = MrtGbuffer.DEPTH_FORMAT;
+            } else if (state.targetSignature == 2) {
+                colorFormats = new int[0];
+                depthFormat = ShadowMap.DEPTH_FORMAT;
+            } else {
+                Framebuffer framebuffer = state.renderPass != null
+                        ? state.renderPass.getFramebuffer()
+                        : Renderer.getInstance().getMainPass().getMainFramebuffer();
+                colorFormats = new int[]{framebuffer.getFormat()};
+                depthFormat = framebuffer.getDepthFormat();
             }
 
             VkPipelineColorBlendStateCreateInfo colorBlending = VkPipelineColorBlendStateCreateInfo.calloc(stack);
             colorBlending.sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
             colorBlending.logicOpEnable(PipelineState.LogicOpState.enable(state.logicOp_i));
             colorBlending.logicOp(PipelineState.LogicOpState.decodeFun(state.logicOp_i));
-            colorBlending.pAttachments(colorBlendAttachment);
+            if (colorFormats.length > 0) {
+                VkPipelineColorBlendAttachmentState.Buffer colorBlendAttachments = VkPipelineColorBlendAttachmentState.calloc(colorFormats.length, stack);
+                VkPipelineColorBlendAttachmentState att0 = colorBlendAttachments.get(0);
+                att0.colorWriteMask(state.colorMask_i);
+
+                if (PipelineState.BlendState.enable(state.blendState_i)) {
+                    att0.blendEnable(true);
+                    att0.srcColorBlendFactor(PipelineState.BlendState.getSrcRgbFactor(state.blendState_i));
+                    att0.dstColorBlendFactor(PipelineState.BlendState.getDstRgbFactor(state.blendState_i));
+                    att0.colorBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
+                    att0.srcAlphaBlendFactor(PipelineState.BlendState.getSrcAlphaFactor(state.blendState_i));
+                    att0.dstAlphaBlendFactor(PipelineState.BlendState.getDstAlphaFactor(state.blendState_i));
+                    att0.alphaBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
+                } else {
+                    att0.blendEnable(false);
+                }
+
+                for (int i = 1; i < colorFormats.length; i++) {
+                    VkPipelineColorBlendAttachmentState att = colorBlendAttachments.get(i);
+                    att.blendEnable(false);
+                    att.colorWriteMask(explicitMrt && state.colorMask_i != 0 ? 0xF : 0);
+                }
+
+                colorBlending.pAttachments(colorBlendAttachments);
+            }
             colorBlending.blendConstants(stack.floats(0.0f, 0.0f, 0.0f, 0.0f));
 
             // ===> DYNAMIC STATES <===
@@ -202,15 +237,12 @@ public class GraphicsPipeline extends Pipeline {
                 VkPipelineRenderingCreateInfoKHR renderingInfo = VkPipelineRenderingCreateInfoKHR.calloc(stack);
                 renderingInfo.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR);
 
-                Framebuffer framebuffer;
-                if (state.renderPass != null) {
-                    framebuffer = state.renderPass.getFramebuffer();
+                if (colorFormats.length > 0) {
+                    renderingInfo.pColorAttachmentFormats(stack.ints(colorFormats));
                 } else {
-                    framebuffer = Renderer.getInstance().getMainPass().getMainFramebuffer();
+                    renderingInfo.colorAttachmentCount(0);
                 }
-
-                renderingInfo.pColorAttachmentFormats(stack.ints(framebuffer.getFormat()));
-                renderingInfo.depthAttachmentFormat(framebuffer.getDepthFormat());
+                renderingInfo.depthAttachmentFormat(depthFormat);
                 pipelineInfo.pNext(renderingInfo);
             }
 
@@ -408,6 +440,12 @@ public class GraphicsPipeline extends Pipeline {
                     }
                     else if (type == VertexFormatElement.Type.INT && elementCount == 1) {
                         posDescription.format(VK_FORMAT_R32_SINT);
+                        posDescription.offset(offset);
+
+                        offset += 4;
+                    }
+                    else if (type == VertexFormatElement.Type.UINT && elementCount == 1) {
+                        posDescription.format(VK_FORMAT_R32_UINT);
                         posDescription.offset(offset);
 
                         offset += 4;

@@ -5,6 +5,11 @@ import org.lwjgl.system.MemoryUtil;
 public interface VertexBuilder {
     void vertex(long ptr, float x, float y, float z, int color, float u, float v, int light, int packedNormal);
 
+    default void vertex(long ptr, float x, float y, float z, int color, float u, float v, int light, int packedNormal, int materialAttr) {
+        int combined = (packedNormal & 0x00FFFFFF) | ((materialAttr & 0xFF) << 24);
+        vertex(ptr, x, y, z, color, u, v, light, combined);
+    }
+
     void position(long ptr, float x, float y, float z);
 
     void color(long ptr, int color);
@@ -60,6 +65,30 @@ public interface VertexBuilder {
         @Override
         public void normal(long ptr, int normal) {
 
+        }
+
+        @Override
+        public int getStride() {
+            return VERTEX_SIZE;
+        }
+    }
+
+    /**
+     * 20-byte compressed terrain vertex carrying packed normal (bits 0..23),
+     * materialId (bits 24..27), and emissive level (bits 28..31) at offset 16.
+     */
+    class HybridCompressedVertexBuilder extends CompressedVertexBuilder {
+        private static final int VERTEX_SIZE = 20;
+
+        @Override
+        public void vertex(long ptr, float x, float y, float z, int color, float u, float v, int light, int packedNormal) {
+            super.vertex(ptr, x, y, z, color, u, v, light, packedNormal);
+            MemoryUtil.memPutInt(ptr + 16, packedNormal);
+        }
+
+        @Override
+        public void normal(long ptr, int normal) {
+            MemoryUtil.memPutInt(ptr + 16, normal);
         }
 
         @Override

@@ -126,15 +126,23 @@ public class DefaultMainPass implements MainPass {
     }
 
     public void rebindMainTarget() {
+        Renderer renderer = Renderer.getInstance();
+        if (renderer.isHybridWorldPassActive()) {
+            if (!renderer.isMrtBound()) {
+                renderer.resumeMrtRenderPass();
+            }
+            return;
+        }
+
         VkCommandBuffer commandBuffer = Renderer.getCommandBuffer();
 
         // Do not rebind if the framebuffer is already bound
-        RenderPass boundRenderPass = Renderer.getInstance().getBoundRenderPass();
+        RenderPass boundRenderPass = renderer.getBoundRenderPass();
         if (boundRenderPass == this.mainRenderPass || boundRenderPass == this.auxRenderPass)
             return;
 
-        Renderer.getInstance().endRenderPass(commandBuffer);
-        Renderer.getInstance().beginRenderPass(this.auxRenderPass, this.mainFramebuffer);
+        renderer.endRenderPass(commandBuffer);
+        renderer.beginRenderPass(this.auxRenderPass, this.mainFramebuffer);
     }
 
     @Override
@@ -155,6 +163,10 @@ public class DefaultMainPass implements MainPass {
 
     @Override
     public Framebuffer getMainFramebuffer() {
+        Renderer renderer = Renderer.getInstance();
+        if (renderer.isMrtBound() && renderer.getActiveMrtGbuffer() != null) {
+            return renderer.getActiveMrtGbuffer().asFramebuffer();
+        }
         return mainFramebuffer;
     }
 

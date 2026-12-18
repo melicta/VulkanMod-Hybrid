@@ -1,0 +1,526 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
+import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.VulkanImage;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.nio.FloatBuffer;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Step 4 Direct Lighting manager: runs two-pass ReSTIR DI (temporal RIS + spatial reuse with
+ * 1-ray Voxel DDA visibility over {@link LightGridManager}) plus 4-tap rotated Poisson PCF
+ * directional sun/moon shadows and foliage translucency into demodulated {@code directIrradiance}.
+ */
+public class DirectLightManager {
+
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 3 ivec4 = 256 bytes
+    private static final int PARAMS_BYTES = 256;
+
+    private int width;
+    private int height;
+
+    private VulkanImage blockIrradiance;
+    private VulkanImage sunIrradiance;
+    private final VulkanImage[] distHistory = new VulkanImage[2];
+    private final VulkanImage[] normalHistory = new VulkanImage[2];
+    private final VulkanImage[] resState = new VulkanImage[2];
+    private final VulkanImage[] resStats = new VulkanImage[2];
+    private VulkanImage resStateTmp;
+    private VulkanImage resStatsTmp;
+
+    private StorageBuffer[] paramsBuffers;
+
+    private ComputePipeline temporalPipeline;
+    private StorageBufferDescriptor tParamsDesc;
+    private StorageBufferDescriptor tLightsDesc;
+    private StorageBufferDescriptor tLightGridDesc;
+    private ImageDescriptor tDepthDesc;
+    private ImageDescriptor tNormalDesc;
+    private ImageDescriptor tMotionDesc;
+    private ImageDescriptor tPrevDistDesc;
+    private ImageDescriptor tPrevNormDesc;
+    private ImageDescriptor tResStatePrevDesc;
+    private ImageDescriptor tResStatsPrevDesc;
+    private ImageDescriptor tResStateTmpDesc;
+    private ImageDescriptor tResStatsTmpDesc;
+
+    private ComputePipeline directPipeline;
+    private StorageBufferDescriptor dParamsDesc;
+    private ImageDescriptor dDepthDesc;
+    private ImageDescriptor dNormalDesc;
+    private ImageDescriptor dShadowDesc;
+    private ImageDescriptor dVoxelOccDesc;
+    private ImageDescriptor dVoxelMaskDesc;
+    private ImageDescriptor dResStateTmpDesc;
+    private ImageDescriptor dResStatsTmpDesc;
+    private ImageDescriptor dOutDirectDesc;
+    private ImageDescriptor dOutSunDesc;
+    private ImageDescriptor dOutResStateCurrDesc;
+    private ImageDescriptor dOutResStatsCurrDesc;
+    private ImageDescriptor dOutPrevDistDesc;
+    private ImageDescriptor dOutPrevNormDesc;
+
+    private int currPing = 0;
+    private int lastPrevPing = 1;
+    private int lastCurrPing = 0;
+    private int frameCounter = 0;
+    private boolean hasPrevHistory = false;
+    private boolean prevHistoryValid = false;
+
+    public void init(int width, int height, int framesNum) {
+        this.width = Math.max(1, width);
+        this.height = Math.max(1, height);
+
+        createImages();
+        allocateParamsBuffers(framesNum);
+        createPipelines();
+    }
+
+    private void createImages() {
+        this.blockIrradiance = createComputeTarget("Hybrid BlockIrradiance", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
+        this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
+        this.normalHistory[0] = createComputeTarget("Hybrid NormalHistory_0", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.normalHistory[1] = createComputeTarget("Hybrid NormalHistory_1", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.currPing = 0;
+        this.lastPrevPing = 1;
+        this.lastCurrPing = 0;
+        this.hasPrevHistory = false;
+        this.prevHistoryValid = false;
+    }
+
+    private VulkanImage createComputeTarget(String name, int format) {
+        return VulkanImage.builder(this.width, this.height)
+                .setName(name)
+                .setFormat(format)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+    }
+
+    private void allocateParamsBuffers(int framesNum) {
+        this.paramsBuffers = new StorageBuffer[framesNum];
+        for (int i = 0; i < framesNum; i++) {
+            this.paramsBuffers[i] = new StorageBuffer("Hybrid DirectLightParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
+        }
+    }
+
+    private void createPipelines() {
+        this.tParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tLightGridDesc = new StorageBufferDescriptor(2, "LightGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tDepthDesc = new ImageDescriptor(3, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tNormalDesc = new ImageDescriptor(4, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tMotionDesc = new ImageDescriptor(5, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tPrevDistDesc = new ImageDescriptor(6, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tPrevNormDesc = new ImageDescriptor(7, "sampler2D", "prevNormalHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tResStatePrevDesc = new ImageDescriptor(8, "sampler2D", "resStatePrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tResStatsPrevDesc = new ImageDescriptor(9, "sampler2D", "resStatsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tResStateTmpDesc = new ImageDescriptor(10, "image2D", "outResStateTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.tResStatsTmpDesc = new ImageDescriptor(11, "image2D", "outResStatsTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/restir_di_temporal.comp")
+                .addStorageBuffer(this.tParamsDesc)
+                .addStorageBuffer(this.tLightsDesc)
+                .addStorageBuffer(this.tLightGridDesc)
+                .addImageDescriptor(this.tDepthDesc)
+                .addImageDescriptor(this.tNormalDesc)
+                .addImageDescriptor(this.tMotionDesc)
+                .addImageDescriptor(this.tPrevDistDesc)
+                .addImageDescriptor(this.tPrevNormDesc)
+                .addImageDescriptor(this.tResStatePrevDesc)
+                .addImageDescriptor(this.tResStatsPrevDesc)
+                .addImageDescriptor(this.tResStateTmpDesc)
+                .addImageDescriptor(this.tResStatsTmpDesc)
+                .build();
+
+        this.dParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dShadowDesc = new ImageDescriptor(3, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dResStateTmpDesc = new ImageDescriptor(6, "sampler2D", "resStateTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dResStatsTmpDesc = new ImageDescriptor(7, "sampler2D", "resStatsTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dOutDirectDesc = new ImageDescriptor(8, "image2D", "outBlockIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutResStateCurrDesc = new ImageDescriptor(9, "image2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutResStatsCurrDesc = new ImageDescriptor(10, "image2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutPrevNormDesc = new ImageDescriptor(12, "image2D", "outPrevNormalHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.directPipeline = ComputePipeline.builder("direct_lighting")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/direct_lighting.comp")
+                .addStorageBuffer(this.dParamsDesc)
+                .addImageDescriptor(this.dDepthDesc)
+                .addImageDescriptor(this.dNormalDesc)
+                .addImageDescriptor(this.dShadowDesc)
+                .addImageDescriptor(this.dVoxelOccDesc)
+                .addImageDescriptor(this.dVoxelMaskDesc)
+                .addImageDescriptor(this.dResStateTmpDesc)
+                .addImageDescriptor(this.dResStatsTmpDesc)
+                .addImageDescriptor(this.dOutDirectDesc)
+                .addImageDescriptor(this.dOutResStateCurrDesc)
+                .addImageDescriptor(this.dOutResStatsCurrDesc)
+                .addImageDescriptor(this.dOutPrevDistDesc)
+                .addImageDescriptor(this.dOutPrevNormDesc)
+                .addImageDescriptor(this.dOutSunDesc)
+                .build();
+    }
+
+    public void resize(int newWidth, int newHeight) {
+        int w = Math.max(1, newWidth);
+        int h = Math.max(1, newHeight);
+        if (w == this.width && h == this.height) {
+            return;
+        }
+        freeImages();
+        this.width = w;
+        this.height = h;
+        createImages();
+    }
+
+    public void recreateForFrames(int newFramesNum) {
+        freeParamsBuffers();
+        allocateParamsBuffers(newFramesNum);
+    }
+
+    public void resetHistory() {
+        this.hasPrevHistory = false;
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            Matrix4f invCurrMVP,
+            Vector3f cameraDelta,
+            double camX, double camY, double camZ
+    ) {
+        if (this.blockIrradiance == null || this.sunIrradiance == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+
+        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, cameraDelta, camX, camY, camZ);
+
+        int prevPing = 1 - this.currPing;
+        VulkanImage prevDist = this.distHistory[prevPing];
+        VulkanImage prevNormal = this.normalHistory[prevPing];
+        VulkanImage currDist = this.distHistory[this.currPing];
+        VulkanImage currNormal = this.normalHistory[this.currPing];
+        VulkanImage resStatePrev = this.resState[prevPing];
+        VulkanImage resStatsPrev = this.resStats[prevPing];
+        VulkanImage resStateCurr = this.resState[this.currPing];
+        VulkanImage resStatsCurr = this.resStats[this.currPing];
+
+        int gx = (this.width + 7) / 8;
+        int gy = (this.height + 7) / 8;
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
+        Renderer.pushDebugSection("Hybrid_DirectLight");
+
+        try (MemoryStack stack = stackPush()) {
+            // Ensure previous history images are in SHADER_READ_ONLY_OPTIMAL before temporal pass reads them.
+            transitionToComputeRead(cmd, stack, prevDist);
+            transitionToComputeRead(cmd, stack, prevNormal);
+            transitionToComputeRead(cmd, stack, resStatePrev);
+            transitionToComputeRead(cmd, stack, resStatsPrev);
+
+            transitionToComputeWrite(cmd, stack, this.resStateTmp);
+            transitionToComputeWrite(cmd, stack, this.resStatsTmp);
+
+            this.tParamsDesc.setBuffer(paramsBuf);
+            this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+            this.tLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+            this.tDepthDesc.setImage(gbuffer.getDepth());
+            this.tNormalDesc.setImage(gbuffer.getNormalMat());
+            this.tMotionDesc.setImage(gbuffer.getMotion());
+            this.tPrevDistDesc.setImage(prevDist);
+            this.tPrevNormDesc.setImage(prevNormal);
+            this.tResStatePrevDesc.setImage(resStatePrev);
+            this.tResStatsPrevDesc.setImage(resStatsPrev);
+            this.tResStateTmpDesc.setImage(this.resStateTmp);
+            this.tResStatsTmpDesc.setImage(this.resStatsTmp);
+
+            this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+
+            // Transition temporal outputs to read-only and prepare spatial/direct outputs for compute write.
+            transitionToComputeRead(cmd, stack, this.resStateTmp);
+            transitionToComputeRead(cmd, stack, this.resStatsTmp);
+
+            transitionToComputeWrite(cmd, stack, this.blockIrradiance);
+            transitionToComputeWrite(cmd, stack, this.sunIrradiance);
+            transitionToComputeWrite(cmd, stack, resStateCurr);
+            transitionToComputeWrite(cmd, stack, resStatsCurr);
+            transitionToComputeWrite(cmd, stack, currDist);
+            transitionToComputeWrite(cmd, stack, currNormal);
+
+            this.dParamsDesc.setBuffer(paramsBuf);
+            this.dDepthDesc.setImage(gbuffer.getDepth());
+            this.dNormalDesc.setImage(gbuffer.getNormalMat());
+            this.dShadowDesc.setImage(shadowMap.getDepthImage());
+            this.dVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+            this.dVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+            this.dResStateTmpDesc.setImage(this.resStateTmp);
+            this.dResStatsTmpDesc.setImage(this.resStatsTmp);
+            this.dOutDirectDesc.setImage(this.blockIrradiance);
+            this.dOutResStateCurrDesc.setImage(resStateCurr);
+            this.dOutResStatsCurrDesc.setImage(resStatsCurr);
+            this.dOutPrevDistDesc.setImage(currDist);
+            this.dOutPrevNormDesc.setImage(currNormal);
+            this.dOutSunDesc.setImage(this.sunIrradiance);
+
+            this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+
+            // Transition direct outputs and updated history images for downstream fragment/compute readers.
+            transitionComputeWriteToShaderRead(cmd, stack, this.blockIrradiance);
+            transitionComputeWriteToShaderRead(cmd, stack, this.sunIrradiance);
+            transitionComputeWriteToShaderRead(cmd, stack, resStateCurr);
+            transitionComputeWriteToShaderRead(cmd, stack, resStatsCurr);
+            transitionComputeWriteToShaderRead(cmd, stack, currDist);
+            transitionComputeWriteToShaderRead(cmd, stack, currNormal);
+        }
+
+        Renderer.popDebugSection();
+        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
+
+        this.lastPrevPing = prevPing;
+        this.lastCurrPing = this.currPing;
+        this.prevHistoryValid = this.hasPrevHistory;
+        this.currPing = prevPing;
+        this.hasPrevHistory = true;
+        this.frameCounter++;
+    }
+
+    private void writeParams(
+            StorageBuffer paramsBuf,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            Matrix4f invCurrMVP,
+            Vector3f cameraDelta,
+            double camX, double camY, double camZ
+    ) {
+        long ptr = paramsBuf.getDataPtr();
+        FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 32);
+        invCurrMVP.get(0, fb);
+        shadowMap.getShadowVPMatrix().get(16, fb);
+
+        Vector3f sunDir = shadowMap.getSunDirection();
+        Vector3f sunColor = shadowMap.getSunColor();
+
+        // offset 128: sunDirAndElev
+        MemoryUtil.memPutFloat(ptr + 128L, sunDir.x);
+        MemoryUtil.memPutFloat(ptr + 132L, sunDir.y);
+        MemoryUtil.memPutFloat(ptr + 136L, sunDir.z);
+        MemoryUtil.memPutFloat(ptr + 140L, shadowMap.getRawSunElevation());
+
+        // offset 144: sunColorAndIntensity
+        MemoryUtil.memPutFloat(ptr + 144L, sunColor.x);
+        MemoryUtil.memPutFloat(ptr + 148L, sunColor.y);
+        MemoryUtil.memPutFloat(ptr + 152L, sunColor.z);
+        MemoryUtil.memPutFloat(ptr + 156L, shadowMap.getSunIntensity());
+
+        // offset 160: cameraDeltaAndLightCnt
+        MemoryUtil.memPutFloat(ptr + 160L, cameraDelta.x);
+        MemoryUtil.memPutFloat(ptr + 164L, cameraDelta.y);
+        MemoryUtil.memPutFloat(ptr + 168L, cameraDelta.z);
+        MemoryUtil.memPutFloat(ptr + 172L, (float) lightGrid.getActiveLightCount());
+
+        // offset 176: voxelCamOffset
+        MemoryUtil.memPutFloat(ptr + 176L, (float) (camX - voxelWorld.getOriginBlockX()));
+        MemoryUtil.memPutFloat(ptr + 180L, (float) (camY - voxelWorld.getOriginBlockY()));
+        MemoryUtil.memPutFloat(ptr + 184L, (float) (camZ - voxelWorld.getOriginBlockZ()));
+        MemoryUtil.memPutFloat(ptr + 188L, 0.0f);
+
+        // offset 192: lightGridCamOffset
+        MemoryUtil.memPutFloat(ptr + 192L, (float) (camX - lightGrid.getGridOriginBlockX()));
+        MemoryUtil.memPutFloat(ptr + 196L, (float) (camY - lightGrid.getGridOriginBlockY()));
+        MemoryUtil.memPutFloat(ptr + 200L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
+        MemoryUtil.memPutFloat(ptr + 204L, 0.0f);
+
+        // offset 208: voxelOriginMod + frameCounter
+        MemoryUtil.memPutInt(ptr + 208L, voxelWorld.getOriginBlockX() & 127);
+        MemoryUtil.memPutInt(ptr + 212L, voxelWorld.getOriginBlockY() & 127);
+        MemoryUtil.memPutInt(ptr + 216L, voxelWorld.getOriginBlockZ() & 127);
+        MemoryUtil.memPutInt(ptr + 220L, this.frameCounter);
+
+        // offset 224: lightGridOriginCell + hasPrevHistory
+        MemoryUtil.memPutInt(ptr + 224L, lightGrid.getGridOriginCellX());
+        MemoryUtil.memPutInt(ptr + 228L, lightGrid.getGridOriginCellY());
+        MemoryUtil.memPutInt(ptr + 232L, lightGrid.getGridOriginCellZ());
+        MemoryUtil.memPutInt(ptr + 236L, this.hasPrevHistory ? 1 : 0);
+
+        // offset 240: renderSize + shadowRes
+        MemoryUtil.memPutInt(ptr + 240L, this.width);
+        MemoryUtil.memPutInt(ptr + 244L, this.height);
+        MemoryUtil.memPutInt(ptr + 248L, ShadowMap.RESOLUTION);
+        MemoryUtil.memPutInt(ptr + 252L, 0);
+    }
+
+    private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+        int oldLayout = image.getCurrentLayout();
+        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            return;
+        }
+        long srcStage;
+        long srcAccess;
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            srcAccess = 0L;
+        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+        } else {
+            srcStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+            srcAccess = VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+        }
+        image.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
+    private static void transitionToComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+        int oldLayout = image.getCurrentLayout();
+        if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+            return;
+        }
+        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        image.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                oldLayout, VK_IMAGE_LAYOUT_GENERAL
+        );
+    }
+
+    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+        image.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
+    private void freeImages() {
+        freeImage(this.blockIrradiance);
+        this.blockIrradiance = null;
+        freeImage(this.sunIrradiance);
+        this.sunIrradiance = null;
+        freeImage(this.distHistory[0]);
+        this.distHistory[0] = null;
+        freeImage(this.distHistory[1]);
+        this.distHistory[1] = null;
+        freeImage(this.normalHistory[0]);
+        this.normalHistory[0] = null;
+        freeImage(this.normalHistory[1]);
+        this.normalHistory[1] = null;
+        freeImage(this.resState[0]);
+        this.resState[0] = null;
+        freeImage(this.resState[1]);
+        this.resState[1] = null;
+        freeImage(this.resStats[0]);
+        this.resStats[0] = null;
+        freeImage(this.resStats[1]);
+        this.resStats[1] = null;
+        freeImage(this.resStateTmp);
+        this.resStateTmp = null;
+        freeImage(this.resStatsTmp);
+        this.resStatsTmp = null;
+    }
+
+    private static void freeImage(VulkanImage image) {
+        if (image != null) {
+            image.free();
+        }
+    }
+
+    private void freeParamsBuffers() {
+        if (this.paramsBuffers != null) {
+            for (StorageBuffer buf : this.paramsBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.paramsBuffers = null;
+        }
+    }
+
+    public void cleanUp() {
+        if (this.temporalPipeline != null) {
+            this.temporalPipeline.cleanUp();
+            this.temporalPipeline = null;
+        }
+        if (this.directPipeline != null) {
+            this.directPipeline.cleanUp();
+            this.directPipeline = null;
+        }
+        freeParamsBuffers();
+        freeImages();
+    }
+
+    public VulkanImage getBlockIrradiance() {
+        return this.blockIrradiance;
+    }
+
+    public VulkanImage getSunIrradiance() {
+        return this.sunIrradiance;
+    }
+
+    public VulkanImage getPrevDistHistory() {
+        return this.distHistory[this.lastPrevPing];
+    }
+
+    public VulkanImage getPrevNormalHistory() {
+        return this.normalHistory[this.lastPrevPing];
+    }
+
+    public VulkanImage getCurrDistHistory() {
+        return this.distHistory[this.lastCurrPing];
+    }
+
+    public VulkanImage getCurrNormalHistory() {
+        return this.normalHistory[this.lastCurrPing];
+    }
+
+    /** True once at least two frames have rendered without resize so prevDist/prevNormal hold frame N-1. */
+    public boolean hasPrevFrameHistory() {
+        return this.prevHistoryValid;
+    }
+}

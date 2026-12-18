@@ -1,0 +1,198 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler2D inCloudHistory;
+
+layout (binding = 3, rgba16f) uniform writeonly image2D outCloudCurr;
+
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+float valueNoise3D(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+
+    float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+
+    return mix(
+        mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+        mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+        u.z
+    );
+}
+
+float sampleCloudDensity(vec3 worldPos, float bottomY, float topY, float timeSec) {
+    float h = clamp((worldPos.y - bottomY) / max(topY - bottomY, 1.0), 0.0, 1.0);
+    float heightProfile = smoothstep(0.0, 0.22, h) * smoothstep(1.0, 0.42, h);
+    if (heightProfile <= 0.001) {
+        return 0.0;
+    }
+
+    vec3 wind = vec3(timeSec * 1.4, 0.0, timeSec * 0.55);
+    vec3 p = (worldPos + wind) * vec3(0.0052, 0.011, 0.0052);
+    float n = valueNoise3D(p) * 0.58
+            + valueNoise3D(p * 2.13 + vec3(7.1, 3.3, 5.7)) * 0.28
+            + valueNoise3D(p * 4.31 + vec3(13.4, 1.9, 9.2)) * 0.14;
+
+    float coverage = 0.49;
+    float base = clamp((n - coverage) / (1.0 - coverage), 0.0, 1.0) * heightProfile;
+
+    // Erode cloud edges with higher-frequency billow curl
+    float detail = valueNoise3D((worldPos + wind * 1.3) * 0.022);
+    float eroded = clamp(base - (1.0 - detail) * 0.16, 0.0, 1.0);
+    return eroded;
+}
+
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+void main() {
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = params.renderAndGiSize.zw;
+    if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
+        return;
+    }
+
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    ivec2 fp = giPx * 2;
+    float d00 = texelFetch(gDepth, clamp(fp + ivec2(0, 0), ivec2(0), renderSize - 1), 0).r;
+    float d10 = texelFetch(gDepth, clamp(fp + ivec2(1, 0), ivec2(0), renderSize - 1), 0).r;
+    float d01 = texelFetch(gDepth, clamp(fp + ivec2(0, 1), ivec2(0), renderSize - 1), 0).r;
+    float d11 = texelFetch(gDepth, clamp(fp + ivec2(1, 1), ivec2(0), renderSize - 1), 0).r;
+
+    // Fast forest early-exit when all 4 covered G-Buffer pixels are opaque geometry
+    if (max(max(d00, d10), max(d01, d11)) < 0.999999) {
+        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(giPx) + 0.5) / vec2(giSize);
+    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    // Reconstruct ray direction safely with z=0.0 and z=0.5 (never z=1.0 due to infinite far plane)
+    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+
+    float camY = params.camWorldPosAndTime.y;
+    float bottomY = params.fogParams.y;
+    float topY = params.fogParams.z;
+
+    if (abs(rayDir.y) < 1e-4) {
+        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float t0 = (bottomY - camY) / rayDir.y;
+    float t1 = (topY - camY) / rayDir.y;
+    float tMin = min(t0, t1);
+    float tMax = max(t0, t1);
+    float tEnter = max(0.0, tMin);
+    float tExit = min(1800.0, tMax);
+
+    if (tExit <= tEnter || tEnter > 1600.0) {
+        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Clamp overly long grazing slabs so 10 steps remain crisp without banding
+    tExit = min(tExit, tEnter + 420.0);
+    float stepLen = (tExit - tEnter) / 10.0;
+
+    int frameCounter = params.froxelSize.w;
+    float ign = fract(52.9829189 * fract(dot(vec2(giPx) + vec2(float(frameCounter & 15) * 5.588238), vec2(0.06711056, 0.00583715))));
+
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    vec3 sunCol = params.sunColorAndIntensity.rgb * params.sunColorAndIntensity.w;
+    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+    vec3 skyTop = mix(vec3(0.03, 0.05, 0.12), vec3(0.32, 0.50, 0.85), dayFactor);
+    vec3 skyBottom = mix(vec3(0.015, 0.02, 0.05), vec3(0.16, 0.24, 0.38), dayFactor);
+
+    float cosTheta = dot(rayDir, sunDir);
+    float hgPhase = mix(phaseHG(cosTheta, 0.65), phaseHG(cosTheta, -0.25), 0.28) * 12.56637; // normalized ~isotropic=1
+    float silverBoost = 1.0 + 1.4 * pow(max(cosTheta, 0.0), 8.0);
+
+    vec3 camWorld = vec3(params.camWorldPosAndTime.x, camY, params.camWorldPosAndTime.z);
+    float timeSec = params.camWorldPosAndTime.w;
+
+    vec3 accumScatter = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int s = 0; s < 10; ++s) {
+        float t = tEnter + (float(s) + ign) * stepLen;
+        vec3 wp = camWorld + rayDir * t;
+        float dens = sampleCloudDensity(wp, bottomY, topY, timeSec);
+
+        if (dens > 0.001) {
+            // 2-tap self-shadow along sunDir inside cloud slab
+            float dSun1 = sampleCloudDensity(wp + sunDir * 14.0, bottomY, topY, timeSec);
+            float dSun2 = sampleCloudDensity(wp + sunDir * 36.0, bottomY, topY, timeSec);
+            float opticalSun = (dSun1 * 16.0 + dSun2 * 28.0) * 0.055;
+            float sunTrans = exp(-opticalSun) * 0.78 + 0.22 * exp(-opticalSun * 0.25);
+
+            float hFrac = clamp((wp.y - bottomY) / max(topY - bottomY, 1.0), 0.0, 1.0);
+            vec3 ambient = mix(skyBottom, skyTop, hFrac);
+            vec3 inScatter = sunCol * (sunTrans * hgPhase * silverBoost * 0.65) + ambient * 0.62;
+
+            float sigma = dens * 0.075 * stepLen;
+            float stepT = exp(-sigma);
+            vec3 stepScat = inScatter * (1.0 - stepT);
+
+            accumScatter += transmittance * stepScat;
+            transmittance *= stepT;
+            if (transmittance < 0.02) {
+                transmittance = 0.0;
+                break;
+            }
+        }
+    }
+
+    // Horizon distance fade so clouds blend gently into distant sky
+    float horizonFade = 1.0 - smoothstep(550.0, 1750.0, tEnter);
+    vec4 currCloud = vec4(accumScatter * horizonFade, mix(1.0, transmittance, horizonFade));
+
+    // Temporal reprojection of sky direction via PrevUnjitteredVP
+    if (params.lightGridOriginCell.w != 0) {
+        vec4 prevClip = params.prevUnjitteredVP * vec4(rayDir * 500.0, 1.0);
+        if (prevClip.w > 0.001) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+                vec4 prevCloud = texture(inCloudHistory, prevUV);
+                currCloud = mix(prevCloud, currCloud, 0.14);
+            }
+        }
+    }
+
+    imageStore(outCloudCurr, giPx, currCloud);
+}

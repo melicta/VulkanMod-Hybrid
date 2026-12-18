@@ -1,0 +1,104 @@
+#version 460
+
+layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0, std430) readonly buffer LightGridParams {
+    ivec4 gridOriginCellAndCount;
+};
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) writeonly buffer LightGridBuf {
+    uint cells[];
+};
+
+const uint GRID_XZ = 64u;
+const uint GRID_Y = 32u;
+const uint CELL_INTS = 8u;
+const uint MAX_CELL_LIGHTS = 7u;
+
+shared vec4 sPosRadius[64];
+shared float sPower[64];
+
+void main() {
+    ivec3 toroidalCell = ivec3(gl_GlobalInvocationID.xyz);
+    int lightCount = gridOriginCellAndCount.w;
+
+    ivec3 originWrapped = ivec3(
+        gridOriginCellAndCount.x & 63,
+        gridOriginCellAndCount.y & 31,
+        gridOriginCellAndCount.z & 63
+    );
+    ivec3 relCell = ivec3(
+        (toroidalCell.x - originWrapped.x) & 63,
+        (toroidalCell.y - originWrapped.y) & 31,
+        (toroidalCell.z - originWrapped.z) & 63
+    );
+
+    vec3 cellMin = vec3(relCell * 2);
+    vec3 cellMax = cellMin + vec3(2.0);
+
+    uint bestIdx[7];
+    float bestScore[7];
+    uint count = 0u;
+    for (uint k = 0u; k < MAX_CELL_LIGHTS; ++k) {
+        bestIdx[k] = 0u;
+        bestScore[k] = -1.0;
+    }
+
+    int localIdx = int(gl_LocalInvocationIndex);
+    for (int base = 0; base < lightCount; base += 64) {
+        int idx = base + localIdx;
+        if (idx < lightCount) {
+            sPosRadius[localIdx] = lights[idx].posAndRadius;
+            sPower[localIdx] = lights[idx].colorAndPower.w;
+        }
+        barrier();
+
+        int batchSize = min(64, lightCount - base);
+        for (int j = 0; j < batchSize; ++j) {
+            vec4 pr = sPosRadius[j];
+            vec3 closest = clamp(pr.xyz, cellMin, cellMax);
+            vec3 diff = pr.xyz - closest;
+            float dist2 = dot(diff, diff);
+            float r = pr.w;
+            if (dist2 <= r * r) {
+                float score = sPower[j] / (dist2 + 0.5);
+                uint lightId = uint(base + j);
+                if (count < MAX_CELL_LIGHTS) {
+                    bestIdx[count] = lightId;
+                    bestScore[count] = score;
+                    count++;
+                } else {
+                    uint minSlot = 0u;
+                    float minScore = bestScore[0];
+                    for (uint k = 1u; k < MAX_CELL_LIGHTS; ++k) {
+                        if (bestScore[k] < minScore) {
+                            minScore = bestScore[k];
+                            minSlot = k;
+                        }
+                    }
+                    if (score > minScore) {
+                        bestIdx[minSlot] = lightId;
+                        bestScore[minSlot] = score;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    uint cellFlat = (uint(toroidalCell.y) * GRID_XZ + uint(toroidalCell.z)) * GRID_XZ + uint(toroidalCell.x);
+    uint outBase = cellFlat * CELL_INTS;
+    cells[outBase] = count;
+    for (uint k = 0u; k < MAX_CELL_LIGHTS; ++k) {
+        cells[outBase + 1u + k] = (k < count) ? bestIdx[k] : 0u;
+    }
+}

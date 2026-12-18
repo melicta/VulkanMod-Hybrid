@@ -1,0 +1,23 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer UpscaleParams {
+    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
+    vec4 exposureParams;
+} params;
+
+layout (binding = 1) uniform sampler2D inHdrColor;
+layout (binding = 2, rgba16f) uniform writeonly image2D outUpscaledHdr;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dispSize = params.displayAndRenderSize.xy;
+    if (px.x >= dispSize.x || px.y >= dispSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dispSize);
+    vec3 hdr = texture(inHdrColor, uv).rgb;
+    imageStore(outUpscaledHdr, px, vec4(max(hdr, vec3(0.0)), 1.0));
+}

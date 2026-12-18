@@ -31,3 +31,6 @@ bin/
 # fabric
 
 run/
+
+# native upscaler build intermediates
+native/upscaler/build/

@@ -1,0 +1,165 @@
+#version 460
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform sampler2D shadowMap;
+layout (binding = 4) uniform sampler3D inFroxelPrev;
+
+layout (binding = 5, rgba16f) uniform writeonly image3D outFroxelRaw;
+
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+float evalShadowSingleTap(vec3 camRelPos) {
+    if (params.sunColorAndIntensity.w <= 0.001) {
+        return 0.0;
+    }
+    vec4 sc = params.shadowVP * vec4(camRelPos, 1.0);
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 0.40;
+    }
+    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float mapZ = texture(shadowMap, suv).r;
+    float vis = ((ndc.z - 0.0012) <= mapZ) ? 1.0 : 0.0;
+    float xyFade = smoothstep(0.86, 1.0, edgeDist);
+    float zFade = smoothstep(0.86, 1.0, ndc.z);
+    float borderBlend = max(xyFade, zFade);
+    return mix(vis, 0.40, borderBlend);
+}
+
+vec3 evalLightGridScatter(vec3 camRelPos) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    vec3 posGridLocal = camRelPos + params.lightGridCamOffset.xyz;
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 toroidalCell = ivec3(
+        (params.lightGridOriginCell.x + relCell.x) & 63,
+        (params.lightGridOriginCell.y + relCell.y) & 31,
+        (params.lightGridOriginCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 8u;
+    uint count = min(cells[cellBase], 7u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+
+    vec3 accum = vec3(0.0);
+    uint checks = min(count, 2u);
+    for (uint i = 0u; i < checks; ++i) {
+        uint lightIdx = cells[cellBase + 1u + i];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - camRelPos;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) {
+            continue;
+        }
+        float rRatio = sqrt(dist2) / max(radius, 1.0);
+        float r4 = rRatio * rRatio * rRatio * rRatio;
+        float window = clamp(1.0 - r4, 0.0, 1.0);
+        window *= window;
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * 0.14 * window / max(dist2, 0.6));
+    }
+    return accum;
+}
+
+void main() {
+    ivec3 fCoord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 fSize = params.froxelSize.xyz;
+    if (any(greaterThanEqual(fCoord, fSize))) {
+        return;
+    }
+
+    int frameCounter = params.froxelSize.w;
+    float jitterZ = fract(52.9829189 * fract(dot(vec2(fCoord.xy) + vec2(float(frameCounter & 15) * 3.17, float(fCoord.z) * 1.91), vec2(0.06711056, 0.00583715))));
+
+    vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
+    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+
+    float nearD = params.cameraDeltaAndNear.w;
+    float farD = params.fogParams.x;
+    float t = (float(fCoord.z) + 0.25 + 0.5 * jitterZ) / float(fSize.z);
+    float dist = nearD + (farD - nearD) * (t * t);
+
+    vec3 camRelPos = rayDir * dist;
+    float worldY = params.camWorldPosAndTime.y + camRelPos.y;
+
+    // Crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
+    float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+    float density = 0.00065 + 0.0014 * heightMask;
+
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    float sunVis = evalShadowSingleTap(camRelPos);
+    float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
+    vec3 sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
+
+    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+    vec3 ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask);
+    vec3 blockScatter = evalLightGridScatter(camRelPos);
+
+    vec3 totalScatter = (sunInscatter + ambientFog + blockScatter) * density;
+    vec4 currVal = vec4(totalScatter, density);
+
+    if (params.lightGridOriginCell.w != 0) {
+        vec3 prevCamRel = camRelPos + params.cameraDeltaAndNear.xyz;
+        float prevDist = length(prevCamRel);
+        vec4 prevClip = params.prevUnjitteredVP * vec4(prevCamRel, 1.0);
+        if (prevClip.w > 0.001 && prevDist >= nearD && prevDist <= farD) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            float prevW = sqrt(clamp((prevDist - nearD) / (farD - nearD), 0.0, 1.0));
+            if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+                vec4 prevVal = texture(inFroxelPrev, vec3(prevUV, prevW));
+                currVal = mix(prevVal, currVal, 0.18);
+            }
+        }
+    }
+
+    imageStore(outFroxelRaw, fCoord, currVal);
+}

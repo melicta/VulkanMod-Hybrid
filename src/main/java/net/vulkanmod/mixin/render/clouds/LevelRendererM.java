@@ -9,6 +9,7 @@ import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.render.profiling.Profiler;
 import net.vulkanmod.render.sky.CloudRenderer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.At;
@@ -27,6 +28,10 @@ public abstract class LevelRendererM {
     @Inject(method = "addCloudsPass", at = @At("HEAD"), cancellable = true)
     public void addCloudsPass(FrameGraphBuilder frameGraphBuilder, CloudStatus cloudStatus, Vec3 camPos, long gameTime, float partialTicks,
                               int cloudColor, float cloudHeight, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            ci.cancel();
+            return;
+        }
         if (this.vmCloudRenderer == null) {
             this.vmCloudRenderer = new CloudRenderer();
         }

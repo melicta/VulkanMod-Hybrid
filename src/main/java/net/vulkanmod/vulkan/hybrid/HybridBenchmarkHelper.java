@@ -1,0 +1,544 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.WallTorchBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.Vulkan;
+
+/**
+ * Opt-in benchmark scene setup helper activated only when {@code -Dvulkanmod.hybrid.benchScene=...}
+ * is specified. Configures deterministic camera/lighting/world geometry for 3440x1440 profiling.
+ */
+public final class HybridBenchmarkHelper {
+
+    private static final int WARMUP_RESET_FRAME = 80;
+
+    private static boolean sceneScheduled = false;
+    private static volatile boolean sceneBuilt = false;
+    private static boolean statsReset = false;
+    private static volatile double targetX = 0.5;
+    private static volatile double targetY = 80.0;
+    private static volatile double targetZ = 0.5;
+    private static volatile float targetYaw = 0.0f;
+    private static volatile float targetPitch = 5.0f;
+    private static volatile long lockedDayTime = 3500L;
+
+    private HybridBenchmarkHelper() {
+    }
+
+    public static void onRenderLevelHead(HybridWorldRenderer hybrid) {
+        Minecraft mc = Minecraft.getInstance();
+        LocalPlayer clientPlayer = mc.player;
+        if (clientPlayer == null) {
+            return;
+        }
+
+        if (HybridConfig.BENCH_LOG_FRAMES || !HybridConfig.BENCH_SCENE.isBlank()) {
+            mc.options.pauseOnLostFocus = false;
+            if (mc.screen != null) {
+                mc.setScreen(null);
+            }
+            if (mc.options.enableVsync().get()) {
+                mc.options.enableVsync().set(false);
+                Vulkan.setVsync(false);
+            }
+            if (mc.options.framerateLimit().get() < 260) {
+                mc.options.framerateLimit().set(260);
+            }
+            if (Renderer.getInstance().getSwapChain().isVsync()) {
+                Vulkan.setVsync(false);
+            }
+        }
+
+        if (HybridConfig.BENCH_SCENE.isBlank()) {
+            return;
+        }
+
+        MinecraftServer server = mc.getSingleplayerServer();
+        if (server == null) {
+            return;
+        }
+
+        if (!sceneScheduled) {
+            sceneScheduled = true;
+            if ("forest".equals(HybridConfig.BENCH_SCENE) || "day".equals(HybridConfig.BENCH_SCENE)) {
+                if (mc.options.renderDistance().get() < 16) {
+                    mc.options.renderDistance().set(16);
+                }
+            }
+            String scene = HybridConfig.BENCH_SCENE;
+            server.execute(() -> setupSceneOnServer(server, scene));
+        }
+
+        if (sceneBuilt) {
+            float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
+            float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
+            clientPlayer.setPos(targetX, targetY, targetZ);
+            clientPlayer.xo = targetX;
+            clientPlayer.yo = targetY;
+            clientPlayer.zo = targetZ;
+            clientPlayer.setDeltaMovement(0.0, 0.0, 0.0);
+            clientPlayer.setYRot(yaw);
+            clientPlayer.yRotO = yaw;
+            clientPlayer.setXRot(pitch);
+            clientPlayer.xRotO = pitch;
+            clientPlayer.getAbilities().flying = true;
+
+            if (hybrid != null && !statsReset && hybrid.getWorldFrameCounter() >= WARMUP_RESET_FRAME) {
+                statsReset = true;
+                GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+                if (profiler != null) {
+                    profiler.resetBenchStats();
+                }
+                Initializer.LOGGER.info("[HybridBench] Warmup complete at frame {}; recording steady-state metrics for '{}'",
+                        hybrid.getWorldFrameCounter(), HybridConfig.BENCH_SCENE);
+            }
+        }
+    }
+
+    public static void logBenchmarkSummaryIfEnabled() {
+        if (HybridConfig.BENCH_SCENE.isBlank() && !HybridConfig.BENCH_LOG_FRAMES) {
+            return;
+        }
+        GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+        if (profiler != null) {
+            String label = HybridConfig.BENCH_SCENE.isBlank() ? "custom" : HybridConfig.BENCH_SCENE;
+            Initializer.LOGGER.info("{}", profiler.formatBenchReport(label));
+        }
+        HybridWorldRenderer hybrid = Renderer.getInstance() != null ? Renderer.getInstance().getHybridWorldRenderer() : null;
+        UpscalerManager up = hybrid != null ? hybrid.getUpscalerManager() : null;
+        if (up != null) {
+            Initializer.LOGGER.info("[HybridExposure] adaptedExp={}, rawAvgLum={}",
+                    String.format(java.util.Locale.ROOT, "%.3f", up.getLastAdaptedExposure()),
+                    String.format(java.util.Locale.ROOT, "%.4f", up.getLastAvgLum()));
+        }
+    }
+
+    private static void setupSceneOnServer(MinecraftServer server, String scene) {
+        ServerLevel level = server.getLevel(Level.OVERWORLD);
+        if (level == null || server.getPlayerList().getPlayers().isEmpty()) {
+            sceneScheduled = false;
+            return;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayers().get(0);
+        player.setGameMode(GameType.CREATIVE);
+        player.getAbilities().mayfly = true;
+        player.getAbilities().flying = true;
+        player.onUpdateAbilities();
+
+        level.setWeatherParameters(12000, 0, false, false);
+
+        switch (scene) {
+            case "hall" -> setupHallScene(level, player);
+            case "sunroom" -> setupSunroomScene(level, player);
+            case "cave" -> setupCaveScene(level, player, false);
+            case "cave_far" -> setupCaveScene(level, player, true);
+            case "cave_leak" -> setupCaveLeakScene(level, player);
+            case "partial" -> setupPartialScene(level, player);
+            case "night" -> setupNightScene(level, player);
+            case "forest" -> setupForestScene(level, player);
+            case "day" -> setupDayScene(level, player);
+            default -> setupDayScene(level, player);
+        }
+
+        if (HybridConfig.TEST_DAY_TIME >= 0L) {
+            lockedDayTime = HybridConfig.TEST_DAY_TIME;
+        }
+        level.setDayTime(lockedDayTime);
+        float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
+        float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
+        player.connection.teleport(targetX, targetY, targetZ, yaw, pitch);
+        sceneBuilt = true;
+        Initializer.LOGGER.info("[HybridBench] Scene '{}' prepared at ({}, {}, {}), yaw={}, pitch={}, dayTime={}",
+                scene, targetX, targetY, targetZ, yaw, pitch, lockedDayTime);
+    }
+
+    private static void setupHallScene(ServerLevel level, ServerPlayer player) {
+        final int minX = -19, maxX = 19;
+        final int minY = 110, maxY = 119;
+        final int minZ = -19, maxZ = 19;
+
+        for (int cz = -2; cz <= 2; cz++) {
+            for (int cx = -2; cx <= 2; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState deepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    boolean isWall = (x == minX || x == maxX || z == minZ || z == maxZ);
+                    boolean isFloor = (y == minY);
+                    boolean isRoof = (y == maxY);
+                    if (isFloor) {
+                        boolean stripe = ((x + z) & 3) == 0;
+                        level.setBlock(pos, stripe ? deepslate : stoneBricks, 2);
+                    } else if (isRoof || isWall) {
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Two 2x8x2 stone-brick pillars in mid-hall casting shadows toward the 34m far wall.
+        buildPillar(level, -5, 2, minY + 1, maxY - 1, stoneBricks);
+        buildPillar(level, 5, 2, minY + 1, maxY - 1, stoneBricks);
+
+        // Distant glowstone & sea lanterns on far wall (~33m away) and side walls (~25m away).
+        BlockState glowstone = Blocks.GLOWSTONE.defaultBlockState();
+        BlockState seaLantern = Blocks.SEA_LANTERN.defaultBlockState();
+        level.setBlock(new BlockPos(-12, 114, 18), glowstone, 2);
+        level.setBlock(new BlockPos(-12, 115, 18), glowstone, 2);
+        level.setBlock(new BlockPos(0, 114, 18), seaLantern, 2);
+        level.setBlock(new BlockPos(12, 114, 18), glowstone, 2);
+        level.setBlock(new BlockPos(12, 115, 18), glowstone, 2);
+        level.setBlock(new BlockPos(-18, 114, 8), glowstone, 2);
+        level.setBlock(new BlockPos(18, 114, 8), seaLantern, 2);
+        // Side-front key light so pillars cast clear shadows across the hall floor and far wall.
+        level.setBlock(new BlockPos(-13, 114, -4), glowstone, 2);
+        level.setBlock(new BlockPos(-13, 115, -4), glowstone, 2);
+
+        targetX = 0.5;
+        targetY = 112.0;
+        targetZ = -15.0;
+        targetYaw = 0.0f;
+        targetPitch = 2.0f;
+        lockedDayTime = 18000L;
+    }
+
+    private static void setupSunroomScene(ServerLevel level, ServerPlayer player) {
+        // 24x9x24 stone-brick room with a large sunlit east doorway/window (+X) onto a bright sandstone floor
+        // and zero emissive lights, testing pure sunlit multi-bounce GI onto shaded indoor walls & ceiling.
+        final int minX = -12, maxX = 12;
+        final int minY = 110, maxY = 118;
+        final int minZ = -12, maxZ = 12;
+
+        for (int cz = -2; cz <= 3; cz++) {
+            for (int cx = -2; cx <= 3; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState sandstone = Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    boolean isWall = (x == minX || x == maxX || z == minZ || z == maxZ);
+                    boolean isFloor = (y == minY);
+                    boolean isRoof = (y == maxY);
+                    // Sunlit 8x6 opening on +X wall (morning sun at dayTime=1500 shines from +X onto sandstone floor)
+                    boolean isOpening = (x == maxX && z >= -2 && z <= 6 && y >= minY + 1 && y <= minY + 6);
+                    if (isOpening) {
+                        level.setBlock(pos, air, 2);
+                    } else if (isFloor) {
+                        level.setBlock(pos, sandstone, 2);
+                    } else if (isRoof || isWall) {
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+        // Clear exterior directly outside the +X opening so morning sun enters unobstructed
+        for (int y = minY; y <= maxY + 10; y++) {
+            for (int z = -12; z <= 14; z++) {
+                for (int x = maxX + 1; x <= maxX + 24; x++) {
+                    level.setBlock(pos.set(x, y, z), (y == minY) ? sandstone : air, 2);
+                }
+            }
+        }
+
+        targetX = -9.0;
+        targetY = 112.5;
+        targetZ = -9.0;
+        targetYaw = -40.0f;
+        targetPitch = 0.0f;
+        lockedDayTime = 1500L;
+    }
+
+    private static void setupCaveScene(ServerLevel level, ServerPlayer player, boolean farView) {
+        // 30x14x30 natural stone & dirt cave with a 4x4 roof skylight shaft at dayTime=4500.
+        // Also places glowstone directly behind the 1-block-thick back wall (+Z) to verify 0 light leaks.
+        final int minX = -15, maxX = 12;
+        final int minY = 104, maxY = 117;
+        final int minZ = -16, maxZ = 12;
+
+        for (int cz = -2; cz <= 2; cz++) {
+            for (int cx = -2; cx <= 2; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState deepslate = Blocks.DEEPSLATE.defaultBlockState();
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        for (int y = minY; y <= maxY + 24; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    boolean inShaft = (x >= -2 && x <= 1 && z >= 2 && z <= 5 && y >= maxY);
+                    if (y > maxY) {
+                        level.setBlock(pos, air, 2);
+                        continue;
+                    }
+                    boolean isWall = (x == minX || x == maxX || z == minZ || z == maxZ);
+                    boolean isFloor = (y == minY);
+                    boolean isRoof = (y == maxY && !inShaft);
+                    // Stepped natural stone/dirt cave ledge: upper sunlit stone blocks + shaded lower/adjacent stone & dirt 1-2m away
+                    boolean isUpperLedge = (x >= -11 && x <= -5 && z >= -2 && z <= 5 && y <= minY + 6);
+                    boolean isLowerStep = (x >= -4 && x <= -2 && z >= -3 && z <= 5 && y <= minY + 2);
+                    boolean isSideStep = (x >= -11 && x <= -5 && z >= -5 && z <= -3 && y <= minY + 4);
+                    if (inShaft) {
+                        level.setBlock(pos, air, 2);
+                    } else if (isUpperLedge) {
+                        level.setBlock(pos, (y >= minY + 4) ? stone : dirt, 2);
+                    } else if (isLowerStep || isSideStep) {
+                        level.setBlock(pos, (y >= minY + 2) ? stone : dirt, 2);
+                    } else if (isFloor) {
+                        level.setBlock(pos, ((x + z) & 2) == 0 ? dirt : deepslate, 2);
+                    } else if (isRoof || isWall) {
+                        boolean dirtPatch = (((x * 3 + y * 5 + z * 7) & 7) == 0);
+                        level.setBlock(pos, dirtPatch ? dirt : stone, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Place bright glowstone directly behind the 1-block-thick back wall (z = maxZ + 1) to test 0% wall leak
+        BlockState glowstone = Blocks.GLOWSTONE.defaultBlockState();
+        for (int y = minY + 2; y <= minY + 5; y++) {
+            for (int x = -8; x <= -4; x++) {
+                level.setBlock(pos.set(x, y, maxZ + 1), glowstone, 2);
+            }
+        }
+
+        if (farView) {
+            targetX = 9.0;
+            targetY = 107.0;
+            targetZ = -13.0;
+            targetYaw = 42.0f;
+            targetPitch = 4.0f;
+        } else {
+            targetX = 5.5;
+            targetY = 107.0;
+            targetZ = -6.0;
+            targetYaw = 50.0f;
+            targetPitch = 4.0f;
+        }
+        lockedDayTime = 4500L;
+    }
+
+    private static void setupPartialScene(ServerLevel level, ServerPlayer player) {
+        final int minX = -12, maxX = 12;
+        final int minY = 110, maxY = 118;
+        final int minZ = -12, maxZ = 12;
+
+        for (int cz = -2; cz <= 2; cz++) {
+            for (int cx = -2; cx <= 2; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState smoothStone = Blocks.SMOOTH_STONE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        for (int y = minY; y <= maxY + 12; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    if (y == minY) {
+                        level.setBlock(pos, ((x + z) & 1) == 0 ? stoneBricks : smoothStone, 2);
+                    } else if (z == maxZ && y <= minY + 5) {
+                        // Back wall to mount wall torches cleanly
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else if (x >= 2 && z >= -2 && y == minY + 6) {
+                        // Overhang on the right (+X) half so both sunlit and shaded partial blocks appear
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Wall torches mounted on back wall (facing NORTH = -Z toward camera)
+        BlockState wallTorchNorth = Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING, Direction.NORTH);
+        level.setBlock(pos.set(-5, minY + 3, maxZ - 1), wallTorchNorth, 2);
+        level.setBlock(pos.set(5, minY + 3, maxZ - 1), wallTorchNorth, 2);
+
+        // Floor torch and hanging/standing lanterns
+        level.setBlock(pos.set(0, minY + 1, 2), Blocks.TORCH.defaultBlockState(), 2);
+        level.setBlock(pos.set(4, minY + 1, 1), Blocks.LANTERN.defaultBlockState(), 2);
+
+        // 1-layer snow strips near torch & sunlight
+        BlockState snow1 = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1);
+        for (int x = -7; x <= -2; x++) {
+            for (int z = -2; z <= 3; z++) {
+                level.setBlock(pos.set(x, minY + 1, z), snow1, 2);
+            }
+        }
+        for (int x = 2; x <= 6; x++) {
+            level.setBlock(pos.set(x, minY + 1, 3), snow1, 2);
+        }
+
+        // Oak fences, slabs, stairs, and carpet
+        BlockState fence = Blocks.OAK_FENCE.defaultBlockState();
+        for (int x = -6; x <= 6; x += 2) {
+            level.setBlock(pos.set(x, minY + 1, 5), fence, 2);
+            level.setBlock(pos.set(x, minY + 2, 5), fence, 2);
+        }
+        BlockState bottomSlab = Blocks.STONE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
+        BlockState topSlab = Blocks.STONE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
+        BlockState stairNorth = Blocks.STONE_BRICK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.SOUTH);
+        for (int x = -3; x <= 3; x++) {
+            level.setBlock(pos.set(x, minY + 1, -1), bottomSlab, 2);
+            level.setBlock(pos.set(x, minY + 2, 8), topSlab, 2);
+        }
+        for (int x = -2; x <= 2; x++) {
+            level.setBlock(pos.set(x, minY + 1, 7), stairNorth, 2);
+        }
+        level.setBlock(pos.set(2, minY + 1, 0), Blocks.WHITE_CARPET.defaultBlockState(), 2);
+        level.setBlock(pos.set(3, minY + 1, 0), Blocks.WHITE_CARPET.defaultBlockState(), 2);
+
+        targetX = 0.5;
+        targetY = minY + 3.2;
+        targetZ = -7.5;
+        targetYaw = 0.0f;
+        targetPitch = 15.0f;
+        lockedDayTime = 3500L;
+    }
+
+    private static void setupCaveLeakScene(ServerLevel level, ServerPlayer player) {
+        setupCaveScene(level, player, true);
+        // Stand in open cave air at z=7.5 (past the z<=5 ledge) aiming straight at the 1-block stone back wall (z=12)
+        // directly in front of the hidden 4x4 glowstone cluster at z=13.
+        targetX = -5.5;
+        targetY = 107.5;
+        targetZ = 7.5;
+        targetYaw = 0.0f;
+        targetPitch = 0.0f;
+        lockedDayTime = 4500L;
+    }
+
+    private static void buildPillar(ServerLevel level, int x0, int z0, int y0, int y1, BlockState state) {
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int y = y0; y <= y1; y++) {
+            for (int dz = 0; dz < 2; dz++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    level.setBlock(pos.set(x0 + dx, y, z0 + dz), state, 2);
+                }
+            }
+        }
+    }
+
+    private static void setupNightScene(ServerLevel level, ServerPlayer player) {
+        int bx = (int) Math.floor(player.getX());
+        int bz = (int) Math.floor(player.getZ());
+        level.getChunk(bx >> 4, bz >> 4);
+        int camSurfaceY = Math.max((int) Math.floor(player.getY()),
+                level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz));
+        clearHeadroom(level, bx, camSurfaceY, bz);
+
+        // Place distant emissive light beacons 22m, 30m, 38m along +Z so LightGrid & ReSTIR DI illuminate trees/ground.
+        placeLightPost(level, bx - 5, bz + 22, Blocks.GLOWSTONE.defaultBlockState());
+        placeLightPost(level, bx + 5, bz + 30, Blocks.SEA_LANTERN.defaultBlockState());
+        placeLightPost(level, bx, bz + 38, Blocks.GLOWSTONE.defaultBlockState());
+
+        targetX = bx + 0.5;
+        targetY = camSurfaceY + 2.5;
+        targetZ = bz + 0.5;
+        targetYaw = 0.0f;
+        targetPitch = 6.0f;
+        lockedDayTime = 18000L;
+    }
+
+    private static void placeLightPost(ServerLevel level, int x, int z, BlockState lightBlock) {
+        level.getChunk(x >> 4, z >> 4);
+        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        if (y <= level.getMinY() + 1) {
+            y = 64;
+        }
+        BlockState cobble = Blocks.COBBLESTONE.defaultBlockState();
+        level.setBlock(new BlockPos(x, y, z), cobble, 2);
+        level.setBlock(new BlockPos(x, y + 1, z), cobble, 2);
+        level.setBlock(new BlockPos(x, y + 2, z), lightBlock, 2);
+        level.setBlock(new BlockPos(x, y + 3, z), lightBlock, 2);
+    }
+
+    private static void setupForestScene(ServerLevel level, ServerPlayer player) {
+        int bx = (int) Math.floor(player.getX());
+        int bz = (int) Math.floor(player.getZ());
+        level.getChunk(bx >> 4, bz >> 4);
+        int camSurfaceY = Math.max((int) Math.floor(player.getY()),
+                level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz));
+        targetX = bx + 0.5;
+        targetY = camSurfaceY + 12.0;
+        targetZ = bz + 0.5;
+        targetYaw = 15.0f;
+        targetPitch = 14.0f;
+        lockedDayTime = 2500L;
+    }
+
+    private static void setupDayScene(ServerLevel level, ServerPlayer player) {
+        int bx = (int) Math.floor(player.getX());
+        int bz = (int) Math.floor(player.getZ());
+        level.getChunk(bx >> 4, bz >> 4);
+        int camSurfaceY = Math.max(64, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz));
+        targetX = bx + 0.5;
+        targetY = camSurfaceY + 12.0;
+        targetZ = bz + 0.5;
+        targetYaw = 15.0f;
+        targetPitch = 10.0f;
+        lockedDayTime = 3500L;
+    }
+
+    private static void clearHeadroom(ServerLevel level, int cx, int baseY, int cz) {
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        for (int y = baseY + 1; y <= baseY + 6; y++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    level.setBlock(pos.set(cx + dx, y, cz + dz), air, 2);
+                }
+            }
+        }
+    }
+}

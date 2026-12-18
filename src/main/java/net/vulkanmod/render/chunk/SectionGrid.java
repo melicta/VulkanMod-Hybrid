@@ -334,4 +334,12 @@ public class SectionGrid {
     public int getSectionCount() {
         return this.sections.length;
     }
+
+    public int getGridWidth() {
+        return this.gridWidth;
+    }
+
+    public int getGridHeight() {
+        return this.gridHeight;
+    }
 }

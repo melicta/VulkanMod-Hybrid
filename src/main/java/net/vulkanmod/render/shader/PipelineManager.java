@@ -7,7 +7,11 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.vulkanmod.render.chunk.build.thread.ThreadBuilderPack;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.shader.*;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 
 import java.util.function.Function;
 
@@ -16,26 +20,72 @@ public abstract class PipelineManager {
 
     static GraphicsPipeline
             terrainShader, terrainShaderEarlyZ,
+            terrainGbufferPipeline,
             fastBlitPipeline, cloudsPipeline;
 
     private static Function<TerrainRenderType, GraphicsPipeline> shaderGetter;
 
     public static void init() {
-        setTerrainVertexFormat(CustomVertexFormat.COMPRESSED_TERRAIN);
+        VertexFormat format = HybridConfig.ENABLED
+                ? CustomVertexFormat.COMPRESSED_TERRAIN_HYBRID
+                : CustomVertexFormat.COMPRESSED_TERRAIN;
+        setTerrainVertexFormat(format);
         createBasicPipelines();
         setDefaultTerrainShaderGetter();
         ThreadBuilderPack.defaultTerrainBuilderConstructor();
     }
 
     public static void setDefaultTerrainShaderGetter() {
-        setShaderGetter(renderType -> terrainShader);
+        setShaderGetter(renderType -> (HybridConfig.ENABLED && Renderer.getInstance().isMrtBound())
+                ? terrainGbufferPipeline
+                : terrainShader);
     }
 
     private static void createBasicPipelines() {
-        terrainShader = createPipeline("terrain", "basic", PipelineConfigs.TERRAIN, CustomVertexFormat.COMPRESSED_TERRAIN);
-        terrainShaderEarlyZ = createPipeline("terrain_earlyZ", "basic", CustomVertexFormat.COMPRESSED_TERRAIN);
+        terrainShader = createPipeline("terrain", "basic", PipelineConfigs.TERRAIN, terrainVertexFormat);
+        terrainShaderEarlyZ = createPipeline("terrain_earlyZ", "basic", terrainVertexFormat);
+        if (HybridConfig.ENABLED) {
+            terrainGbufferPipeline = createHybridPipeline(
+                    "terrain_gbuffer", "hybrid", PipelineConfigs.TERRAIN_GBUFFER, terrainVertexFormat,
+                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
+        }
         fastBlitPipeline = createPipeline("blit", "basic/blit", CustomVertexFormat.NONE);
         cloudsPipeline = createPipeline("clouds", "basic/clouds", DefaultVertexFormat.POSITION_COLOR);
+    }
+
+    public static GraphicsPipeline createHybridPipeline(
+            String configName,
+            String shaderPath,
+            PipelineConfig config,
+            VertexFormat vertexFormat,
+            int[] colorAttachmentFormats,
+            int depthAttachmentFormat,
+            StorageBufferDescriptor... storageBuffers
+    ) {
+        Pipeline.Builder pipelineBuilder = new Pipeline.Builder(vertexFormat, configName);
+        final String path = ShaderLoadUtil.resolveShaderPath(shaderPath);
+
+        pipelineBuilder.applyConfig(config);
+        if (storageBuffers != null) {
+            for (StorageBufferDescriptor ssbo : storageBuffers) {
+                pipelineBuilder.addStorageBuffer(ssbo);
+            }
+        }
+        pipelineBuilder.setColorAttachmentFormats(colorAttachmentFormats);
+        pipelineBuilder.setDepthAttachmentFormat(depthAttachmentFormat);
+
+        pipelineBuilder.setShaderSrc(
+                SpirvCompiler.ShaderKind.VERTEX_SHADER,
+                ShaderLoadUtil.loadShader(path, "%s.vsh".formatted(config.shaderPaths.get(SpirvCompiler.ShaderKind.VERTEX_SHADER))));
+        pipelineBuilder.setShaderSrc(
+                SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
+                ShaderLoadUtil.loadShader(path, "%s.fsh".formatted(config.shaderPaths.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER))));
+
+        var pipeline = pipelineBuilder.createGraphicsPipeline();
+        for (var buffer : pipeline.getBuffers()) {
+            buffer.setUseGlobalBuffer(true);
+        }
+        return pipeline;
     }
 
     private static GraphicsPipeline createPipeline(String configName, String shaderPath, PipelineConfig config, VertexFormat vertexFormat) {
@@ -112,6 +162,10 @@ public abstract class PipelineManager {
     public static void destroyPipelines() {
         terrainShaderEarlyZ.cleanUp();
         terrainShader.cleanUp();
+        if (terrainGbufferPipeline != null) {
+            terrainGbufferPipeline.cleanUp();
+            terrainGbufferPipeline = null;
+        }
         fastBlitPipeline.cleanUp();
         cloudsPipeline.cleanUp();
     }

@@ -24,6 +24,7 @@ import net.vulkanmod.render.model.quad.ModelQuadView;
 import net.vulkanmod.render.vertex.TerrainBufferBuilder;
 import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.util.ColorUtil;
 import org.joml.Vector3f;
 
@@ -88,7 +89,32 @@ public class BlockRenderer extends AbstractBlockRenderContext {
 
         tintQuad(quad);
         shadeQuad(quad, lightPipeline, emissive, vanillaShade);
+
+        int prevAttr = -1;
+        if (emissive) {
+            TerrainBufferBuilder bb = terrainBuilder.getBufferBuilder(
+                    (renderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
+                            ? QuadFacing.UNDEFINED.ordinal()
+                            : quad.getQuadFacing().ordinal()
+            );
+            prevAttr = bb.getMaterialAttr();
+            if ((prevAttr & 0xF) != HybridConfig.MAT_EMISSIVE) {
+                bb.setMaterialAttr((15 << 4) | HybridConfig.MAT_EMISSIVE);
+            } else {
+                prevAttr = -1;
+            }
+        }
+
         bufferQuad(terrainBuilder, this.pos, quad, this.quadLightData);
+
+        if (prevAttr != -1) {
+            TerrainBufferBuilder bb = terrainBuilder.getBufferBuilder(
+                    (renderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
+                            ? QuadFacing.UNDEFINED.ordinal()
+                            : quad.getQuadFacing().ordinal()
+            );
+            bb.setMaterialAttr(prevAttr);
+        }
     }
 
     private TerrainBuilder getBufferBuilder(ChunkSectionLayer layer) {

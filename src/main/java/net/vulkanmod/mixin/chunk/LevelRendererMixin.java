@@ -1,6 +1,7 @@
 package net.vulkanmod.mixin.chunk;
 
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.framegraph.FrameGraphBuilder;
 import com.mojang.blaze3d.resource.GraphicsResourceAllocator;
 import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -23,6 +24,10 @@ import net.minecraft.world.level.ChunkPos;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.profiling.Profiler;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector4f;
@@ -37,10 +42,12 @@ import java.util.SortedSet;
 @Mixin(LevelRenderer.class)
 public abstract class LevelRendererMixin {
     @Shadow @Final private Long2ObjectMap<SortedSet<BlockDestructionProgress>> destructionProgress;
+    @Shadow private ClientLevel level;
 
     @Unique private WorldRenderer worldRenderer;
 
     @Unique double camX, camY, camZ;
+    @Unique float hybridPartialTick;
     @Unique Matrix4f modelView, projection;
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -102,6 +109,52 @@ public abstract class LevelRendererMixin {
                                 GpuBufferSlice gpuBufferSlice, Vector4f vector4f, boolean bl2, CallbackInfo ci) {
         this.modelView = modelView;
         this.projection = projection;
+
+        if (HybridConfig.ENABLED) {
+            var pos = camera.position();
+            this.camX = pos.x;
+            this.camY = pos.y;
+            this.camZ = pos.z;
+            this.hybridPartialTick = deltaTracker.getGameTimeDeltaPartialTick(false);
+
+            HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
+            if (hybrid != null) {
+                hybrid.updateCameraMatrices(modelView, pos.x, pos.y, pos.z);
+            }
+        } else {
+            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.GBUFFER);
+        }
+    }
+
+    @Redirect(
+            method = "renderLevel",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder;execute(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder$Inspector;)V"
+            )
+    )
+    private void hybridExecuteFrameGraph(FrameGraphBuilder instance, GraphicsResourceAllocator allocator, FrameGraphBuilder.Inspector inspector) {
+        if (HybridConfig.ENABLED) {
+            HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
+            if (hybrid != null && this.level != null) {
+                hybrid.beginShadowAndGbuffer(this.level, this.camX, this.camY, this.camZ, this.hybridPartialTick);
+            }
+        }
+        instance.execute(allocator, inspector);
+    }
+
+    @Inject(method = "renderLevel", at = @At("RETURN"))
+    private void endLevelPassProfile(GraphicsResourceAllocator graphicsResourceAllocator, DeltaTracker deltaTracker,
+                                     boolean bl, Camera camera, Matrix4f modelView, Matrix4f projection, Matrix4f matrix4f,
+                                     GpuBufferSlice gpuBufferSlice, Vector4f vector4f, boolean bl2, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
+            if (hybrid != null) {
+                hybrid.endGbufferAndComposite();
+            }
+        } else {
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);
+        }
     }
 
     @Overwrite

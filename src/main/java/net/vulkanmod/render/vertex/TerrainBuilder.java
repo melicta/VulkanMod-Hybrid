@@ -1,10 +1,14 @@
 package net.vulkanmod.render.vertex;
 
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.chunk.cull.QuadFacing;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.system.MemoryUtil;
 
@@ -168,6 +172,41 @@ public class TerrainBuilder {
     }
 
     public void setBlockAttributes(BlockState blockState) {
+        int attr = classifyBlockAttributes(blockState);
+        for (TerrainBufferBuilder bufferBuilder : this.bufferBuilders) {
+            bufferBuilder.setMaterialAttr(attr);
+        }
+    }
+
+    public static int classifyBlockAttributes(BlockState blockState) {
+        if (blockState == null) {
+            return HybridConfig.MAT_SOLID;
+        }
+
+        int lightEmission = Math.min(15, Math.max(0, blockState.getLightEmission()));
+        FluidState fluidState = blockState.getFluidState();
+
+        int materialId;
+        if (lightEmission > 0 || fluidState.is(FluidTags.LAVA)) {
+            materialId = HybridConfig.MAT_EMISSIVE;
+            if (lightEmission == 0) {
+                lightEmission = 15;
+            }
+        } else if (fluidState.is(FluidTags.WATER)) {
+            materialId = HybridConfig.MAT_WATER;
+        } else if (blockState.is(BlockTags.LEAVES)) {
+            materialId = HybridConfig.MAT_LEAVES;
+        } else if (!blockState.canOcclude() && (blockState.is(BlockTags.FLOWERS)
+                || blockState.is(BlockTags.SAPLINGS)
+                || blockState.is(BlockTags.CROPS)
+                || blockState.is(BlockTags.REPLACEABLE_BY_TREES)
+                || blockState.is(BlockTags.CLIMBABLE))) {
+            materialId = HybridConfig.MAT_FOLIAGE;
+        } else {
+            materialId = HybridConfig.MAT_SOLID;
+        }
+
+        return ((lightEmission & 0xF) << 4) | (materialId & 0xF);
     }
 
     public record DrawState(int vertexSize, int indexCount, VertexFormat.IndexType indexType,

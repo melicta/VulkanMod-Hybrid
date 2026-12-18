@@ -245,8 +245,8 @@ public class PipelineConfig {
 
     public static int getVkSamplerDescriptorType(String s) {
         return switch (s) {
-            case "sampler2D" -> VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            case "image2D" -> VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            case "sampler2D", "sampler3D", "usampler3D", "isampler3D" -> VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            case "image2D", "image3D", "uimage3D", "iimage3D" -> VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             default -> throw new IllegalStateException("Unexpected value: " + s);
         };
     }

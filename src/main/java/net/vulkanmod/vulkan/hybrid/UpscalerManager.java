@@ -1,0 +1,585 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
+import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import net.vulkanmod.vulkan.queue.Queue;
+import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.VulkanImage;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
+
+import java.nio.file.Path;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Manages Step 7 temporal upscaling (FSR 3.1 primary, DLSS 3 optional via NGX,
+ * bilinear fallback when disabled/unavailable) and native-resolution ACES tonemapping.
+ */
+public class UpscalerManager {
+
+    private static final int PARAMS_BYTES = 32; // ivec4 displayAndRenderSize + vec4 exposureParams
+    private static final float EXPOSURE_SCALE = 0.85f;
+
+    private int renderWidth;
+    private int renderHeight;
+    private int displayWidth;
+    private int displayHeight;
+
+    private VulkanImage depthR32f;
+    private VulkanImage upscaledHdr;
+    private VulkanImage ldrDisplay;
+
+    private StorageBuffer[] paramsBuffers;
+    private StorageBuffer exposureStateBuffer;
+
+    private ComputePipeline depthCopyPipeline;
+    private StorageBufferDescriptor dParamsDesc;
+    private ImageDescriptor dInDepthDesc;
+    private ImageDescriptor dOutDepthDesc;
+
+    private ComputePipeline fallbackPipeline;
+    private StorageBufferDescriptor fParamsDesc;
+    private ImageDescriptor fInHdrDesc;
+    private ImageDescriptor fOutHdrDesc;
+
+    private ComputePipeline exposurePipeline;
+    private StorageBufferDescriptor eParamsDesc;
+    private ImageDescriptor eInHdrDesc;
+    private StorageBufferDescriptor eStateDesc;
+
+    private ComputePipeline tonemapPipeline;
+    private StorageBufferDescriptor tParamsDesc;
+    private ImageDescriptor tInHdrDesc;
+    private ImageDescriptor tOutLdrDesc;
+    private StorageBufferDescriptor tExposureDesc;
+
+    private long nativeHandle = 0L;
+    private int activeMode = NativeUpscaler.MODE_NONE;
+    private String activeInfo = "BilinearFallback";
+    private boolean forceReset = true;
+    private long lastFrameNs = 0L;
+
+    public void init(int renderWidth, int renderHeight, int displayWidth, int displayHeight, int framesNum) {
+        this.renderWidth = Math.max(1, renderWidth);
+        this.renderHeight = Math.max(1, renderHeight);
+        this.displayWidth = Math.max(1, displayWidth);
+        this.displayHeight = Math.max(1, displayHeight);
+
+        createTargets();
+        allocateParamsBuffers(framesNum);
+        createPipelines();
+        initNativeContext();
+    }
+
+    private void createTargets() {
+        this.depthR32f = VulkanImage.builder(this.renderWidth, this.renderHeight)
+                .setName("Hybrid UpscalerDepthR32f")
+                .setFormat(VK_FORMAT_R32_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+
+        this.upscaledHdr = VulkanImage.builder(this.displayWidth, this.displayHeight)
+                .setName("Hybrid UpscaledHdr")
+                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_STORAGE_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
+
+        this.ldrDisplay = VulkanImage.builder(this.displayWidth, this.displayHeight)
+                .setName("Hybrid LdrDisplay")
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_STORAGE_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
+        this.forceReset = true;
+    }
+
+    private void allocateParamsBuffers(int framesNum) {
+        this.paramsBuffers = new StorageBuffer[framesNum];
+        for (int i = 0; i < framesNum; i++) {
+            this.paramsBuffers[i] = new StorageBuffer("Hybrid UpscalerParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
+        }
+        this.exposureStateBuffer = new StorageBuffer("Hybrid ExposureState", 16, MemoryTypes.HOST_MEM);
+        resetExposureState();
+    }
+
+    private void resetExposureState() {
+        if (this.exposureStateBuffer != null) {
+            long ptr = this.exposureStateBuffer.getDataPtr();
+            MemoryUtil.memPutFloat(ptr, EXPOSURE_SCALE);
+            MemoryUtil.memPutFloat(ptr + 4L, 0.26f);
+            MemoryUtil.memPutFloat(ptr + 8L, 0.0f);
+            MemoryUtil.memPutFloat(ptr + 12L, 1.90f);
+        }
+    }
+
+    private void createPipelines() {
+        this.dParamsDesc = new StorageBufferDescriptor(0, "UpscaleParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dInDepthDesc = new ImageDescriptor(1, "sampler2D", "inDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dOutDepthDesc = new ImageDescriptor(2, "image2D", "outDepthR32f", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.depthCopyPipeline = ComputePipeline.builder("depth_to_r32f")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/depth_to_r32f.comp")
+                .addStorageBuffer(this.dParamsDesc)
+                .addImageDescriptor(this.dInDepthDesc)
+                .addImageDescriptor(this.dOutDepthDesc)
+                .build();
+
+        this.fParamsDesc = new StorageBufferDescriptor(0, "UpscaleParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.fInHdrDesc = new ImageDescriptor(1, "sampler2D", "inHdrColor", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fOutHdrDesc = new ImageDescriptor(2, "image2D", "outUpscaledHdr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.fallbackPipeline = ComputePipeline.builder("upscale_fallback")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/upscale_fallback.comp")
+                .addStorageBuffer(this.fParamsDesc)
+                .addImageDescriptor(this.fInHdrDesc)
+                .addImageDescriptor(this.fOutHdrDesc)
+                .build();
+
+        this.eParamsDesc = new StorageBufferDescriptor(0, "ExposureParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.eInHdrDesc = new ImageDescriptor(1, "sampler2D", "inUpscaledHdr", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.eStateDesc = new StorageBufferDescriptor(2, "ExposureState", VK_SHADER_STAGE_COMPUTE_BIT);
+
+        this.exposurePipeline = ComputePipeline.builder("exposure_adapt")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/exposure_adapt.comp")
+                .addStorageBuffer(this.eParamsDesc)
+                .addImageDescriptor(this.eInHdrDesc)
+                .addStorageBuffer(this.eStateDesc)
+                .build();
+
+        this.tParamsDesc = new StorageBufferDescriptor(0, "TonemapParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tInHdrDesc = new ImageDescriptor(1, "sampler2D", "inUpscaledHdr", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tOutLdrDesc = new ImageDescriptor(2, "image2D", "outLdrDisplay", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.tExposureDesc = new StorageBufferDescriptor(3, "ExposureState", VK_SHADER_STAGE_COMPUTE_BIT);
+
+        this.tonemapPipeline = ComputePipeline.builder("tonemap")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/tonemap.comp")
+                .addStorageBuffer(this.tParamsDesc)
+                .addImageDescriptor(this.tInHdrDesc)
+                .addImageDescriptor(this.tOutLdrDesc)
+                .addStorageBuffer(this.tExposureDesc)
+                .build();
+    }
+
+    private void initNativeContext() {
+        destroyNativeContext();
+        if (HybridConfig.UPSCALER_MODE == HybridConfig.UpscalerMode.NONE || !NativeUpscaler.isLoaded()) {
+            this.activeMode = NativeUpscaler.MODE_NONE;
+            this.activeInfo = "BilinearFallback";
+            Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {}", this.activeInfo);
+            return;
+        }
+
+        int requested = HybridConfig.UPSCALER_MODE == HybridConfig.UpscalerMode.DLSS
+                ? NativeUpscaler.MODE_DLSS
+                : NativeUpscaler.MODE_FSR3;
+        int queueFamily = Queue.getQueueFamilies().graphicsFamily;
+        long queueHandle = DeviceManager.getGraphicsQueue().vkQueue().address();
+        String appDir = Path.of("hybrid_ngx_cache").toAbsolutePath().toString();
+
+        this.nativeHandle = NativeUpscaler.createContext(
+                requested,
+                Vulkan.getVkInstance(),
+                DeviceManager.physicalDevice,
+                DeviceManager.vkDevice,
+                queueFamily,
+                queueHandle,
+                this.renderWidth,
+                this.renderHeight,
+                this.displayWidth,
+                this.displayHeight,
+                appDir,
+                HybridConfig.DLSS_LIB_DIR,
+                HybridConfig.DLSS_PRESET
+        );
+        if (this.nativeHandle != 0L) {
+            this.activeMode = NativeUpscaler.getActiveMode(this.nativeHandle);
+            this.activeInfo = NativeUpscaler.getActiveInfo(this.nativeHandle);
+        } else {
+            this.activeMode = NativeUpscaler.MODE_NONE;
+            this.activeInfo = "BilinearFallback";
+        }
+        Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{})",
+                this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+        this.forceReset = true;
+    }
+
+    private void destroyNativeContext() {
+        if (this.nativeHandle != 0L) {
+            NativeUpscaler.destroyContext(this.nativeHandle);
+            this.nativeHandle = 0L;
+        }
+    }
+
+    public void resize(int newRenderW, int newRenderH, int newDisplayW, int newDisplayH) {
+        int rw = Math.max(1, newRenderW);
+        int rh = Math.max(1, newRenderH);
+        int dw = Math.max(1, newDisplayW);
+        int dh = Math.max(1, newDisplayH);
+        if (rw == this.renderWidth && rh == this.renderHeight
+                && dw == this.displayWidth && dh == this.displayHeight) {
+            return;
+        }
+        Vulkan.waitIdle();
+        destroyNativeContext();
+        freeTargets();
+
+        this.renderWidth = rw;
+        this.renderHeight = rh;
+        this.displayWidth = dw;
+        this.displayHeight = dh;
+
+        createTargets();
+        initNativeContext();
+    }
+
+    public void recreateForFrames(int newFramesNum) {
+        if (this.depthCopyPipeline != null) {
+            this.depthCopyPipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.fallbackPipeline != null) {
+            this.fallbackPipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.exposurePipeline != null) {
+            this.exposurePipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.tonemapPipeline != null) {
+            this.tonemapPipeline.recreateDescriptorSets(newFramesNum);
+        }
+        freeParamsBuffers();
+        allocateParamsBuffers(newFramesNum);
+    }
+
+    public void upscale(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VulkanImage hdrColor,
+            float jitterX,
+            float jitterY,
+            float fovVerticalRad,
+            boolean cameraCut
+    ) {
+        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length || hdrColor == null) {
+            return;
+        }
+
+        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
+        writeParams(paramsBuf, 0.2f, false);
+
+        long nowNs = System.nanoTime();
+        float frameTimeMs = this.lastFrameNs != 0L
+                ? Math.clamp((nowNs - this.lastFrameNs) / 1_000_000.0f, 1.0f, 100.0f)
+                : 16.67f;
+        this.lastFrameNs = nowNs;
+
+        boolean reset = this.forceReset || cameraCut;
+        this.forceReset = false;
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.UPSCALER);
+        Renderer.pushDebugSection("Hybrid_Upscaler");
+        boolean upscaledByNative = false;
+        try (MemoryStack stack = stackPush()) {
+            if (this.nativeHandle != 0L) {
+                boolean isDlss = (this.activeMode == NativeUpscaler.MODE_DLSS);
+                int inputLayout = isDlss
+                        ? VK_IMAGE_LAYOUT_GENERAL
+                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                VulkanImage depthInput = gbuffer.getDepth();
+                if (!isDlss && this.depthCopyPipeline != null && this.depthR32f != null) {
+                    ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    transitionToLayout(
+                            stack, cmd, this.depthR32f,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                            VK_IMAGE_LAYOUT_GENERAL
+                    );
+                    this.dParamsDesc.setBuffer(paramsBuf);
+                    this.dInDepthDesc.setImage(gbuffer.getDepth());
+                    this.dOutDepthDesc.setImage(this.depthR32f);
+                    this.depthCopyPipeline.dispatch(
+                            cmd, frameIndex, (this.renderWidth + 7) / 8, (this.renderHeight + 7) / 8, 1);
+                    transitionToLayout(
+                            stack, cmd, this.depthR32f,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    );
+                    depthInput = this.depthR32f;
+                } else {
+                    ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), inputLayout);
+                }
+
+                ensureComputeReadLayout(stack, cmd, hdrColor, inputLayout);
+                ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), inputLayout);
+                transitionToLayout(
+                        stack, cmd, this.upscaledHdr,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_IMAGE_LAYOUT_GENERAL
+                );
+
+                upscaledByNative = NativeUpscaler.dispatch(
+                        this.nativeHandle,
+                        cmd.address(),
+                        hdrColor.getId(), hdrColor.getImageView(), hdrColor.format,
+                        depthInput.getId(), depthInput.getImageView(), depthInput.format,
+                        gbuffer.getMotion().getId(), gbuffer.getMotion().getImageView(), gbuffer.getMotion().format,
+                        this.upscaledHdr.getId(), this.upscaledHdr.getImageView(), this.upscaledHdr.format,
+                        this.renderWidth, this.renderHeight,
+                        this.displayWidth, this.displayHeight,
+                        jitterX, jitterY,
+                        -(float) this.renderWidth, -(float) this.renderHeight,
+                        HybridConfig.SHARPNESS,
+                        frameTimeMs,
+                        1.0f,
+                        0.05f,
+                        Float.MAX_VALUE,
+                        fovVerticalRad,
+                        reset
+                );
+            }
+
+            if (!upscaledByNative) {
+                ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                transitionToLayout(
+                        stack, cmd, this.upscaledHdr,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_IMAGE_LAYOUT_GENERAL
+                );
+                this.fParamsDesc.setBuffer(paramsBuf);
+                this.fInHdrDesc.setImage(hdrColor);
+                this.fOutHdrDesc.setImage(this.upscaledHdr);
+                int gx = (this.displayWidth + 7) / 8;
+                int gy = (this.displayHeight + 7) / 8;
+                this.fallbackPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            }
+
+            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for tonemap.comp
+            this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+            transitionToLayout(
+                    stack, cmd, this.upscaledHdr,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+            if (upscaledByNative && this.activeMode == NativeUpscaler.MODE_DLSS) {
+                hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                gbuffer.getDepth().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                gbuffer.getMotion().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+        } finally {
+            Renderer.popDebugSection();
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.UPSCALER);
+        }
+    }
+
+    public void tonemap(VkCommandBuffer cmd, int frameIndex, float sunElevation, boolean cameraCut) {
+        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
+                || this.exposureStateBuffer == null) {
+            return;
+        }
+        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
+        writeParams(paramsBuf, sunElevation, cameraCut);
+        try (MemoryStack stack = stackPush()) {
+            if (this.exposurePipeline != null) {
+                this.eParamsDesc.setBuffer(paramsBuf);
+                this.eInHdrDesc.setImage(this.upscaledHdr);
+                this.eStateDesc.setBuffer(this.exposureStateBuffer);
+                this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
+
+                VkBufferMemoryBarrier2.Buffer bufBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
+                bufBarrier.sType$Default();
+                bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+                bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+                bufBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                bufBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+                bufBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+                bufBarrier.buffer(this.exposureStateBuffer.getId());
+                bufBarrier.offset(0L);
+                bufBarrier.size(16L);
+
+                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+                depInfo.sType$Default();
+                depInfo.pBufferMemoryBarriers(bufBarrier);
+                vkCmdPipelineBarrier2KHR(cmd, depInfo);
+            }
+
+            transitionToLayout(
+                    stack, cmd, this.ldrDisplay,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                    VK_IMAGE_LAYOUT_GENERAL
+            );
+            this.tParamsDesc.setBuffer(paramsBuf);
+            this.tInHdrDesc.setImage(this.upscaledHdr);
+            this.tOutLdrDesc.setImage(this.ldrDisplay);
+            this.tExposureDesc.setBuffer(this.exposureStateBuffer);
+            int gx = (this.displayWidth + 7) / 8;
+            int gy = (this.displayHeight + 7) / 8;
+            this.tonemapPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+
+            transitionToLayout(
+                    stack, cmd, this.ldrDisplay,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+        }
+    }
+
+    private void writeParams(StorageBuffer paramsBuf, float sunElevation, boolean cameraCut) {
+        long ptr = paramsBuf.getDataPtr();
+        MemoryUtil.memPutInt(ptr, this.displayWidth);
+        MemoryUtil.memPutInt(ptr + 4L, this.displayHeight);
+        MemoryUtil.memPutInt(ptr + 8L, this.renderWidth);
+        MemoryUtil.memPutInt(ptr + 12L, this.renderHeight);
+        MemoryUtil.memPutFloat(ptr + 16L, sunElevation);
+        MemoryUtil.memPutFloat(ptr + 20L, cameraCut ? 1.0f : 0.0f);
+        MemoryUtil.memPutFloat(ptr + 24L, EXPOSURE_SCALE);
+        MemoryUtil.memPutFloat(ptr + 28L, 0.04f);
+    }
+
+    public float getLastAdaptedExposure() {
+        return this.exposureStateBuffer != null ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr()) : EXPOSURE_SCALE;
+    }
+
+    public float getLastAvgLum() {
+        return this.exposureStateBuffer != null ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr() + 4L) : 0.0f;
+    }
+
+    private static void ensureComputeReadLayout(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img, int targetLayout) {
+        int cur = img.getCurrentLayout();
+        if (cur == targetLayout) {
+            return;
+        }
+        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+        long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? 0L
+                : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                   | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR);
+        img.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                cur, targetLayout
+        );
+    }
+
+    private static void transitionToLayout(
+            MemoryStack stack,
+            VkCommandBuffer cmd,
+            VulkanImage img,
+            long srcStage,
+            long srcAccess,
+            long dstStage,
+            long dstAccess,
+            int newLayout
+    ) {
+        int old = img.getCurrentLayout();
+        if (old == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            srcAccess = 0L;
+        }
+        img.transitionLayout2(stack, cmd, srcStage, srcAccess, dstStage, dstAccess, old, newLayout);
+    }
+
+    public VulkanImage getUpscaledHdr() {
+        return this.upscaledHdr;
+    }
+
+    public VulkanImage getLdrDisplay() {
+        return this.ldrDisplay;
+    }
+
+    public String getActiveInfo() {
+        return this.activeInfo;
+    }
+
+    private void freeTargets() {
+        if (this.depthR32f != null) {
+            this.depthR32f.free();
+            this.depthR32f = null;
+        }
+        if (this.upscaledHdr != null) {
+            this.upscaledHdr.free();
+            this.upscaledHdr = null;
+        }
+        if (this.ldrDisplay != null) {
+            this.ldrDisplay.free();
+            this.ldrDisplay = null;
+        }
+    }
+
+    private void freeParamsBuffers() {
+        if (this.paramsBuffers != null) {
+            for (StorageBuffer buf : this.paramsBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.paramsBuffers = null;
+        }
+        if (this.exposureStateBuffer != null) {
+            this.exposureStateBuffer.scheduleFree();
+            this.exposureStateBuffer = null;
+        }
+    }
+
+    public void cleanUp() {
+        destroyNativeContext();
+        if (this.depthCopyPipeline != null) {
+            this.depthCopyPipeline.cleanUp();
+            this.depthCopyPipeline = null;
+        }
+        if (this.fallbackPipeline != null) {
+            this.fallbackPipeline.cleanUp();
+            this.fallbackPipeline = null;
+        }
+        if (this.exposurePipeline != null) {
+            this.exposurePipeline.cleanUp();
+            this.exposurePipeline = null;
+        }
+        if (this.tonemapPipeline != null) {
+            this.tonemapPipeline.cleanUp();
+            this.tonemapPipeline = null;
+        }
+        freeTargets();
+        freeParamsBuffers();
+    }
+}

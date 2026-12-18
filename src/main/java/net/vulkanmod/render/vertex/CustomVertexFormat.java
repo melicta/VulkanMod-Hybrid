@@ -7,6 +7,7 @@ public class CustomVertexFormat {
     public static final VertexFormatElement ELEMENT_POSITION_INT16 = new VertexFormatElement(0, 0, VertexFormatElement.Type.SHORT, VertexFormatElement.Usage.POSITION, 4);
     public static final VertexFormatElement ELEMENT_COLOR_UINT = new VertexFormatElement(1, 0, VertexFormatElement.Type.UINT, VertexFormatElement.Usage.COLOR, 1);
     public static final VertexFormatElement ELEMENT_UV0_UINT16 = new VertexFormatElement(2, 0, VertexFormatElement.Type.USHORT, VertexFormatElement.Usage.UV, 2);
+    public static final VertexFormatElement ELEMENT_PACKED_ATTR = new VertexFormatElement(3, 0, VertexFormatElement.Type.UINT, VertexFormatElement.Usage.GENERIC, 1);
 
     private static float POSITION_OFFSET = 4.0f;
 
@@ -15,6 +16,14 @@ public class CustomVertexFormat {
                         .add("Position", ELEMENT_POSITION_INT16)
                         .add("UV0", ELEMENT_UV0_UINT16)
                         .add("Color", ELEMENT_COLOR_UINT)
+                        .build();
+
+    public static final VertexFormat COMPRESSED_TERRAIN_HYBRID =
+            VertexFormat.builder()
+                        .add("Position", ELEMENT_POSITION_INT16)
+                        .add("UV0", ELEMENT_UV0_UINT16)
+                        .add("Color", ELEMENT_COLOR_UINT)
+                        .add("PackedAttr", ELEMENT_PACKED_ATTR)
                         .build();
 
     public static final VertexFormat TERRAIN =
