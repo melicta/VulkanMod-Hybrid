@@ -1,0 +1,275 @@
+#version 460
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0) uniform TranslucentUB {
+    mat4 MVP;
+    mat4 ShadowVP;
+    mat4 InvCurrMVP;
+    vec4 SunColorAndElev;
+    vec4 TranslucentSunDir4;    // xyz = sunDir, w = isUnderwater
+    vec4 TranslucentCamTime4;   // xyz = mod1024 camPos, w = timeSec
+    vec4 TranslucentRenderSize4;// xy = renderSize, z = hasColoredShadow, w = passMode (0 = non-glass/all, 1 = glass-only)
+    vec4 VoxelCamOffset;
+    vec4 VoxelOriginMod;
+    vec4 LightGridCamOffset;
+    vec4 LightGridOriginInfo;
+};
+
+layout (binding = 3) uniform sampler2D Sampler0;
+layout (binding = 4) uniform sampler2D HdrOpaqueBg;
+layout (binding = 5) uniform sampler2D GDepth;
+layout (binding = 6) uniform sampler2D ShadowMap;
+layout (binding = 7) uniform sampler2D ColoredShadowMap;
+layout (binding = 8) uniform sampler3D InIrc;
+
+layout (binding = 9, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 10, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (location = 0) in vec4 vertexColor;
+layout (location = 1) in vec2 texCoord0;
+layout (location = 2) in vec3 worldNormal;
+layout (location = 3) in vec3 camRelPos;
+layout (location = 4) in flat uint materialAttr;
+layout (location = 5) in flat uint skyLightRaw;
+layout (location = 6) in flat float fadeFactor;
+
+layout (location = 0) out vec4 outHdrColor;
+
+const uint MAT_WATER = 3u;
+const uint MAT_EMISSIVE = 4u;
+const uint MAT_STAINED_GLASS = 6u;
+const uint MAT_TRANSLUCENT_GEL = 7u;
+
+vec3 reconstructCamRel(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 worldH = InvCurrMVP * clip;
+    return worldH.xyz / max(abs(worldH.w), 1e-6);
+}
+
+float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) {
+    colorTint = vec3(1.0);
+    vec4 sc = ShadowVP * vec4(posCamRel + N * 0.05, 1.0);
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return smoothstep(0.08, 0.65, skyLight);
+    }
+    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float mapZ = texture(ShadowMap, suv).r;
+    float vis = ((ndc.z - 0.0005) <= mapZ) ? 1.0 : 0.0;
+    if (TranslucentRenderSize4.z > 0.5 && vis > 0.01) {
+        colorTint = texture(ColoredShadowMap, suv).rgb;
+    }
+    return vis;
+}
+
+vec3 evalLightGrid(vec3 posCamRel, vec3 N) {
+    int totalLights = int(LightGridOriginInfo.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    vec3 posGridLocal = posCamRel + LightGridCamOffset.xyz;
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 originCell = ivec3(LightGridOriginInfo.xyz);
+    ivec3 toroidalCell = ivec3(
+        (originCell.x + relCell.x) & 63,
+        (originCell.y + relCell.y) & 31,
+        (originCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(cells[cellBase], 15u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+    vec3 accum = vec3(0.0);
+    uint checks = min(count, 4u);
+    float scale = (count > 4u) ? (float(count) * 0.25) : 1.0;
+    for (uint i = 0u; i < checks; ++i) {
+        uint slot = (count <= 4u) ? i : ((i * 3u) % count);
+        uint lightIdx = cells[cellBase + 1u + slot];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lPosCamRel = l.posAndRadius.xyz - LightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - posCamRel;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) {
+            continue;
+        }
+        float dist = sqrt(max(dist2, 0.25));
+        float ndotl = max(dot(N, toL / dist), 0.0);
+        if (ndotl <= 0.0) {
+            continue;
+        }
+        float rRatio = dist / max(radius, 1.0);
+        float r4 = rRatio * rRatio * rRatio * rRatio;
+        float window = clamp(1.0 - r4, 0.0, 1.0);
+        window *= window;
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * 0.28 * ndotl * window / max(dist2, 0.5));
+    }
+    return accum * scale;
+}
+
+vec3 sampleIrcAir(vec3 posCamRel, vec3 N) {
+    vec3 winPos = clamp(posCamRel + VoxelCamOffset.xyz + N * 0.65, vec3(0.5), vec3(127.5));
+    vec3 uv = (winPos + VoxelOriginMod.xyz) / 128.0;
+    vec4 val = texture(InIrc, uv);
+    return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
+}
+
+vec3 sampleSkyReflection(vec3 R, float skyLight, float sunVis) {
+    float rawElev = SunColorAndElev.w;
+    float dayFactor = clamp((rawElev + 0.08) * 2.5, 0.0, 1.0);
+    vec3 horizon = mix(vec3(0.03, 0.05, 0.12), vec3(0.58, 0.72, 0.90), dayFactor);
+    vec3 zenith = mix(vec3(0.015, 0.025, 0.07), vec3(0.24, 0.46, 0.82), dayFactor);
+    vec3 sky = mix(horizon, zenith, clamp(R.y * 0.85 + 0.15, 0.0, 1.0));
+    float visMask = mix(0.08, 1.0, clamp(skyLight * 1.1, 0.0, 1.0));
+
+    vec3 sunDir = normalize(TranslucentSunDir4.xyz);
+    float sunCos = max(dot(R, sunDir), 0.0);
+    float sunGlint = pow(sunCos, 256.0) * 6.0 + pow(sunCos, 32.0) * 0.15;
+    vec3 sunDisc = SunColorAndElev.rgb * (sunGlint * sunVis * step(-0.02, rawElev));
+    return sky * visMask + sunDisc;
+}
+
+float evalWaterCaustics(vec3 worldPos, float timeSec) {
+    vec2 p = worldPos.xz * 1.45;
+    float a = sin(p.x * 2.1 + timeSec * 1.8) * cos(p.y * 2.3 - timeSec * 1.4);
+    float b = sin((p.x + p.y) * 1.9 - timeSec * 1.3) * cos((p.x - p.y) * 2.0 + timeSec * 1.6);
+    float c = clamp(0.5 + 0.5 * (a + b), 0.0, 1.0);
+    return pow(c, 3.0) * 0.55;
+}
+
+void main() {
+    uint matId = materialAttr & 0xFu;
+    float passMode = TranslucentRenderSize4.w;
+    if (passMode < 0.5 && TranslucentRenderSize4.z > 0.5 && matId == MAT_STAINED_GLASS) {
+        discard;
+    }
+    if (passMode > 0.5 && matId != MAT_STAINED_GLASS) {
+        discard;
+    }
+
+    vec4 tex = texture(Sampler0, texCoord0) * vertexColor;
+    if (tex.a < 0.01) {
+        discard;
+    }
+
+    vec2 uv = clamp(gl_FragCoord.xy / max(TranslucentRenderSize4.xy, vec2(1.0)), vec2(0.001), vec2(0.999));
+    float bgDepth = texture(GDepth, uv).r;
+    float surfDist = length(camRelPos);
+    float thickness = 8.0;
+    vec3 bgCamRel = camRelPos;
+    if (bgDepth < 0.999999) {
+        bgCamRel = reconstructCamRel(uv, bgDepth);
+        thickness = clamp(length(bgCamRel) - surfDist, 0.0, 48.0);
+    }
+
+    vec3 N = normalize(worldNormal);
+    vec3 V = normalize(-camRelPos);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+    float skyLight = float(skyLightRaw & 0xFu) / 15.0;
+    vec3 sunDir = normalize(TranslucentSunDir4.xyz);
+    float timeSec = TranslucentCamTime4.w;
+    vec3 worldPos = TranslucentCamTime4.xyz + camRelPos;
+    vec3 texLin = pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
+
+    if (matId == MAT_EMISSIVE) {
+        vec3 bg = texture(HdrOpaqueBg, uv).rgb;
+        float luma = dot(texLin, vec3(0.2126, 0.7152, 0.0722));
+        vec3 portalGlow = texLin * (2.60 + 1.40 * luma);
+        float a = clamp(tex.a, 0.45, 0.90) * fadeFactor;
+        outHdrColor = vec4(mix(bg, portalGlow, a), 1.0);
+        return;
+    }
+
+    vec3 sunColorTint;
+    float sunVis = evalSunShadow(camRelPos, N, skyLight, sunColorTint);
+    vec3 sunIrr = SunColorAndElev.rgb * sunColorTint * (max(dot(N, sunDir), 0.0) * sunVis);
+    vec3 blockIrr = evalLightGrid(camRelPos, N);
+    vec3 ircIrr = sampleIrcAir(camRelPos, N);
+
+    if (matId == MAT_WATER) {
+        vec3 Nw = N;
+        if (abs(N.y) > 0.5) {
+            float wx = sin(worldPos.x * 2.8 + timeSec * 2.4) * 0.045 + cos(worldPos.z * 3.7 - timeSec * 1.9) * 0.032;
+            float wz = cos(worldPos.z * 3.1 + timeSec * 2.1) * 0.045 + sin(worldPos.x * 4.2 + timeSec * 1.7) * 0.030;
+            Nw = normalize(N + vec3(wx, 0.0, wz));
+        }
+
+        vec2 refrUV = clamp(uv + Nw.xz * (min(thickness, 4.0) * 0.012), vec2(0.002), vec2(0.998));
+        float refrDepth = texture(GDepth, refrUV).r;
+        if (refrDepth < gl_FragCoord.z) {
+            refrUV = uv;
+        }
+
+        vec3 bg = texture(HdrOpaqueBg, refrUV).rgb;
+        vec3 waterAbs = exp(-vec3(0.26, 0.09, 0.045) * thickness);
+        bg *= waterAbs;
+
+        if (bgDepth < 0.999999 && thickness > 0.05) {
+            vec3 bgTint;
+            float bgSun = evalSunShadow(bgCamRel, vec3(0.0, 1.0, 0.0), skyLight, bgTint);
+            float caustics = evalWaterCaustics(TranslucentCamTime4.xyz + bgCamRel, timeSec);
+            bg += SunColorAndElev.rgb * bgTint * (caustics * bgSun * waterAbs * 0.35);
+        }
+
+        float ndotv = max(dot(Nw, V), 0.001);
+        float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+        vec3 R = reflect(-V, Nw);
+        vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.35;
+
+        vec3 waterCol = mix(bg, refl, clamp(fresnel, 0.02, 0.92));
+        float shoreAlpha = smoothstep(0.0, 0.08, thickness) * fadeFactor;
+        outHdrColor = vec4(waterCol, shoreAlpha);
+        return;
+    }
+
+    if (matId == MAT_STAINED_GLASS) {
+        vec3 bg = texture(HdrOpaqueBg, uv).rgb;
+        vec3 transmittance = mix(vec3(1.0), texLin, clamp(tex.a * 1.15, 0.30, 0.90));
+        vec3 tintedBg = bg * transmittance;
+
+        float ndotv = max(dot(N, V), 0.001);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+        vec3 R = reflect(-V, N);
+        vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
+        vec3 surfScatter = texLin * (sunIrr + blockIrr + ircIrr) * 0.14;
+
+        vec3 glassCol = tintedBg + surfScatter + refl * clamp(fresnel, 0.04, 0.65);
+        outHdrColor = vec4(glassCol, 0.88 * fadeFactor);
+        return;
+    }
+
+    // MAT_TRANSLUCENT_GEL (slime, honey, ice)
+    vec3 bg = texture(HdrOpaqueBg, uv).rgb;
+    vec3 absorbCoeff = clamp(vec3(1.0) - texLin, vec3(0.05), vec3(0.95));
+    vec3 gelTrans = exp(-absorbCoeff * clamp(thickness * 0.95, 0.35, 2.2));
+    vec3 tintedBg = bg * gelTrans;
+
+    float ndotv = max(dot(N, V), 0.001);
+    float fresnel = 0.035 + 0.965 * pow(1.0 - ndotv, 5.0);
+    vec3 R = reflect(-V, N);
+    vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
+    vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.90 + vec3(0.02)) * 0.42;
+
+    vec3 gelCol = tintedBg + diffuseLit + refl * clamp(fresnel, 0.03, 0.60);
+    outHdrColor = vec4(gelCol, clamp(tex.a * 1.1, 0.55, 0.96) * fadeFactor);
+}

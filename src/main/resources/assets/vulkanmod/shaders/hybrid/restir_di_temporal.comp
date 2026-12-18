@@ -118,8 +118,8 @@ void main() {
         (originCell.z + relCell.z) & 63
     );
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    uint cellBase = cellFlat * 8u;
-    uint cellLightCount = min(cells[cellBase], 7u);
+    uint cellBase = cellFlat * 16u;
+    uint cellLightCount = min(cells[cellBase], 15u);
     int totalLights = int(params.cameraDeltaAndLightCnt.w);
 
     uint rng = hashUint(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ uint(params.voxelOriginMod.w) * 26699u ^ 0x9e3779b9u);

@@ -1,0 +1,56 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer BloomParams {
+    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
+    vec4 exposureParams;
+} params;
+
+layout (binding = 1) uniform sampler2D inSrc;
+layout (binding = 2, rgba16f) uniform writeonly image2D outDst;
+
+vec3 karisSample(vec2 uv) {
+    vec3 c = max(texture(inSrc, uv).rgb, vec3(0.0));
+    c = min(c, vec3(16.0));
+    return c;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = imageSize(outDst);
+    if (px.x >= dstSize.x || px.y >= dstSize.y) {
+        return;
+    }
+
+    ivec2 srcSize = textureSize(inSrc, 0);
+    vec2 texel = 1.0 / vec2(max(srcSize, ivec2(1)));
+    vec2 uv = (vec2(px) + 0.5) / vec2(dstSize);
+
+    // 5-tap wide box + center downsample with Karis weighting on threshold pass
+    vec3 c0 = karisSample(uv);
+    vec3 c1 = karisSample(uv + vec2(-texel.x, -texel.y));
+    vec3 c2 = karisSample(uv + vec2( texel.x, -texel.y));
+    vec3 c3 = karisSample(uv + vec2(-texel.x,  texel.y));
+    vec3 c4 = karisSample(uv + vec2( texel.x,  texel.y));
+
+    bool isFirstPass = (srcSize.x == params.displayAndRenderSize.z && srcSize.y == params.displayAndRenderSize.w);
+    vec3 col;
+    if (isFirstPass) {
+        float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
+        float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
+        float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));
+        float w3 = 1.0 / (1.0 + max(c3.r, max(c3.g, c3.b)));
+        float w4 = 1.0 / (1.0 + max(c4.r, max(c4.g, c4.b)));
+        col = (c0 * w0 + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) * 0.5) / max(w0 + (w1 + w2 + w3 + w4) * 0.5, 1e-4);
+
+        float peak = max(col.r, max(col.g, col.b));
+        float soft = clamp(peak - 0.90, 0.0, 0.40);
+        float contrib = (soft * soft) / 0.80 + max(peak - 1.10, 0.0);
+        col *= contrib / max(peak, 1e-4);
+    } else {
+        col = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
+    }
+
+    imageStore(outDst, px, vec4(max(col, vec3(0.0)), 1.0));
+}

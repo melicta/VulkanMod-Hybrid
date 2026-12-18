@@ -61,11 +61,14 @@ public class HybridWorldRenderer {
     private static final MappedBuffer lightGridCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer lightGridOriginInfoBuffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer sunColorAndElevBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer hybridCamDelta4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer hybridRenderSize4Buffer = new MappedBuffer(4 * Float.BYTES);
 
     private static HybridWorldRenderer instance;
 
     private final Matrix4f currUnjitteredProj = new Matrix4f();
     private final Matrix4f currJitteredProj = new Matrix4f();
+    private final Matrix4f currModelView = new Matrix4f();
     private final Matrix4f currUnjitteredVP = new Matrix4f();
     private final Matrix4f currJitteredVP = new Matrix4f();
     private final Matrix4f prevUnjitteredVP = new Matrix4f();
@@ -81,6 +84,7 @@ public class HybridWorldRenderer {
     private GiManager giManager;
     private SvgfDenoiserManager svgfDenoiserManager;
     private VolumetricManager volumetricManager;
+    private TranslucentPassManager translucentPassManager;
     private UpscalerManager upscalerManager;
     private GraphicsPipeline debugCompositePipeline;
     private StorageBufferDescriptor debugLightGridDesc;
@@ -126,7 +130,10 @@ public class HybridWorldRenderer {
         Uniforms.vec4f_uniformMap.put("LightGridCamOffset", HybridWorldRenderer::getLightGridCamOffset);
         Uniforms.vec4f_uniformMap.put("LightGridOriginInfo", HybridWorldRenderer::getLightGridOriginInfo);
         Uniforms.vec4f_uniformMap.put("SunColorAndElev", HybridWorldRenderer::getSunColorAndElev);
+        Uniforms.vec4f_uniformMap.put("HybridCamDelta4", () -> hybridCamDelta4Buffer);
+        Uniforms.vec4f_uniformMap.put("HybridRenderSize4", () -> hybridRenderSize4Buffer);
         Uniforms.vec1i_uniformMap.put("HybridDebugView", () -> HybridConfig.DEBUG_VIEW.ordinal());
+        TranslucentPassManager.registerUniforms();
     }
 
     public static HybridWorldRenderer getInstance() {
@@ -165,6 +172,9 @@ public class HybridWorldRenderer {
 
         this.volumetricManager = new VolumetricManager();
         this.volumetricManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
+
+        this.translucentPassManager = new TranslucentPassManager();
+        this.translucentPassManager.init(this.renderWidth, this.renderHeight);
 
         this.upscalerManager = new UpscalerManager();
         this.upscalerManager.init(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, Renderer.getFramesNum());
@@ -271,6 +281,9 @@ public class HybridWorldRenderer {
         if (this.volumetricManager != null) {
             this.volumetricManager.resize(this.renderWidth, this.renderHeight);
         }
+        if (this.translucentPassManager != null) {
+            this.translucentPassManager.resize(this.renderWidth, this.renderHeight);
+        }
         if (this.upscalerManager != null) {
             this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         }
@@ -305,6 +318,7 @@ public class HybridWorldRenderer {
 
     /** Updates unjittered/jittered VP matrices, inverse matrices, and double-precision camera delta. */
     public void updateCameraMatrices(Matrix4f modelView, double camX, double camY, double camZ) {
+        this.currModelView.set(modelView);
         this.currUnjitteredVP.set(this.currUnjitteredProj).mul(modelView);
         this.currJitteredVP.set(this.currJitteredProj).mul(modelView);
         this.currJitteredVP.invert(this.invCurrMVP);
@@ -334,6 +348,11 @@ public class HybridWorldRenderer {
                 .put(0, this.cameraDelta.x)
                 .put(1, this.cameraDelta.y)
                 .put(2, this.cameraDelta.z);
+        hybridCamDelta4Buffer.buffer.asFloatBuffer()
+                .put(0, this.cameraDelta.x)
+                .put(1, this.cameraDelta.y)
+                .put(2, this.cameraDelta.z)
+                .put(3, 0.0f);
     }
 
     public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
@@ -464,6 +483,7 @@ public class HybridWorldRenderer {
                     currentFrame,
                     this.mrtGbuffer,
                     this.shadowMap,
+                    this.voxelWorldManager,
                     this.lightGridManager,
                     this.directLightManager,
                     this.giManager,
@@ -486,6 +506,22 @@ public class HybridWorldRenderer {
                     .put(3, this.shadowMap.getRawSunElevation());
         }
 
+        if (this.translucentPassManager != null && this.volumetricManager != null) {
+            this.translucentPassManager.render(
+                    cmd,
+                    currentFrame,
+                    this.mrtGbuffer,
+                    this.volumetricManager.getHdrColor(),
+                    this.shadowMap,
+                    this.giManager,
+                    this.lightGridManager,
+                    this.currModelView,
+                    this.currJitteredProj,
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                    timeSec
+            );
+        }
+
         if (this.upscalerManager != null && this.volumetricManager != null) {
             float fovVerticalRad = 2.0f * (float) Math.atan(1.0 / Math.max(1e-4, Math.abs(this.currUnjitteredProj.m11())));
             boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
@@ -503,9 +539,15 @@ public class HybridWorldRenderer {
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
         this.tonemapHudActive = true;
-        if (this.upscalerManager != null) {
+        if (this.upscalerManager != null && this.volumetricManager != null) {
             boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
-            this.upscalerManager.tonemap(cmd, currentFrame, this.shadowMap.getRawSunElevation(), cameraCut);
+            this.upscalerManager.tonemap(
+                    cmd,
+                    currentFrame,
+                    this.volumetricManager.getHdrColor(),
+                    this.shadowMap.getRawSunElevation(),
+                    cameraCut
+            );
         }
 
         // Switch back to native SwapChain for final full-res composite / debug view and vanilla HUD/GUI.
@@ -737,6 +779,11 @@ public class HybridWorldRenderer {
         renderSizeBuffer.buffer.asFloatBuffer()
                 .put(0, (float) this.renderWidth)
                 .put(1, (float) this.renderHeight);
+        hybridRenderSize4Buffer.buffer.asFloatBuffer()
+                .put(0, (float) this.renderWidth)
+                .put(1, (float) this.renderHeight)
+                .put(2, 0.0f)
+                .put(3, 0.0f);
     }
 
     private static float halton(int index, int base) {
@@ -759,6 +806,10 @@ public class HybridWorldRenderer {
         if (this.upscalerManager != null) {
             this.upscalerManager.cleanUp();
             this.upscalerManager = null;
+        }
+        if (this.translucentPassManager != null) {
+            this.translucentPassManager.cleanUp();
+            this.translucentPassManager = null;
         }
         if (this.volumetricManager != null) {
             this.volumetricManager.cleanUp();

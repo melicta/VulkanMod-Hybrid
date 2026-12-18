@@ -15,6 +15,8 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     ivec4 lightGridOriginCell;
     ivec4 renderAndGiSize;
     ivec4 froxelSize;
+    vec4 voxelCamOffset;
+    ivec4 voxelOriginMod;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -89,11 +91,20 @@ void main() {
     float worldDist = 0.0;
     float extraDist = 0.0;
     bool isSky = (depth >= 0.999999);
+    bool isUnderwater = (params.fogParams.w > 0.5);
 
     if (isSky) {
-        hdr = evalAtmosphericSky(rayDir, albedoSample);
-        vec4 cloud = texture(cloudHalf, uv);
-        hdr = hdr * cloud.a + cloud.rgb;
+        if (isUnderwater) {
+            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+            float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+            hdr = mix(vec3(0.012, 0.07, 0.14), vec3(0.05, 0.28, 0.42), clamp(rayDir.y * 0.7 + 0.3, 0.0, 1.0)) * mix(0.25, 1.0, dayFactor);
+            float upSun = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor;
+            hdr += vec3(0.20, 0.70, 0.88) * upSun;
+        } else {
+            hdr = evalAtmosphericSky(rayDir, albedoSample);
+            vec4 cloud = texture(cloudHalf, uv);
+            hdr = hdr * cloud.a + cloud.rgb;
+        }
         fogSliceW = 1.0;
     } else {
         vec4 nm = texelFetch(gNormalMat, px, 0);
@@ -114,18 +125,32 @@ void main() {
         worldDist = length(camRelPos);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
         extraDist = max(worldDist - farD, 0.0);
+
+        if (isUnderwater) {
+            vec3 waterAbs = exp(-vec3(0.18, 0.055, 0.03) * worldDist);
+            hdr *= waterAbs;
+        }
     }
 
     vec4 fog = texture(froxelAccum, vec3(uv, fogSliceW));
     hdr = hdr * fog.a + fog.rgb;
 
-    // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
-    if (!isSky && worldDist > 210.0) {
-        vec4 skyFog = texture(froxelAccum, vec3(uv, 1.0));
-        vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
-        vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
-        float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
-        hdr = mix(horizonHaze, hdr, tailTrans);
+    if (!isSky) {
+        if (isUnderwater) {
+            if (worldDist > 36.0) {
+                float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+                vec3 abyss = vec3(0.015, 0.09, 0.18) * mix(0.25, 1.0, dayFactor);
+                float tailTrans = exp(-(worldDist - 36.0) * 0.035);
+                hdr = mix(abyss, hdr, tailTrans);
+            }
+        } else if (worldDist > 210.0) {
+            // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
+            vec4 skyFog = texture(froxelAccum, vec3(uv, 1.0));
+            vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
+            vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
+            float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
+            hdr = mix(horizonHaze, hdr, tailTrans);
+        }
     }
 
     imageStore(outHdrColor, px, vec4(hdr, 1.0));

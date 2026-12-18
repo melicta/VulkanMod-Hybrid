@@ -29,6 +29,8 @@ layout (binding = 10, rgba32f) uniform writeonly image2D outResStatsCurr;
 layout (binding = 11, r32f) uniform writeonly image2D outPrevDistHistory;
 layout (binding = 12, rgba16f) uniform writeonly image2D outPrevNormalHistory;
 layout (binding = 13, rgba16f) uniform writeonly image2D outSunIrradiance;
+layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
+layout (binding = 15) uniform sampler2D coloredShadowMap;
 
 const vec2 PCF_BOX_4[4] = vec2[](
     vec2(-0.5, -0.5),
@@ -88,23 +90,24 @@ vec4 evalLightContribAndPdf(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRe
     return vec4(rad, pdf);
 }
 
-float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight) {
+float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, out vec3 outColorTint) {
+    outColorTint = vec3(1.0);
     float fallback = smoothstep(0.08, 0.65, skyLight);
     float dist = length(camRelPos);
     float ndotl = max(dot(N, sunDir), 0.0);
-    vec3 biasedPos = camRelPos + N * ((0.06 + 0.0008 * dist) * (1.35 - 0.65 * ndotl));
+    vec3 biasedPos = camRelPos + N * ((0.035 + 0.0003 * dist) * (1.25 - 0.55 * ndotl));
     vec4 sc = params.shadowVP * vec4(biasedPos, 1.0);
     vec3 ndc = sc.xyz / sc.w;
 
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return fallback;
+        return (skyLight <= 0.01) ? 0.0 : fallback;
     }
 
     int res = max(params.renderSize.z, 1);
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float centerMapZ = texelFetch(shadowMap, clamp(ivec2(baseUV * float(res)), ivec2(0), ivec2(res - 1)), 0).r;
-    float bias = max(0.0014 * (1.0 - ndotl), 0.00035);
+    float bias = max(0.00045 * (1.0 - ndotl), 0.00012);
     float refZ = ndc.z - bias;
 
     // Smooth 7x7 Tent PCF over 4096x4096 NEAREST depth texels (2x2 texels per 16x16 leaf pixel):
@@ -133,8 +136,13 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight) {
         vis = min(vis, smoothstep(0.05, 0.45, skyLight));
     }
 
+    float borderTarget = (skyLight <= 0.02) ? 0.0 : fallback;
     float borderBlend = smoothstep(0.86, 1.0, edgeDist);
-    return mix(vis, fallback, borderBlend);
+    if (params.renderSize.w != 0 && vis > 0.001) {
+        vec3 cTint = texture(coloredShadowMap, baseUV).rgb;
+        outColorTint = mix(cTint, vec3(1.0), borderBlend);
+    }
+    return mix(vis, borderTarget, borderBlend);
 }
 
 bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
@@ -162,11 +170,11 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
     return true;
 }
 
-float traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
+vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
     if (totalDist <= 0.25) {
-        return 1.0;
+        return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
     float targetDist = totalDist - 0.10;
@@ -181,7 +189,7 @@ float traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     ivec3 brickOriginMod = originMod >> 2;
 
     float t = 0.0;
-    float transmittance = 1.0;
+    vec3 transmittance = vec3(1.0);
 
     for (int iter = 0; iter < 96; ++iter) {
         if (t >= targetDist) {
@@ -216,17 +224,24 @@ float traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
                 if (vtype == 2u) {
                     // LEAVES attenuate light softly rather than hard-blocking.
                     transmittance *= 0.45;
-                    if (transmittance < 0.05) {
-                        return 0.0;
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
+                    }
+                } else if (vtype == 7u) {
+                    // COLORED_GLASS filters transmitted light by stained glass color.
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                    transmittance *= mix(vec3(1.0), glassCol, 0.82);
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
                     }
                 } else if (vtype == 5u) {
                     float subT;
                     if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
-                        return 0.0;
+                        return vec3(0.0);
                     }
                 } else if (vtype != 3u && vtype != 6u) {
                     // SOLID or intervening EMISSIVE blocks visibility (TRANSPARENT=3 and PARTIAL_EMISSIVE=6 pass through).
-                    return 0.0;
+                    return vec3(0.0);
                 }
             }
         }
@@ -347,14 +362,16 @@ void main() {
         float selRad = min(min(48.0, 10.0 + selPower * 2.5), maxLightRange);
         vec4 contrib = evalLightContribAndPdf(camRelPos, N, matId, selPosCamRel, selColor, selPower, selRad);
         if (contrib.w > 1e-6) {
-            blockVis = traceVoxelVisibility(camRelPos, N, selPosCamRel);
-            blockIrradiance = contrib.rgb * (finalW * blockVis);
+            vec3 visRgb = traceVoxelVisibility(camRelPos, N, selPosCamRel);
+            blockIrradiance = contrib.rgb * (finalW * visRgb);
+            blockVis = max(visRgb.r, max(visRgb.g, visRgb.b));
         }
     }
 
     // 3. Directional Sun/Moon ShadowMap deterministic 4x4 Tent PCF + LEAVES/FOLIAGE translucency
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    float sunVis = sampleShadowTent4x4(camRelPos, N, sunDir, skyLight);
+    vec3 sunColorTint;
+    float sunVis = sampleShadowTent4x4(camRelPos, N, sunDir, skyLight, sunColorTint);
     float sunNdotL = max(dot(N, sunDir), 0.0);
     float sunTerm = sunNdotL;
 
@@ -364,7 +381,7 @@ void main() {
         sunTerm = max(sunNdotL, backlit * (1.0 - sunNdotL));
     }
 
-    vec3 sunIrradiance = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunTerm * sunVis);
+    vec3 sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
 
     imageStore(outBlockIrradiance, px, vec4(blockIrradiance, blockVis));
     imageStore(outSunIrradiance, px, vec4(sunIrradiance, sunVis));

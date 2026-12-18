@@ -7,15 +7,24 @@ import net.minecraft.core.Direction;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.NetherPortalBlock;
+import net.minecraft.world.level.block.RedstoneLampBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.WallTorchBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
@@ -152,6 +161,8 @@ public final class HybridBenchmarkHelper {
             case "cave_far" -> setupCaveScene(level, player, true);
             case "cave_leak" -> setupCaveLeakScene(level, player);
             case "partial" -> setupPartialScene(level, player);
+            case "showcase" -> setupShowcaseScene(level, player, false);
+            case "underwater" -> setupShowcaseScene(level, player, true);
             case "night" -> setupNightScene(level, player);
             case "forest" -> setupForestScene(level, player);
             case "day" -> setupDayScene(level, player);
@@ -362,6 +373,176 @@ public final class HybridBenchmarkHelper {
             targetPitch = 4.0f;
         }
         lockedDayTime = 4500L;
+    }
+
+    private static void setupShowcaseScene(ServerLevel level, ServerPlayer player, boolean underwater) {
+        final int minX = -14, maxX = 14;
+        final int minY = 108, maxY = 120;
+        final int minZ = -14, maxZ = 14;
+
+        for (int cz = -2; cz <= 2; cz++) {
+            for (int cx = -2; cx <= 2; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState smoothStone = Blocks.SMOOTH_STONE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+
+        // Clear existing non-player mobs in box so repeated runs don't duplicate zombies/spiders
+        for (Mob mob : level.getEntitiesOfClass(Mob.class, new AABB(minX - 4, minY - 4, minZ - 4, maxX + 4, maxY + 8, maxZ + 4))) {
+            mob.discard();
+        }
+
+        for (int y = minY; y <= maxY + 12; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    if (y > maxY) {
+                        level.setBlock(pos, air, 2);
+                        continue;
+                    }
+                    // Water pool on the right side (x in [3, 10], z in [-5, 4], y in [minY+1, minY+3])
+                    boolean inPool = (x >= 3 && x <= 10 && z >= -5 && z <= 4 && y >= minY + 1 && y <= minY + 3);
+                    boolean isPoolFloor = (x >= 2 && x <= 11 && z >= -6 && z <= 5 && y == minY);
+                    if (y == minY) {
+                        level.setBlock(pos, isPoolFloor ? smoothStone : (((x + z) & 1) == 0 ? stoneBricks : smoothStone), 2);
+                    } else if (inPool) {
+                        level.setBlock(pos, water, 2);
+                    } else if (z == maxZ && y <= minY + 6) {
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else if (x == minX && y <= minY + 6) {
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Pool rim & underwater sea lanterns
+        for (int z = -6; z <= 5; z++) {
+            for (int x = 2; x <= 11; x++) {
+                boolean rim = (x == 2 || x == 11 || z == -6 || z == 5);
+                if (rim) {
+                    level.setBlock(pos.set(x, minY + 1, z), stoneBricks, 2);
+                    level.setBlock(pos.set(x, minY + 2, z), stoneBricks, 2);
+                    level.setBlock(pos.set(x, minY + 3, z), stoneBricks, 2);
+                }
+            }
+        }
+        level.setBlock(pos.set(5, minY, -2), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(8, minY, 1), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(6, minY, 2), Blocks.GLOWSTONE.defaultBlockState(), 2);
+
+        // Emissive wall showcase on left-back (13+ distinct emitters close together to stress LightGrid 15 + AgX + Bloom)
+        BlockState[] emitters = new BlockState[] {
+                Blocks.SEA_LANTERN.defaultBlockState(),
+                Blocks.GLOWSTONE.defaultBlockState(),
+                Blocks.OCHRE_FROGLIGHT.defaultBlockState(),
+                Blocks.VERDANT_FROGLIGHT.defaultBlockState(),
+                Blocks.PEARLESCENT_FROGLIGHT.defaultBlockState(),
+                Blocks.CRYING_OBSIDIAN.defaultBlockState(),
+                Blocks.MAGMA_BLOCK.defaultBlockState(),
+                Blocks.JACK_O_LANTERN.defaultBlockState(),
+                Blocks.REDSTONE_LAMP.defaultBlockState().setValue(RedstoneLampBlock.LIT, true),
+                Blocks.SHROOMLIGHT.defaultBlockState()
+        };
+        for (int i = 0; i < emitters.length; i++) {
+            int ex = -12 + i;
+            int ey = minY + 2 + ((i & 1) * 2);
+            level.setBlock(pos.set(ex, ey, maxZ - 1), emitters[i], 2);
+        }
+        // Additional torches / soul lanterns / end rods for LightGrid 15 density
+        BlockState wallTorchNorth = Blocks.WALL_TORCH.defaultBlockState().setValue(WallTorchBlock.FACING, Direction.NORTH);
+        level.setBlock(pos.set(-11, minY + 3, maxZ - 2), wallTorchNorth, 2);
+        level.setBlock(pos.set(-9, minY + 3, maxZ - 2), Blocks.SOUL_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(-7, minY + 3, maxZ - 2), Blocks.END_ROD.defaultBlockState(), 2);
+        level.setBlock(pos.set(-5, minY + 1, maxZ - 2), Blocks.SOUL_CAMPFIRE.defaultBlockState(), 2);
+        level.setBlock(pos.set(-4, minY + 2, maxZ - 2), Blocks.LANTERN.defaultBlockState(), 2);
+
+        // Nether portal (3x4 interior) on back-center (x in [-1, 1], y in [minY+2..minY+5], z = 9)
+        BlockState obsidian = Blocks.OBSIDIAN.defaultBlockState();
+        BlockState portal = Blocks.NETHER_PORTAL.defaultBlockState().setValue(NetherPortalBlock.AXIS, Direction.Axis.X);
+        for (int y = minY + 1; y <= minY + 6; y++) {
+            for (int x = -2; x <= 2; x++) {
+                boolean frame = (x == -2 || x == 2 || y == minY + 1 || y == minY + 6);
+                if (frame) {
+                    level.setBlock(pos.set(x, y, 9), obsidian, 2);
+                }
+            }
+        }
+        for (int y = minY + 2; y <= minY + 5; y++) {
+            for (int x = -1; x <= 1; x++) {
+                level.setBlock(pos.set(x, y, 9), portal, 18);
+            }
+        }
+
+        // Stained glass wall in front of the Nether portal (z = 6) + overhead colored stained glass canopy
+        level.setBlock(pos.set(-1, minY + 2, 6), Blocks.RED_STAINED_GLASS.defaultBlockState(), 2);
+        level.setBlock(pos.set(0, minY + 2, 6), Blocks.BLUE_STAINED_GLASS.defaultBlockState(), 2);
+        level.setBlock(pos.set(1, minY + 2, 6), Blocks.LIME_STAINED_GLASS.defaultBlockState(), 2);
+        level.setBlock(pos.set(-1, minY + 3, 6), Blocks.MAGENTA_STAINED_GLASS.defaultBlockState(), 2);
+        level.setBlock(pos.set(0, minY + 3, 6), Blocks.CYAN_STAINED_GLASS.defaultBlockState(), 2);
+        level.setBlock(pos.set(1, minY + 3, 6), Blocks.YELLOW_STAINED_GLASS.defaultBlockState(), 2);
+
+        // Overhead colored glass canopy casting colored sun shadows onto the courtyard
+        for (int x = -7; x <= -2; x++) {
+            for (int z = 0; z <= 3; z++) {
+                BlockState glass = (x < -5) ? Blocks.RED_STAINED_GLASS.defaultBlockState()
+                        : ((x < -3) ? Blocks.BLUE_STAINED_GLASS.defaultBlockState() : Blocks.LIME_STAINED_GLASS.defaultBlockState());
+                level.setBlock(pos.set(x, minY + 7, z), glass, 2);
+            }
+        }
+
+        // Ice, Slime, Honey blocks on sunlit clean stone in front-center
+        level.setBlock(pos.set(-2, minY + 1, -2), Blocks.SLIME_BLOCK.defaultBlockState(), 2);
+        level.setBlock(pos.set(-1, minY + 1, -2), Blocks.HONEY_BLOCK.defaultBlockState(), 2);
+        level.setBlock(pos.set(0, minY + 1, -2), Blocks.ICE.defaultBlockState(), 2);
+        level.setBlock(pos.set(0, minY + 2, -2), Blocks.ICE.defaultBlockState(), 2);
+
+        // Spawn Zombie (with helmet so it doesn't burn) and Spider
+        Mob zombie = EntityType.ZOMBIE.create(level, EntitySpawnReason.COMMAND);
+        if (zombie != null) {
+            zombie.setPos(-4.5, minY + 1.0, -1.5);
+            zombie.setYRot(170.0f);
+            zombie.setYHeadRot(170.0f);
+            zombie.setItemSlot(EquipmentSlot.HEAD, new ItemStack(Items.IRON_HELMET));
+            zombie.setNoAi(true);
+            zombie.setPersistenceRequired();
+            zombie.setInvulnerable(true);
+            zombie.setRemainingFireTicks(0);
+            level.addFreshEntity(zombie);
+        }
+        Mob spider = EntityType.SPIDER.create(level, EntitySpawnReason.COMMAND);
+        if (spider != null) {
+            spider.setPos(-6.5, minY + 1.0, 2.5);
+            spider.setYRot(165.0f);
+            spider.setYHeadRot(165.0f);
+            spider.setNoAi(true);
+            spider.setPersistenceRequired();
+            spider.setInvulnerable(true);
+            level.addFreshEntity(spider);
+        }
+
+        if (underwater) {
+            targetX = 6.5;
+            targetY = minY + 2.1;
+            targetZ = -4.0;
+            targetYaw = 0.0f;
+            targetPitch = 14.0f;
+            lockedDayTime = 4500L;
+        } else {
+            targetX = -1.5;
+            targetY = minY + 4.2;
+            targetZ = -9.5;
+            targetYaw = -8.0f;
+            targetPitch = 16.0f;
+            lockedDayTime = 4500L;
+        }
     }
 
     private static void setupPartialScene(ServerLevel level, ServerPlayer player) {

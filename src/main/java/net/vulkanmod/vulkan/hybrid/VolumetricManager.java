@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.world.level.material.FogType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
@@ -40,8 +42,8 @@ public class VolumetricManager {
     private static final float CLOUD_BOTTOM_Y = 150.0f;
     private static final float CLOUD_TOP_Y = 215.0f;
 
-    // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) = 336 -> pad to 352 bytes
-    private static final int PARAMS_BYTES = 352;
+    // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16) = 368 -> pad to 384 bytes
+    private static final int PARAMS_BYTES = 384;
 
     private int renderWidth;
     private int renderHeight;
@@ -68,6 +70,7 @@ public class VolumetricManager {
     private ImageDescriptor fShadowDesc;
     private ImageDescriptor fInFroxelDesc;
     private ImageDescriptor fOutFroxelDesc;
+    private ImageDescriptor fVoxelOccDesc;
 
     private ComputePipeline froxelRaymarchPipeline;
     private StorageBufferDescriptor rParamsDesc;
@@ -139,7 +142,10 @@ public class VolumetricManager {
         this.hdrColor = VulkanImage.builder(this.renderWidth, this.renderHeight)
                 .setName("Hybrid HdrColor")
                 .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_STORAGE_BIT
+                        | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
                 .createVulkanImage();
@@ -175,6 +181,7 @@ public class VolumetricManager {
         this.fShadowDesc = new ImageDescriptor(3, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fInFroxelDesc = new ImageDescriptor(4, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fOutFroxelDesc = new ImageDescriptor(5, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.fVoxelOccDesc = new ImageDescriptor(6, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.froxelInjectPipeline = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -184,6 +191,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fShadowDesc)
                 .addImageDescriptor(this.fInFroxelDesc)
                 .addImageDescriptor(this.fOutFroxelDesc)
+                .addImageDescriptor(this.fVoxelOccDesc)
                 .build();
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -258,6 +266,7 @@ public class VolumetricManager {
             int frameIndex,
             MrtGbuffer gbuffer,
             ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
             DirectLightManager directLight,
             GiManager giManager,
@@ -273,7 +282,7 @@ public class VolumetricManager {
         }
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec);
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec);
 
         int prevPing = 1 - this.ping;
         VulkanImage inCloud = this.cloudHistory[prevPing];
@@ -310,6 +319,7 @@ public class VolumetricManager {
             this.fShadowDesc.setImage(shadowMap.getDepthImage());
             this.fInFroxelDesc.setImage(inFroxel);
             this.fOutFroxelDesc.setImage(outFroxel);
+            this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
 
             this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
 
@@ -360,6 +370,7 @@ public class VolumetricManager {
     private void writeParams(
             StorageBuffer paramsBuf,
             ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
             Matrix4f invCurrMVP,
             Matrix4f prevUnjitteredVP,
@@ -375,6 +386,11 @@ public class VolumetricManager {
 
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
+        boolean isUnderwater = false;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
+            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
+        }
 
         // offset 192: sunDirAndElev
         MemoryUtil.memPutFloat(ptr + 192L, sunDir.x);
@@ -406,11 +422,11 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 264L, cameraDelta.z);
         MemoryUtil.memPutFloat(ptr + 268L, FROXEL_NEAR);
 
-        // offset 272: fogParams
+        // offset 272: fogParams (w = isUnderwater)
         MemoryUtil.memPutFloat(ptr + 272L, FROXEL_FAR);
         MemoryUtil.memPutFloat(ptr + 276L, CLOUD_BOTTOM_Y);
         MemoryUtil.memPutFloat(ptr + 280L, CLOUD_TOP_Y);
-        MemoryUtil.memPutFloat(ptr + 284L, (float) this.frameCounter);
+        MemoryUtil.memPutFloat(ptr + 284L, isUnderwater ? 1.0f : 0.0f);
 
         // offset 288: lightGridOriginCell + hasHistory
         MemoryUtil.memPutInt(ptr + 288L, lightGrid.getGridOriginCellX());
@@ -429,6 +445,18 @@ public class VolumetricManager {
         MemoryUtil.memPutInt(ptr + 324L, FROXEL_Y);
         MemoryUtil.memPutInt(ptr + 328L, FROXEL_Z);
         MemoryUtil.memPutInt(ptr + 332L, this.frameCounter);
+
+        // offset 336: voxelCamOffset
+        MemoryUtil.memPutFloat(ptr + 336L, (float) (camX - voxelWorld.getOriginBlockX()));
+        MemoryUtil.memPutFloat(ptr + 340L, (float) (camY - voxelWorld.getOriginBlockY()));
+        MemoryUtil.memPutFloat(ptr + 344L, (float) (camZ - voxelWorld.getOriginBlockZ()));
+        MemoryUtil.memPutFloat(ptr + 348L, 0.0f);
+
+        // offset 352: voxelOriginMod
+        MemoryUtil.memPutInt(ptr + 352L, voxelWorld.getOriginBlockX() & 127);
+        MemoryUtil.memPutInt(ptr + 356L, voxelWorld.getOriginBlockY() & 127);
+        MemoryUtil.memPutInt(ptr + 360L, voxelWorld.getOriginBlockZ() & 127);
+        MemoryUtil.memPutInt(ptr + 364L, 0);
     }
 
     private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {

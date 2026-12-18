@@ -625,6 +625,10 @@ public class GiManager {
         return this.specularIrradiance;
     }
 
+    public VulkanImage getIrcReadImage() {
+        return this.ircVolume[1 - this.ircPing];
+    }
+
     public int getGiWidth() {
         return this.giWidth;
     }

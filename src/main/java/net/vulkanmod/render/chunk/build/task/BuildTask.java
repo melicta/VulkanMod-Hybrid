@@ -109,6 +109,7 @@ public class BuildTask extends ChunkTask {
         int[] emissiveBuf = null;
         int emissiveIntCount = 0;
         boolean voxelNonEmpty = false;
+        boolean voxelHasColoredGlass = false;
 
         for (int y = 0; y < 16; ++y) {
             for (int z = 0; z < 16; ++z) {
@@ -146,7 +147,9 @@ public class BuildTask extends ChunkTask {
                         if (packedVoxel != 0) {
                             voxelNonEmpty = true;
                             int vtype = packedVoxel >>> 28;
-                            if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
+                            if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
+                                voxelHasColoredGlass = true;
+                            } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
                                 if (emissiveBuf == null) {
                                     emissiveBuf = new int[32];
                                 } else if (emissiveIntCount + 2 > emissiveBuf.length) {
@@ -168,7 +171,8 @@ public class BuildTask extends ChunkTask {
         }
 
         if (collectVoxels) {
-            compileResult.voxelSectionData = new VoxelSectionData(voxelData, aabbData, emissiveBuf, emissiveIntCount, voxelNonEmpty);
+            compileResult.voxelSectionData = new VoxelSectionData(
+                    voxelData, aabbData, emissiveBuf, emissiveIntCount, voxelNonEmpty, voxelHasColoredGlass);
         }
 
         TerrainBuilder trasnlucentTerrainBuilder = bufferBuilders.builder(TerrainRenderType.TRANSLUCENT);

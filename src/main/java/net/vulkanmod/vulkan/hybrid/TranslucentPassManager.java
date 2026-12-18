@@ -1,0 +1,460 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import com.mojang.blaze3d.opengl.GlStateManager;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.world.level.material.FogType;
+import net.vulkanmod.gl.VkGlFramebuffer;
+import net.vulkanmod.render.chunk.WorldRenderer;
+import net.vulkanmod.render.engine.VkGpuTexture;
+import net.vulkanmod.render.shader.PipelineConfigs;
+import net.vulkanmod.render.shader.PipelineManager;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.shader.GraphicsPipeline;
+import net.vulkanmod.vulkan.shader.PipelineConfig;
+import net.vulkanmod.vulkan.shader.SpirvCompiler;
+import net.vulkanmod.vulkan.shader.Uniforms;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.SamplerManager;
+import net.vulkanmod.vulkan.texture.VTextureSelector;
+import net.vulkanmod.vulkan.texture.VulkanImage;
+import net.vulkanmod.vulkan.util.MappedBuffer;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.KHRDynamicRendering;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkImageCopy;
+import org.lwjgl.vulkan.VkRect2D;
+import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
+import org.lwjgl.vulkan.VkRenderingInfo;
+import org.lwjgl.vulkan.VkViewport;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRDynamicRendering.vkCmdBeginRenderingKHR;
+import static org.lwjgl.vulkan.KHRDynamicRendering.vkCmdEndRenderingKHR;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * Forward-lit translucent terrain pass executed at render resolution on {@code hdrColor}
+ * after opaque + volumetric lighting, handling water absorption/refraction/caustics,
+ * stained glass colored transmission, ice/slime/honey gels, and Nether portals.
+ */
+public class TranslucentPassManager {
+
+    private static final MappedBuffer sunDir4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer camTime4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer renderSize4Buffer = new MappedBuffer(4 * Float.BYTES);
+
+    private int width;
+    private int height;
+
+    private VulkanImage hdrOpaqueBg;
+    private VulkanImage depthOpaqueCopy;
+    private GraphicsPipeline translucentPipeline;
+    private StorageBufferDescriptor lightsDesc;
+    private StorageBufferDescriptor lightGridDesc;
+    private long translucentAtlasSampler = 0L;
+
+    public static void registerUniforms() {
+        Uniforms.vec4f_uniformMap.put("TranslucentSunDir4", () -> sunDir4Buffer);
+        Uniforms.vec4f_uniformMap.put("TranslucentCamTime4", () -> camTime4Buffer);
+        Uniforms.vec4f_uniformMap.put("TranslucentRenderSize4", () -> renderSize4Buffer);
+    }
+
+    public void init(int renderWidth, int renderHeight) {
+        this.width = Math.max(1, renderWidth);
+        this.height = Math.max(1, renderHeight);
+        createTargets();
+        createPipeline();
+    }
+
+    private void createTargets() {
+        this.hdrOpaqueBg = VulkanImage.builder(this.width, this.height)
+                .setName("Hybrid TranslucentOpaqueBg")
+                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
+
+        this.depthOpaqueCopy = VulkanImage.builder(this.width, this.height)
+                .setName("Hybrid TranslucentDepthCopy")
+                .setFormat(MrtGbuffer.DEPTH_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+    }
+
+    private void createPipeline() {
+        PipelineConfig config = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain_translucent")
+                .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain_translucent")
+                .addUB(PipelineConfig.UB.builder(0, VK_SHADER_STAGE_ALL_GRAPHICS)
+                        .addUniform("mat4", "MVP")
+                        .addUniform("mat4", "ShadowVP")
+                        .addUniform("mat4", "InvCurrMVP")
+                        .addUniform("vec4", "SunColorAndElev")
+                        .addUniform("vec4", "TranslucentSunDir4")
+                        .addUniform("vec4", "TranslucentCamTime4")
+                        .addUniform("vec4", "TranslucentRenderSize4")
+                        .addUniform("vec4", "VoxelCamOffset")
+                        .addUniform("vec4", "VoxelOriginMod")
+                        .addUniform("vec4", "LightGridCamOffset")
+                        .addUniform("vec4", "LightGridOriginInfo")
+                        .build())
+                .addUB(PipelineConfigs.TERRAIN_UB2)
+                .setPushConstants(PipelineConfigs.TERRAIN_PC)
+                .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                .addImageDescriptor(4, "sampler2D", "HdrOpaqueBg", 1)
+                .addImageDescriptor(5, "sampler2D", "GDepth", 2)
+                .addImageDescriptor(6, "sampler2D", "ShadowMap", 3)
+                .addImageDescriptor(7, "sampler2D", "ColoredShadowMap", 4)
+                .addImageDescriptor(8, "sampler3D", "InIrc", 5)
+                .build();
+
+        this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+        this.lightGridDesc = new StorageBufferDescriptor(10, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+
+        this.translucentPipeline = PipelineManager.createHybridPipeline(
+                "terrain_translucent",
+                "hybrid",
+                config,
+                PipelineManager.getTerrainVertexFormat(),
+                new int[]{VK_FORMAT_R16G16B16A16_SFLOAT},
+                MrtGbuffer.DEPTH_FORMAT,
+                this.lightsDesc,
+                this.lightGridDesc
+        );
+    }
+
+    public void resize(int newWidth, int newHeight) {
+        int w = Math.max(1, newWidth);
+        int h = Math.max(1, newHeight);
+        if (w == this.width && h == this.height) {
+            return;
+        }
+        freeTargets();
+        this.width = w;
+        this.height = h;
+        createTargets();
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VulkanImage hdrColor,
+            ShadowMap shadowMap,
+            GiManager giManager,
+            LightGridManager lightGrid,
+            Matrix4f modelView,
+            Matrix4f projection,
+            double camX, double camY, double camZ,
+            float timeSec
+    ) {
+        if (this.translucentPipeline == null || hdrColor == null || gbuffer == null) {
+            return;
+        }
+        WorldRenderer worldRenderer = WorldRenderer.getInstance();
+        if (worldRenderer == null || worldRenderer.getSectionGrid() == null) {
+            return;
+        }
+        if (!worldRenderer.hasTranslucentSections()) {
+            return;
+        }
+
+        boolean hasColoredGlass = shadowMap != null && shadowMap.hasColoredShadow();
+        updateUniformBuffers(shadowMap, hasColoredGlass, camX, camY, camZ, timeSec, 0.0f);
+
+        Renderer renderer = Renderer.getInstance();
+        renderer.endRenderPass(cmd);
+
+        try (MemoryStack stack = stackPush()) {
+            // Snapshot opaque HDR and opaque depth before forward translucent blending.
+            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg, false);
+            copyImageToTarget(stack, cmd, gbuffer.getDepth(), this.depthOpaqueCopy, true);
+
+            transitionDepthForReadOnlyTest(stack, cmd, gbuffer.getDepth());
+            transitionColorForAttachment(stack, cmd, hdrColor);
+
+            beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
+
+            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, shadowMap, giManager, lightGrid);
+            drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+
+            if (hasColoredGlass) {
+                vkCmdEndRenderingKHR(cmd);
+                // Re-snapshot hdrColor (which now includes portals/water/gels) so stained glass tints them accurately.
+                hdrColor.transitionLayout2(
+                        stack, cmd,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                );
+                copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg, false);
+                transitionColorForAttachment(stack, cmd, hdrColor);
+
+                beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
+                updateUniformBuffers(shadowMap, true, camX, camY, camZ, timeSec, 1.0f);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, shadowMap, giManager, lightGrid);
+                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+            }
+
+            vkCmdEndRenderingKHR(cmd);
+
+            // Restore hdrColor and gDepth to SHADER_READ_ONLY_OPTIMAL for UpscalerManager / Bloom.
+            hdrColor.transitionLayout2(
+                    stack, cmd,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+            gbuffer.getDepth().transitionLayout2(
+                    stack, cmd,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+        } finally {
+            GlStateManager._disableBlend();
+            GlStateManager._depthMask(true);
+            VkGlFramebuffer.resetBoundFramebuffer();
+        }
+    }
+
+    private void bindTranslucentTexturesAndSsbos(
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            GiManager giManager,
+            LightGridManager lightGrid
+    ) {
+        this.lightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.lightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+
+        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+        AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
+        var texView = atlasTexture.getTextureView();
+        var atlasGpuTex = (VkGpuTexture) texView.texture();
+        if (this.translucentAtlasSampler == 0L) {
+            this.translucentAtlasSampler = SamplerManager.getSampler(true, false, 0, false, 0);
+        }
+        atlasGpuTex.getVulkanImage().setSampler(this.translucentAtlasSampler);
+        VRenderSystem.setShaderTexture(0, texView);
+        VTextureSelector.bindShaderTextures(this.translucentPipeline);
+
+        VTextureSelector.bindTexture(1, this.hdrOpaqueBg);
+        VTextureSelector.bindTexture(2, this.depthOpaqueCopy);
+        VTextureSelector.bindTexture(3, shadowMap.getDepthImage());
+        VTextureSelector.bindTexture(4, shadowMap.getColoredShadowImage());
+        VTextureSelector.bindTexture(5, giManager.getIrcReadImage());
+    }
+
+    private void drawTranslucentGeometry(
+            WorldRenderer worldRenderer,
+            double camX, double camY, double camZ,
+            Matrix4f modelView, Matrix4f projection
+    ) {
+        GlStateManager._enableBlend();
+        VRenderSystem.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
+                GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        VRenderSystem.enableCull();
+        VRenderSystem.glDepthFun(GL11.GL_LEQUAL);
+        GlStateManager._enableDepthTest();
+        GlStateManager._depthMask(false);
+        GlStateManager._colorMask(true, true, true, true);
+        GlStateManager._disablePolygonOffset();
+        VRenderSystem.setPrimitiveTopologyGL(GL11.GL_TRIANGLES);
+        VRenderSystem.setPolygonModeGL(GL11.GL_FILL);
+
+        worldRenderer.renderHybridTranslucentPass(this.translucentPipeline, camX, camY, camZ, modelView, projection);
+    }
+
+    private void beginHdrTranslucentRendering(
+            MemoryStack stack, VkCommandBuffer cmd, VulkanImage hdrColor, VulkanImage depthImage
+    ) {
+        VkRenderingAttachmentInfo.Buffer colorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
+        colorAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
+        colorAtt.imageView(hdrColor.getImageView());
+        colorAtt.imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        colorAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+        colorAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+
+        VkRenderingAttachmentInfo depthAtt = VkRenderingAttachmentInfo.calloc(stack);
+        depthAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
+        depthAtt.imageView(depthImage.getImageView());
+        depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        depthAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+        depthAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+
+        VkRect2D renderArea = VkRect2D.malloc(stack);
+        renderArea.offset().set(0, 0);
+        renderArea.extent().set(this.width, this.height);
+
+        VkRenderingInfo info = VkRenderingInfo.calloc(stack);
+        info.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
+        info.renderArea(renderArea);
+        info.layerCount(1);
+        info.pColorAttachments(colorAtt);
+        info.pDepthAttachment(depthAtt);
+
+        vkCmdBeginRenderingKHR(cmd, info);
+
+        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+        viewport.x(0.0f);
+        viewport.y(this.height);
+        viewport.width(this.width);
+        viewport.height(-this.height);
+        viewport.minDepth(0.0f);
+        viewport.maxDepth(1.0f);
+        vkCmdSetViewport(cmd, 0, viewport);
+
+        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+        scissor.offset().set(0, 0);
+        scissor.extent().set(this.width, this.height);
+        vkCmdSetScissor(cmd, 0, scissor);
+    }
+
+    private void updateUniformBuffers(
+            ShadowMap shadowMap, boolean hasColoredGlass,
+            double camX, double camY, double camZ, float timeSec, float passMode
+    ) {
+        Vector3f sunDir = shadowMap != null ? shadowMap.getSunDirection() : new Vector3f(0.3f, 0.9f, 0.2f);
+        boolean isUnderwater = false;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
+            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
+        }
+
+        sunDir4Buffer.buffer.asFloatBuffer()
+                .put(0, sunDir.x)
+                .put(1, sunDir.y)
+                .put(2, sunDir.z)
+                .put(3, isUnderwater ? 1.0f : 0.0f);
+
+        camTime4Buffer.buffer.asFloatBuffer()
+                .put(0, (float) (camX - Math.floor(camX / 1024.0) * 1024.0))
+                .put(1, (float) camY)
+                .put(2, (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0))
+                .put(3, timeSec);
+
+        renderSize4Buffer.buffer.asFloatBuffer()
+                .put(0, (float) this.width)
+                .put(1, (float) this.height)
+                .put(2, hasColoredGlass ? 1.0f : 0.0f)
+                .put(3, passMode);
+    }
+
+    private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst, boolean isDepth) {
+        int srcLayout = src.getCurrentLayout();
+        if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            long srcStage = srcLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                    : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+            long srcAccess = srcLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? 0L
+                    : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                       | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR);
+            src.transitionLayout2(
+                    stack, cmd,
+                    srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            );
+        }
+
+        int dstLayout = dst.getCurrentLayout();
+        long dstSrcStage = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+        long dstSrcAccess = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        dst.transitionLayout2(
+                stack, cmd,
+                dstSrcStage, dstSrcAccess,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                dstLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+
+        VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+        region.srcSubresource().aspectMask(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        region.srcSubresource().layerCount(1);
+        region.dstSubresource().aspectMask(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        region.dstSubresource().layerCount(1);
+        region.extent().set(this.width, this.height, 1);
+
+        vkCmdCopyImage(
+                cmd,
+                src.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                region
+        );
+
+        dst.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
+    private static void transitionColorForAttachment(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
+        int cur = img.getCurrentLayout();
+        if (cur == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            return;
+        }
+        long srcStage = cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                ? VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+        long srcAccess = cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                ? VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+                : VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+        img.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                cur, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        );
+    }
+
+    private static void transitionDepthForReadOnlyTest(MemoryStack stack, VkCommandBuffer cmd, VulkanImage depth) {
+        int cur = depth.getCurrentLayout();
+        depth.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR,
+                cur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        );
+    }
+
+    private void freeTargets() {
+        if (this.hdrOpaqueBg != null) {
+            this.hdrOpaqueBg.free();
+            this.hdrOpaqueBg = null;
+        }
+        if (this.depthOpaqueCopy != null) {
+            this.depthOpaqueCopy.free();
+            this.depthOpaqueCopy = null;
+        }
+    }
+
+    public void cleanUp() {
+        if (this.translucentPipeline != null) {
+            this.translucentPipeline.cleanUp();
+            this.translucentPipeline = null;
+        }
+        freeTargets();
+    }
+}

@@ -90,6 +90,8 @@ public final class HybridConfig {
     public static final int MAT_WATER = 3;
     public static final int MAT_EMISSIVE = 4;
     public static final int MAT_FOLIAGE = 5;
+    public static final int MAT_STAINED_GLASS = 6;
+    public static final int MAT_TRANSLUCENT_GEL = 7;
 
     // Step 3: 128^3 toroidal voxel volume (+-64 blocks) and 64x32x64 2m-cell LightGrid
     public static final int VOXEL_SECTION_SIZE = 16;
@@ -104,12 +106,13 @@ public final class HybridConfig {
     public static final int VOXEL_TYPE_EMISSIVE = 4;
     public static final int VOXEL_TYPE_PARTIAL = 5;
     public static final int VOXEL_TYPE_PARTIAL_EMISSIVE = 6;
+    public static final int VOXEL_TYPE_COLORED_GLASS = 7;
 
     public static final int LIGHT_GRID_XZ = 64;
     public static final int LIGHT_GRID_Y = 32;
     public static final int LIGHT_GRID_CELL_SIZE = 2;
     public static final int LIGHT_GRID_CELL_COUNT = LIGHT_GRID_XZ * LIGHT_GRID_Y * LIGHT_GRID_XZ;
-    public static final int LIGHT_GRID_CELL_INTS = 8;
+    public static final int LIGHT_GRID_CELL_INTS = 16;
     public static final int MAX_EMISSIVE_LIGHTS = 4096;
 
     private HybridConfig() {

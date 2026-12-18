@@ -21,8 +21,8 @@ layout (binding = 2, std430) writeonly buffer LightGridBuf {
 
 const uint GRID_XZ = 64u;
 const uint GRID_Y = 32u;
-const uint CELL_INTS = 8u;
-const uint MAX_CELL_LIGHTS = 7u;
+const uint CELL_INTS = 16u;
+const uint MAX_CELL_LIGHTS = 15u;
 
 shared vec4 sPosRadius[64];
 shared float sPower[64];
@@ -45,8 +45,8 @@ void main() {
     vec3 cellMin = vec3(relCell * 2);
     vec3 cellMax = cellMin + vec3(2.0);
 
-    uint bestIdx[7];
-    float bestScore[7];
+    uint bestIdx[15];
+    float bestScore[15];
     uint count = 0u;
     for (uint k = 0u; k < MAX_CELL_LIGHTS; ++k) {
         bestIdx[k] = 0u;

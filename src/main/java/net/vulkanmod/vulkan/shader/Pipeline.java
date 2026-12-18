@@ -306,6 +306,7 @@ public abstract class Pipeline {
 
         Map<ShaderKind, String> shadersSrc = new EnumMap<>(ShaderKind.class);
         Map<ShaderKind, ByteBuffer> shadersSpirv = new EnumMap<>(ShaderKind.class);
+        ByteBuffer mrtFragSpirv;
 
         RenderPass renderPass;
         int[] colorAttachmentFormats;
@@ -352,6 +353,10 @@ public abstract class Pipeline {
 
         public void setShaderSpirv(ShaderKind kind, ByteBuffer spirv) {
             this.shadersSpirv.put(kind, spirv);
+        }
+
+        public void setMrtFragSpirv(ByteBuffer spirv) {
+            this.mrtFragSpirv = spirv;
         }
 
         public void addUBO(UBO ubo) {

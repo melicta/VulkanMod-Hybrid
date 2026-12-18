@@ -55,8 +55,10 @@ import static org.lwjgl.vulkan.KHRSynchronization2.*;
 public class ShadowMap {
 
     public static final int RESOLUTION = HybridConfig.SHADOW_RESOLUTION;
+    public static final int COLORED_RESOLUTION = 1024;
     public static final float DISTANCE = HybridConfig.SHADOW_DISTANCE;
     public static final int DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
+    public static final int COLORED_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 
     private static final float SHADOW_Z_RANGE = 256.0f;
     private static final long TICK_IDLE_THRESHOLD_NS = 250_000_000L;
@@ -78,13 +80,18 @@ public class ShadowMap {
     private double smoothDayTime = -1.0;
 
     private VulkanImage depthImage;
+    private VulkanImage coloredShadowImage;
     private long shadowSampler;
     private long atlasCutoutSampler;
     private GraphicsPipeline shadowPipeline;
+    private GraphicsPipeline coloredShadowPipeline;
 
     private StaticQueue<RenderSection>[] areaQueues = new StaticQueue[0];
+    private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
+    private boolean hasColoredGlassInRange = false;
+    private boolean coloredClearedOnce = false;
 
     public void init() {
         this.depthImage = VulkanImage.builder(RESOLUTION, RESOLUTION)
@@ -119,6 +126,35 @@ public class ShadowMap {
                 new int[0],
                 DEPTH_FORMAT
         );
+
+        this.coloredShadowImage = VulkanImage.builder(COLORED_RESOLUTION, COLORED_RESOLUTION)
+                .setName("Hybrid ColoredShadowMap")
+                .setFormat(COLORED_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
+
+        PipelineConfig coloredConfig = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_colored")
+                .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "shadow_colored")
+                .addUB(PipelineConfig.UB.builder(0, VK_SHADER_STAGE_VERTEX_BIT)
+                        .addUniform("mat4", "ShadowVP")
+                        .build())
+                .addUB(PipelineConfigs.TERRAIN_UB2)
+                .setPushConstants(PipelineConfigs.TERRAIN_PC)
+                .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                .addImageDescriptor(4, "sampler2D", "OpaqueShadowMap", 1)
+                .build();
+
+        this.coloredShadowPipeline = PipelineManager.createHybridPipeline(
+                "shadow_colored",
+                "hybrid",
+                coloredConfig,
+                PipelineManager.getTerrainVertexFormat(),
+                new int[]{COLORED_FORMAT},
+                0
+        );
     }
 
     public void render(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
@@ -149,6 +185,16 @@ public class ShadowMap {
             drawShadowGeometry(renderer, cmd, camX, camY, camZ);
             vkCmdEndRenderingKHR(cmd);
             transitionToShaderRead(cmd, stack);
+
+            if (this.hasColoredGlassInRange || !this.coloredClearedOnce) {
+                beginColoredDynamicRendering(cmd, stack);
+                if (this.hasColoredGlassInRange) {
+                    drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
+                }
+                vkCmdEndRenderingKHR(cmd);
+                transitionColoredToShaderRead(cmd, stack);
+                this.coloredClearedOnce = true;
+            }
         }
 
         Renderer.popDebugSection();
@@ -277,6 +323,7 @@ public class ShadowMap {
 
         this.activeAreaCount = 0;
 
+        this.hasColoredGlassInRange = false;
         for (int sx = camSecX - maxRadius; sx <= camSecX + maxRadius; sx++) {
             for (int sz = camSecZ - maxRadius; sz <= camSecZ + maxRadius; sz++) {
                 for (int sy = 0; sy < gridHeight; sy++) {
@@ -304,9 +351,28 @@ public class ShadowMap {
                         addActiveArea(area);
                     }
                     queue.add(section);
+
+                    VoxelSectionData vox = section.getVoxelSectionData();
+                    if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                        getColoredQueueForArea(area).add(section);
+                        this.hasColoredGlassInRange = true;
+                    }
                 }
             }
         }
+    }
+
+    private StaticQueue<RenderSection> getColoredQueueForArea(ChunkArea area) {
+        if (area.index >= this.coloredAreaQueues.length) {
+            int newSize = Math.max(area.index + 1, Math.max(64, this.coloredAreaQueues.length * 2));
+            this.coloredAreaQueues = Arrays.copyOf(this.coloredAreaQueues, newSize);
+        }
+        StaticQueue<RenderSection> queue = this.coloredAreaQueues[area.index];
+        if (queue == null) {
+            queue = new StaticQueue<>(256);
+            this.coloredAreaQueues[area.index] = queue;
+        }
+        return queue;
     }
 
     private StaticQueue<RenderSection> getQueueForArea(ChunkArea area) {
@@ -332,8 +398,13 @@ public class ShadowMap {
     private void clearAreaQueues() {
         for (int i = 0; i < this.activeAreaCount; i++) {
             ChunkArea area = this.activeAreas[i];
-            if (area != null && area.index < this.areaQueues.length && this.areaQueues[area.index] != null) {
-                this.areaQueues[area.index].clear();
+            if (area != null) {
+                if (area.index < this.areaQueues.length && this.areaQueues[area.index] != null) {
+                    this.areaQueues[area.index].clear();
+                }
+                if (area.index < this.coloredAreaQueues.length && this.coloredAreaQueues[area.index] != null) {
+                    this.coloredAreaQueues[area.index].clear();
+                }
             }
             this.activeAreas[i] = null;
         }
@@ -490,20 +561,175 @@ public class ShadowMap {
         );
     }
 
+    private void beginColoredDynamicRendering(VkCommandBuffer cmd, MemoryStack stack) {
+        int currentLayout = this.coloredShadowImage.getCurrentLayout();
+        if (currentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                    : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            long srcAccess = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            this.coloredShadowImage.transitionLayout2(
+                    stack, cmd,
+                    srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                    currentLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            );
+        }
+
+        VkRenderingAttachmentInfo.Buffer colorAttachment = VkRenderingAttachmentInfo.calloc(1, stack);
+        colorAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
+        colorAttachment.imageView(this.coloredShadowImage.getImageView());
+        colorAttachment.imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        colorAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
+        colorAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+        colorAttachment.clearValue().color().float32(0, 1.0f).float32(1, 1.0f).float32(2, 1.0f).float32(3, 1.0f);
+
+        VkRect2D renderArea = VkRect2D.malloc(stack);
+        renderArea.offset().set(0, 0);
+        renderArea.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
+
+        VkRenderingInfo renderingInfo = VkRenderingInfo.calloc(stack);
+        renderingInfo.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
+        renderingInfo.renderArea(renderArea);
+        renderingInfo.layerCount(1);
+        renderingInfo.pColorAttachments(colorAttachment);
+
+        vkCmdBeginRenderingKHR(cmd, renderingInfo);
+
+        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+        viewport.x(0.0f);
+        viewport.y(COLORED_RESOLUTION);
+        viewport.width(COLORED_RESOLUTION);
+        viewport.height(-COLORED_RESOLUTION);
+        viewport.minDepth(0.0f);
+        viewport.maxDepth(1.0f);
+        vkCmdSetViewport(cmd, 0, viewport);
+
+        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+        scissor.offset().set(0, 0);
+        scissor.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
+        vkCmdSetScissor(cmd, 0, scissor);
+    }
+
+    private void drawColoredShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ) {
+        if (this.coloredShadowPipeline == null || this.activeAreaCount == 0) {
+            return;
+        }
+
+        GlStateManager._enableBlend();
+        VRenderSystem.glBlendFuncSeparate(org.lwjgl.opengl.GL11.GL_ZERO, org.lwjgl.opengl.GL11.GL_SRC_COLOR,
+                org.lwjgl.opengl.GL11.GL_ZERO, org.lwjgl.opengl.GL11.GL_ONE);
+        VRenderSystem.disableCull();
+        GlStateManager._disableDepthTest();
+        GlStateManager._depthMask(false);
+        GlStateManager._colorMask(true, true, true, true);
+        GlStateManager._disablePolygonOffset();
+        VRenderSystem.setPrimitiveTopologyGL(org.lwjgl.opengl.GL11.GL_TRIANGLES);
+        VRenderSystem.setPolygonModeGL(org.lwjgl.opengl.GL11.GL_FILL);
+
+        renderer.bindGraphicsPipeline(this.coloredShadowPipeline);
+
+        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+        AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
+        var texView = atlasTexture.getTextureView();
+        var atlasGpuTex = (VkGpuTexture) texView.texture();
+        VulkanImage atlasImage = atlasGpuTex.getVulkanImage();
+        long prevAtlasSampler = atlasImage.getSampler();
+        atlasImage.setSampler(this.atlasCutoutSampler);
+        VRenderSystem.setShaderTexture(0, texView);
+        VTextureSelector.bindShaderTextures(this.coloredShadowPipeline);
+        VTextureSelector.bindTexture(1, this.depthImage);
+
+        try {
+            IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
+            Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
+
+            UBO sectionData = this.coloredShadowPipeline.getUBO(2);
+            sectionData.setUseGlobalBuffer(false);
+
+            long currentTimeMs = System.currentTimeMillis();
+            float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
+            int fadeTimeMs = (int) (fadeTime * 1000);
+            float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
+
+            for (int i = 0; i < this.activeAreaCount; i++) {
+                ChunkArea area = this.activeAreas[i];
+                if (area.index >= this.coloredAreaQueues.length) {
+                    continue;
+                }
+                StaticQueue<RenderSection> queue = this.coloredAreaQueues[area.index];
+                if (queue == null || queue.size() == 0) {
+                    continue;
+                }
+                DrawBuffers drawBuffers = area.getDrawBuffers();
+                if (!drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                    continue;
+                }
+                drawBuffers.bindBuffers(
+                        cmd, this.coloredShadowPipeline, TerrainRenderType.TRANSLUCENT,
+                        sectionData,
+                        camX, camY, camZ,
+                        currentTimeMs, fadeTimeMs, fadeTimeInv
+                );
+                renderer.uploadAndBindUBOs(this.coloredShadowPipeline);
+                drawBuffers.buildShadowBatchesDirect(queue, TerrainRenderType.TRANSLUCENT);
+            }
+
+            VRenderSystem.setModelOffset(0.0f, 0.0f, 0.0f);
+            renderer.pushConstants(this.coloredShadowPipeline);
+        } finally {
+            atlasImage.setSampler(prevAtlasSampler);
+            GlStateManager._disableBlend();
+            GlStateManager._enableDepthTest();
+            GlStateManager._depthMask(true);
+            VRenderSystem.enableCull();
+            VkGlFramebuffer.resetBoundFramebuffer();
+        }
+    }
+
+    private void transitionColoredToShaderRead(VkCommandBuffer cmd, MemoryStack stack) {
+        this.coloredShadowImage.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
     public void cleanUp() {
         if (this.shadowPipeline != null) {
             this.shadowPipeline.cleanUp();
             this.shadowPipeline = null;
         }
+        if (this.coloredShadowPipeline != null) {
+            this.coloredShadowPipeline.cleanUp();
+            this.coloredShadowPipeline = null;
+        }
         if (this.depthImage != null) {
             this.depthImage.free();
             this.depthImage = null;
+        }
+        if (this.coloredShadowImage != null) {
+            this.coloredShadowImage.free();
+            this.coloredShadowImage = null;
         }
         clearAreaQueues();
     }
 
     public VulkanImage getDepthImage() {
         return this.depthImage;
+    }
+
+    public VulkanImage getColoredShadowImage() {
+        return this.coloredShadowImage;
+    }
+
+    public boolean hasColoredShadow() {
+        return this.hasColoredGlassInRange;
     }
 
     public Matrix4f getShadowVPMatrix() {

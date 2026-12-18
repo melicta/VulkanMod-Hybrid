@@ -33,6 +33,7 @@ public class GraphicsPipeline extends Pipeline {
 
     private long vertShaderModule = 0;
     private long fragShaderModule = 0;
+    private long mrtFragShaderModule = 0;
 
     GraphicsPipeline(Builder builder) {
         super(builder.name);
@@ -81,7 +82,10 @@ public class GraphicsPipeline extends Pipeline {
 
             fragShaderStageInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
             fragShaderStageInfo.stage(VK_SHADER_STAGE_FRAGMENT_BIT);
-            fragShaderStageInfo.module(fragShaderModule);
+            long activeFragModule = (state.targetSignature == 1 && this.mrtFragShaderModule != 0)
+                    ? this.mrtFragShaderModule
+                    : this.fragShaderModule;
+            fragShaderStageInfo.module(activeFragModule);
             fragShaderStageInfo.pName(entryPoint);
 
             // ===> VERTEX STAGE <===
@@ -188,10 +192,12 @@ public class GraphicsPipeline extends Pipeline {
                     att0.blendEnable(false);
                 }
 
+                boolean writeExtraMrt = (explicitMrt || (state.targetSignature == 1 && this.mrtFragShaderModule != 0))
+                        && state.colorMask_i != 0;
                 for (int i = 1; i < colorFormats.length; i++) {
                     VkPipelineColorBlendAttachmentState att = colorBlendAttachments.get(i);
                     att.blendEnable(false);
-                    att.colorWriteMask(explicitMrt && state.colorMask_i != 0 ? 0xF : 0);
+                    att.colorWriteMask(writeExtraMrt ? 0xF : 0);
                 }
 
                 colorBlending.pAttachments(colorBlendAttachments);
@@ -279,11 +285,18 @@ public class GraphicsPipeline extends Pipeline {
 
         this.vertShaderModule = createShaderModule(vsSpirv);
         this.fragShaderModule = createShaderModule(fsSpirv);
+        if (builder.mrtFragSpirv != null) {
+            this.mrtFragShaderModule = createShaderModule(builder.mrtFragSpirv);
+        }
     }
 
     public void cleanUp() {
         vkDestroyShaderModule(DeviceManager.vkDevice, vertShaderModule, null);
         vkDestroyShaderModule(DeviceManager.vkDevice, fragShaderModule, null);
+        if (this.mrtFragShaderModule != 0) {
+            vkDestroyShaderModule(DeviceManager.vkDevice, this.mrtFragShaderModule, null);
+            this.mrtFragShaderModule = 0;
+        }
 
         vertexInputDescription.cleanUp();
 

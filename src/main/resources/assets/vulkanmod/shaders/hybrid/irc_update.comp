@@ -64,14 +64,14 @@ float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal) {
     if (sunElev <= -0.05) {
         return 0.0;
     }
-    vec4 sc = params.shadowVP * vec4(camRelPos + hitNormal * 0.14, 1.0);
+    vec4 sc = params.shadowVP * vec4(camRelPos + hitNormal * 0.06, 1.0);
     vec3 ndc = sc.xyz / sc.w;
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (any(lessThan(suv, vec2(0.0))) || any(greaterThan(suv, vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) {
         return 0.0;
     }
     float mapDepth = texture(shadowMap, suv).r;
-    return ((ndc.z - 0.0022) <= mapDepth) ? 1.0 : 0.0;
+    return ((ndc.z - 0.00075) <= mapDepth) ? 1.0 : 0.0;
 }
 
 vec3 bounceReflectance(vec3 albedo) {
@@ -123,11 +123,11 @@ vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
     return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
 }
 
-float traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
+vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     vec3 delta = lightPosWin - startWin;
     float totalDist = length(delta);
     if (totalDist <= 0.25) {
-        return 1.0;
+        return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
     float targetDist = totalDist - 0.10;
@@ -140,7 +140,7 @@ float traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     ivec3 brickOriginMod = originMod >> 2;
 
     float t = 0.0;
-    float transmittance = 1.0;
+    vec3 transmittance = vec3(1.0);
     for (int iter = 0; iter < 18; ++iter) {
         if (t >= targetDist) {
             break;
@@ -168,17 +168,23 @@ float traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
                 uint vtype = occ >> 28u;
                 if (vtype == 2u) {
                     transmittance *= 0.45;
-                    if (transmittance < 0.05) {
-                        return 0.0;
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
+                    }
+                } else if (vtype == 7u) {
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                    transmittance *= mix(vec3(1.0), glassCol, 0.82);
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
                     }
                 } else if (vtype == 5u) {
                     float subT;
                     vec3 subN;
                     if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN) && (t + subT < targetDist)) {
-                        return 0.0;
+                        return vec3(0.0);
                     }
                 } else if (vtype != 3u && vtype != 6u) {
-                    return 0.0;
+                    return vec3(0.0);
                 }
             }
         }
@@ -206,8 +212,8 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         (params.lightGridOriginCell.z + relCell.z) & 63
     );
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    uint cellBase = cellFlat * 8u;
-    uint count = min(cells[cellBase], 7u);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(cells[cellBase], 15u);
     if (count == 0u) {
         return vec3(0.0);
     }
@@ -218,7 +224,8 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     float wSum = 0.0;
     uint checks = min(count, 4u);
     for (uint i = 0u; i < checks; ++i) {
-        uint lightIdx = cells[cellBase + 1u + i];
+        uint slot = (count <= 4u) ? i : min(uint(nextRand(rng) * float(count)), count - 1u);
+        uint lightIdx = cells[cellBase + 1u + slot];
         if (int(lightIdx) >= totalLights) {
             continue;
         }
@@ -254,7 +261,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         return vec3(0.0);
     }
     ivec3 startVoxel = ivec3(floor(winPos - hitNormal * 0.02));
-    float vis = traceWinVisibility(winPos + hitNormal * 0.08, startVoxel, selPosWin);
+    vec3 vis = traceWinVisibility(winPos + hitNormal * 0.08, startVoxel, selPosWin);
     return selRad * ((wSum / selW) * vis);
 }
 
@@ -266,6 +273,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
 
     vec3 p = startWin + rayDir * 0.55;
     vec3 hitNormal = -rayDir;
+    vec3 rayTint = vec3(1.0);
 
     for (int stepIdx = 0; stepIdx < 24; ++stepIdx) {
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
@@ -296,7 +304,10 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
         uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
         if (occ != 0u && vCoord != startVoxel) {
             uint vType = (occ >> 28u) & 0xFu;
-            if (vType != 3u) { // Skip water/transparent so light transmits cleanly
+            if (vType == 7u) {
+                vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                rayTint *= mix(vec3(1.0), glassCol, 0.82);
+            } else if (vType != 3u) { // Skip water/transparent so light transmits cleanly
                 vec3 hitP = p;
                 vec3 surfN = hitNormal;
                 bool subHit = true;
@@ -326,7 +337,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                     vec3 prevBounce = (params.lightGridOriginCell.w != 0) ? (sampleIrcAirOnly(sampleWin, originMod) * 0.78) : vec3(0.0);
 
                     vec3 emitGlow = ae.rgb * (ae.a * 2.5);
-                    return bounceReflectance(ae.rgb) * (directSun + blockLight + prevBounce) + emitGlow;
+                    return (bounceReflectance(ae.rgb) * (directSun + blockLight + prevBounce) + emitGlow) * rayTint;
                 }
             }
         }
@@ -346,7 +357,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
 
     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
     vec3 skyBounce = mix(vec3(0.025, 0.04, 0.09), vec3(0.28, 0.40, 0.62), dayFactor);
-    return skyBounce;
+    return skyBounce * rayTint;
 }
 
 void main() {
@@ -396,7 +407,7 @@ void main() {
 
     uint centerOcc = texelFetch(voxelOccupancy, texCoord, 0).r;
     uint centerType = (centerOcc >> 28u) & 0xFu;
-    if (centerOcc != 0u && centerType != 3u && centerType != 5u && centerType != 6u) {
+    if (centerOcc != 0u && centerType != 3u && centerType != 5u && centerType != 6u && centerType != 7u) {
         // Keep solid wall voxels strictly vec4(0.0) immediately so neighboring room lights NEVER bleed across a 1-block wall.
         imageStore(outIrc, texCoord, vec4(0.0));
         return;

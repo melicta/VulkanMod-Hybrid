@@ -20,6 +20,8 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     ivec4 lightGridOriginCell;
     ivec4 renderAndGiSize;
     ivec4 froxelSize;
+    vec4 voxelCamOffset;
+    ivec4 voxelOriginMod;
 } params;
 
 layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
@@ -34,6 +36,7 @@ layout (binding = 3) uniform sampler2D shadowMap;
 layout (binding = 4) uniform sampler3D inFroxelPrev;
 
 layout (binding = 5, rgba16f) uniform writeonly image3D outFroxelRaw;
+layout (binding = 6) uniform usampler3D voxelOccupancy;
 
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
@@ -41,7 +44,29 @@ float phaseHG(float cosTheta, float g) {
     return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
 }
 
-float evalShadowSingleTap(vec3 camRelPos) {
+float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
+    vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    for (int i = 1; i <= 8; ++i) {
+        vec3 sp = p + sunDir * (float(i) * 3.0);
+        if (any(lessThan(sp, vec3(0.0))) || any(greaterThanEqual(sp, vec3(128.0)))) {
+            break;
+        }
+        ivec3 vCoord = ivec3(floor(sp));
+        ivec3 texCoord = (vCoord + originMod) & 127;
+        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+        if (occ != 0u) {
+            uint vtype = occ >> 28u;
+            if (vtype != 2u && vtype != 3u && vtype != 7u) {
+                return 0.0;
+            }
+        }
+    }
+    float worldY = params.camWorldPosAndTime.y + camRelPos.y;
+    return (worldY < 58.0) ? 0.0 : 0.40;
+}
+
+float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     if (params.sunColorAndIntensity.w <= 0.001) {
         return 0.0;
     }
@@ -49,15 +74,16 @@ float evalShadowSingleTap(vec3 camRelPos) {
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 0.40;
+        return evalVoxelSunFallback(camRelPos, sunDir);
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMap, suv).r;
-    float vis = ((ndc.z - 0.0012) <= mapZ) ? 1.0 : 0.0;
+    float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
     float zFade = smoothstep(0.86, 1.0, ndc.z);
     float borderBlend = max(xyFade, zFade);
-    return mix(vis, 0.40, borderBlend);
+    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir) : 0.0;
+    return mix(vis, fallback, borderBlend);
 }
 
 vec3 evalLightGridScatter(vec3 camRelPos) {
@@ -76,16 +102,20 @@ vec3 evalLightGridScatter(vec3 camRelPos) {
         (params.lightGridOriginCell.z + relCell.z) & 63
     );
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    uint cellBase = cellFlat * 8u;
-    uint count = min(cells[cellBase], 7u);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(cells[cellBase], 15u);
     if (count == 0u) {
         return vec3(0.0);
     }
 
     vec3 accum = vec3(0.0);
     uint checks = min(count, 2u);
+    float slotScale = (count > 2u) ? (float(count) * 0.5) : 1.0;
+    uint strideStep = (count > 2u) ? max(1u, count / 2u) : 1u;
+    uint basePick = uint(abs(camRelPos.x * 13.0 + camRelPos.y * 7.0 + camRelPos.z * 19.0)) % count;
     for (uint i = 0u; i < checks; ++i) {
-        uint lightIdx = cells[cellBase + 1u + i];
+        uint slot = (count <= 2u) ? i : ((basePick + i * strideStep) % count);
+        uint lightIdx = cells[cellBase + 1u + slot];
         if (int(lightIdx) >= totalLights) {
             continue;
         }
@@ -101,7 +131,7 @@ vec3 evalLightGridScatter(vec3 camRelPos) {
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float window = clamp(1.0 - r4, 0.0, 1.0);
         window *= window;
-        accum += l.colorAndPower.rgb * (l.colorAndPower.w * 0.14 * window / max(dist2, 0.6));
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * 0.14 * slotScale * window / max(dist2, 0.6));
     }
     return accum;
 }
@@ -127,21 +157,31 @@ void main() {
     float t = (float(fCoord.z) + 0.25 + 0.5 * jitterZ) / float(fSize.z);
     float dist = nearD + (farD - nearD) * (t * t);
 
+    float isUnderwater = params.fogParams.w;
     vec3 camRelPos = rayDir * dist;
     float worldY = params.camWorldPosAndTime.y + camRelPos.y;
 
-    // Crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
-    float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-    float density = 0.00065 + 0.0014 * heightMask;
-
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    float sunVis = evalShadowSingleTap(camRelPos);
+    float sunVis = evalShadowSingleTap(camRelPos, sunDir);
     float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
-    vec3 sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
-
     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-    vec3 ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask);
     vec3 blockScatter = evalLightGridScatter(camRelPos);
+
+    float density;
+    vec3 sunInscatter;
+    vec3 ambientFog;
+    if (isUnderwater > 0.5) {
+        density = 0.020;
+        sunInscatter = vec3(0.18, 0.62, 0.82) * params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.24);
+        ambientFog = mix(vec3(0.008, 0.04, 0.09), vec3(0.025, 0.16, 0.28), dayFactor);
+        blockScatter *= 2.4;
+    } else {
+        // Crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
+        float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+        density = 0.00065 + 0.0014 * heightMask;
+        sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
+        ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask);
+    }
 
     vec3 totalScatter = (sunInscatter + ambientFog + blockScatter) * density;
     vec4 currVal = vec4(totalScatter, density);

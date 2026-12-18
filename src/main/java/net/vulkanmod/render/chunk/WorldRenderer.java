@@ -548,6 +548,64 @@ public class WorldRenderer {
         this.renderRegionCache.remove(x, z);
     }
 
+    public boolean hasTranslucentSections() {
+        if (this.sectionGraph == null) {
+            return false;
+        }
+        for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
+            ChunkArea chunkArea = iterator.next();
+            if (chunkArea.sectionQueue.size() > 0 && chunkArea.drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void renderHybridTranslucentPass(
+            GraphicsPipeline pipeline,
+            double camX, double camY, double camZ,
+            Matrix4f modelView, Matrix4f projection
+    ) {
+        if (pipeline == null || this.sectionGraph == null) {
+            return;
+        }
+        this.sortTranslucentSections(camX, camY, camZ);
+        VRenderSystem.applyMVP(modelView, projection);
+
+        Renderer renderer = Renderer.getInstance();
+        renderer.bindGraphicsPipeline(pipeline);
+
+        IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
+        Renderer.getDrawer().bindIndexBuffer(Renderer.getCommandBuffer(), indexBuffer, indexBuffer.indexType.value);
+
+        UBO sectionData = pipeline.getUBO(2);
+        sectionData.setUseGlobalBuffer(false);
+
+        long currentTimeMs = System.currentTimeMillis();
+        float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
+        int fadeTimeMs = (int) (fadeTime * 1000);
+        float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
+
+        for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
+            ChunkArea chunkArea = iterator.next();
+            var queue = chunkArea.sectionQueue;
+            DrawBuffers drawBuffers = chunkArea.drawBuffers;
+            if (drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) != null && queue.size() > 0) {
+                drawBuffers.bindBuffers(
+                        Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
+                        sectionData,
+                        camX, camY, camZ,
+                        currentTimeMs, fadeTimeMs, fadeTimeInv
+                );
+                renderer.uploadAndBindUBOs(pipeline);
+                drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
+            }
+        }
+
+        VRenderSystem.setModelOffset(0, 0, 0);
+        renderer.pushConstants(pipeline);
+    }
+
     public SectionGrid getSectionGrid() {
         return this.sectionGrid;
     }

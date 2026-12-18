@@ -3,6 +3,9 @@ package net.vulkanmod.render.vertex;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.vulkanmod.Initializer;
@@ -194,6 +197,15 @@ public class TerrainBuilder {
             }
         } else if (fluidState.is(FluidTags.WATER)) {
             materialId = HybridConfig.MAT_WATER;
+        } else if (blockState.getBlock() instanceof StainedGlassBlock
+                || blockState.getBlock() instanceof StainedGlassPaneBlock
+                || blockState.is(Blocks.TINTED_GLASS)) {
+            materialId = HybridConfig.MAT_STAINED_GLASS;
+        } else if (blockState.is(Blocks.ICE)
+                || blockState.is(Blocks.FROSTED_ICE)
+                || blockState.is(Blocks.SLIME_BLOCK)
+                || blockState.is(Blocks.HONEY_BLOCK)) {
+            materialId = HybridConfig.MAT_TRANSLUCENT_GEL;
         } else if (blockState.is(BlockTags.LEAVES)) {
             materialId = HybridConfig.MAT_LEAVES;
         } else if (!blockState.canOcclude() && (blockState.is(BlockTags.FLOWERS)

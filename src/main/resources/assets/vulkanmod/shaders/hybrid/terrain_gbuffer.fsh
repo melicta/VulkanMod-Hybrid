@@ -90,7 +90,11 @@ void main() {
     if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
         emissionStrength = 1.0;
     }
-    vec3 emissiveColor = emissionStrength > 0.0 ? (albedo.rgb * (emissionStrength * 4.0)) : vec3(0.0);
+    vec3 albedoLin = pow(max(albedo.rgb, vec3(0.0)), vec3(2.2));
+    float albedoLuma = dot(albedoLin, vec3(0.2126, 0.7152, 0.0722));
+    vec3 emissiveColor = emissionStrength > 0.0
+            ? (albedoLin * (emissionStrength * (0.70 + 1.15 * albedoLuma) * 1.90))
+            : vec3(0.0);
 
     gAlbedo = vec4(albedo.rgb, albedo.a * fadeFactor);
     gNormalMat = vec4(normal, packedMatSky);

@@ -178,6 +178,9 @@ public abstract class LevelRendererMixin {
         else if (chunkSectionLayerGroup == ChunkSectionLayerGroup.TRANSLUCENT) {
             Profiler profiler = Profiler.getMainProfiler();
             profiler.pop();
+            if (HybridConfig.ENABLED) {
+                return;
+            }
             profiler.push("Translucent_terrain");
 
             this.worldRenderer.renderSectionLayer(TerrainRenderType.TRANSLUCENT, camX, camY, camZ, modelView, projection);

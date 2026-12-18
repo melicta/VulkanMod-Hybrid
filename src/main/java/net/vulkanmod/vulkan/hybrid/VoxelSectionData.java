@@ -34,13 +34,25 @@ public final class VoxelSectionData {
     public final int[] packedEmissives;
 
     public final boolean nonEmpty;
+    public final boolean hasColoredGlass;
     public final long revision;
 
     public VoxelSectionData(int[] voxelData, int[] packedEmissives, int emissiveIntCount, boolean nonEmpty) {
-        this(voxelData, null, packedEmissives, emissiveIntCount, nonEmpty);
+        this(voxelData, null, packedEmissives, emissiveIntCount, nonEmpty, false);
     }
 
     public VoxelSectionData(int[] voxelData, int[] aabbData, int[] packedEmissives, int emissiveIntCount, boolean nonEmpty) {
+        this(voxelData, aabbData, packedEmissives, emissiveIntCount, nonEmpty, false);
+    }
+
+    public VoxelSectionData(
+            int[] voxelData,
+            int[] aabbData,
+            int[] packedEmissives,
+            int emissiveIntCount,
+            boolean nonEmpty,
+            boolean hasColoredGlass
+    ) {
         this.voxelData = voxelData;
         this.aabbData = aabbData;
         if (emissiveIntCount > 0 && packedEmissives != null) {
@@ -54,6 +66,7 @@ public final class VoxelSectionData {
             this.packedEmissives = EMPTY_EMISSIVES;
         }
         this.nonEmpty = nonEmpty;
+        this.hasColoredGlass = hasColoredGlass;
         this.revision = REVISION_GEN.getAndIncrement();
     }
 

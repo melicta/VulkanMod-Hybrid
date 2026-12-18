@@ -7,9 +7,12 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.BeaconBeamBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
@@ -55,6 +58,22 @@ public final class VoxelBlockClassifier {
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.RESPAWN_ANCHOR, 0xA040FF);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.BEACON, 0xB8F8FF);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.AMETHYST_CLUSTER, 0xB870FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.NETHER_PORTAL, 0xB828FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.END_PORTAL, 0x283880);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.END_GATEWAY, 0x402080);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CANDLE, 0xFFD068);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WHITE_CANDLE, 0xFFE8B8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.ORANGE_CANDLE, 0xFF9838);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.MAGENTA_CANDLE, 0xF058E8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.LIGHT_BLUE_CANDLE, 0x60C8FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.YELLOW_CANDLE, 0xFFE048);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.LIME_CANDLE, 0x80F040);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.PINK_CANDLE, 0xFF88B8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CYAN_CANDLE, 0x40D8E0);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.PURPLE_CANDLE, 0xB050FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.BLUE_CANDLE, 0x4878FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.GREEN_CANDLE, 0x58C048);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.RED_CANDLE, 0xFF4438);
     }
 
     private VoxelBlockClassifier() {
@@ -111,6 +130,10 @@ public final class VoxelBlockClassifier {
             return 0;
         } else if (state.is(BlockTags.LEAVES)) {
             type = HybridConfig.VOXEL_TYPE_LEAVES;
+        } else if (state.getBlock() instanceof StainedGlassBlock
+                || state.getBlock() instanceof StainedGlassPaneBlock
+                || state.is(Blocks.TINTED_GLASS)) {
+            type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
         } else if (hasFluid || ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT) {
             type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
         } else if (!state.is(Blocks.SNOW) && state.getCollisionShape(region, pos).isEmpty()) {
@@ -146,6 +169,15 @@ public final class VoxelBlockClassifier {
             Integer override = EMISSIVE_COLOR_OVERRIDES.get(state.getBlock());
             if (override != null) {
                 return override;
+            }
+        }
+
+        if (type == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
+            if (state.is(Blocks.TINTED_GLASS)) {
+                return 0x1C1824;
+            }
+            if (state.getBlock() instanceof BeaconBeamBlock beamBlock) {
+                return beamBlock.getColor().getTextureDiffuseColor() & 0x00FFFFFF;
             }
         }
 

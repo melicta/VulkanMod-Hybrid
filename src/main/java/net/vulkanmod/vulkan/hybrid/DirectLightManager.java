@@ -74,6 +74,8 @@ public class DirectLightManager {
     private ImageDescriptor dOutResStatsCurrDesc;
     private ImageDescriptor dOutPrevDistDesc;
     private ImageDescriptor dOutPrevNormDesc;
+    private ImageDescriptor dVoxelAlbedoDesc;
+    private ImageDescriptor dColoredShadowDesc;
 
     private int currPing = 0;
     private int lastPrevPing = 1;
@@ -172,6 +174,8 @@ public class DirectLightManager {
         this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutPrevNormDesc = new ImageDescriptor(12, "image2D", "outPrevNormalHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.directPipeline = ComputePipeline.builder("direct_lighting")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/direct_lighting.comp")
@@ -189,6 +193,8 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutPrevDistDesc)
                 .addImageDescriptor(this.dOutPrevNormDesc)
                 .addImageDescriptor(this.dOutSunDesc)
+                .addImageDescriptor(this.dVoxelAlbedoDesc)
+                .addImageDescriptor(this.dColoredShadowDesc)
                 .build();
     }
 
@@ -297,6 +303,8 @@ public class DirectLightManager {
             this.dOutPrevDistDesc.setImage(currDist);
             this.dOutPrevNormDesc.setImage(currNormal);
             this.dOutSunDesc.setImage(this.sunIrradiance);
+            this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+            this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
 
             this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
@@ -379,11 +387,11 @@ public class DirectLightManager {
         MemoryUtil.memPutInt(ptr + 232L, lightGrid.getGridOriginCellZ());
         MemoryUtil.memPutInt(ptr + 236L, this.hasPrevHistory ? 1 : 0);
 
-        // offset 240: renderSize + shadowRes
+        // offset 240: renderSize + shadowRes + hasColoredShadow
         MemoryUtil.memPutInt(ptr + 240L, this.width);
         MemoryUtil.memPutInt(ptr + 244L, this.height);
         MemoryUtil.memPutInt(ptr + 248L, ShadowMap.RESOLUTION);
-        MemoryUtil.memPutInt(ptr + 252L, 0);
+        MemoryUtil.memPutInt(ptr + 252L, shadowMap.hasColoredShadow() ? 1 : 0);
     }
 
     private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
