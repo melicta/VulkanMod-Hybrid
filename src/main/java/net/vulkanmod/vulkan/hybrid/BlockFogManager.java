@@ -1,0 +1,396 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.VulkanImage;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkClearColorValue;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkImageSubresourceRange;
+
+import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
+/**
+ * World-anchored near-field volumetric light field for block-light scattering.
+ *
+ * <p>Replaces the old view-aligned froxel block scattering (which picked 2 of 15 lights by a
+ * per-froxel hash and had no visibility term, producing colored halos, speckle and light leaks).</p>
+ *
+ * <ul>
+ *     <li>{@code block_fog_volume_update.comp}: {@code 128x64x128} cells of {@code 0.5} blocks
+ *         (i.e. {@code +-32} blocks XZ, {@code +-16} Y) in an {@code RGBA16F} 3D texture. Texel
+ *         index is {@code worldCell & (extent - 1)}, so the volume is anchored to world cells and
+ *         never reprojects with the camera. Each frame exactly {@code 1/16} of the world cells
+ *         (selected by a hash of the world cell) is re-evaluated: the 4 dominant
+ *         {@code LightGrid} emitters are scored deterministically, attenuated with the same
+ *         {@code power * 0.25 / (d^2 + 0.65)} falloff as surface lighting, windowed smoothly to
+ *         {@code 16} blocks and tested with a voxel visibility/transmittance ray. A per-texel
+ *         {@code R32_UINT} metadata word (24-bit world-cell id + 8-bit frame stamp) makes cells
+ *         that changed identity (camera movement, teleport) or missed a cycle replace their
+ *         history instead of blending it.</li>
+ *     <li>{@code block_fog_march.comp}: half-render-resolution march terminated at
+ *         {@code min(sceneDepth, 32)} blocks, hardware trilinear + {@code REPEAT} sampling of the
+ *         field, Beer-Lambert integration with the same density/height profile as the froxel fog.
+ *         Output RGB is additive in-scattered radiance, alpha is the marched distance used by the
+ *         composite for a depth-aware upsample.</li>
+ * </ul>
+ */
+public class BlockFogManager {
+
+    public static final int EXTENT_X = 128;
+    public static final int EXTENT_Y = 64;
+    public static final int EXTENT_Z = 128;
+    public static final float CELL_SIZE = 0.5f;
+
+    private static final int LOCAL_X = 8;
+    private static final int LOCAL_Y = 8;
+    private static final int LOCAL_Z = 4;
+    /** Camera jump (in 0.5-block cells) that invalidates the whole volume, e.g. a teleport. */
+    private static final int TELEPORT_CELLS = 24;
+
+    private int giWidth = 1;
+    private int giHeight = 1;
+
+    private VulkanImage volume;
+    private VulkanImage meta;
+    private VulkanImage halfFog;
+
+    private ComputePipeline updatePipeline;
+    private StorageBufferDescriptor uParamsDesc;
+    private StorageBufferDescriptor uLightsDesc;
+    private StorageBufferDescriptor uLightGridDesc;
+    private ImageDescriptor uVoxelOccDesc;
+    private ImageDescriptor uVoxelMaskDesc;
+    private ImageDescriptor uVoxelAlbedoDesc;
+    private ImageDescriptor uVolumeDesc;
+    private ImageDescriptor uMetaDesc;
+
+    private ComputePipeline marchPipeline;
+    private StorageBufferDescriptor mParamsDesc;
+    private ImageDescriptor mDepthDesc;
+    private ImageDescriptor mVolumeDesc;
+    private ImageDescriptor mOutFogDesc;
+
+    private boolean pendingClear = true;
+    private boolean halfFogInitialized = false;
+    private boolean hasPrevCell = false;
+    private int prevCamCellX;
+    private int prevCamCellY;
+    private int prevCamCellZ;
+
+    public void init(int renderWidth, int renderHeight, int framesNum) {
+        updateDimensions(renderWidth, renderHeight);
+        createImages();
+        createPipelines();
+    }
+
+    private void updateDimensions(int renderWidth, int renderHeight) {
+        this.giWidth = Math.max(1, Math.max(1, renderWidth) / 2);
+        this.giHeight = Math.max(1, Math.max(1, renderHeight) / 2);
+    }
+
+    private void createImages() {
+        if (HybridConfig.BLOCK_FOG_ENABLED) {
+            this.volume = VulkanImage.builder(EXTENT_X, EXTENT_Y, EXTENT_Z)
+                    .setName("Hybrid BlockFogVolume")
+                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    // linear + REPEAT: the world-anchored volume is sampled toroidally
+                    .setLinearFiltering(true)
+                    .setClamp(false)
+                    .createVulkanImage();
+            this.meta = VulkanImage.builder(EXTENT_X, EXTENT_Y, EXTENT_Z)
+                    .setName("Hybrid BlockFogMeta")
+                    .setFormat(VK_FORMAT_R32_UINT)
+                    .setUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .setLinearFiltering(false)
+                    .setClamp(true)
+                    .createVulkanImage();
+        }
+        this.halfFog = createHalfFog();
+        this.pendingClear = true;
+        this.halfFogInitialized = false;
+        this.hasPrevCell = false;
+    }
+
+    private VulkanImage createHalfFog() {
+        return VulkanImage.builder(this.giWidth, this.giHeight)
+                .setName("Hybrid BlockFogHalf")
+                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+    }
+
+    private void createPipelines() {
+        this.uParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uLightGridDesc = new StorageBufferDescriptor(2, "LightGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uVoxelOccDesc = new ImageDescriptor(3, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.uVoxelMaskDesc = new ImageDescriptor(4, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.uVoxelAlbedoDesc = new ImageDescriptor(5, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.uVolumeDesc = new ImageDescriptor(6, "image3D", "blockFogVolume", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.uMetaDesc = new ImageDescriptor(7, "uimage3D", "blockFogMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.updatePipeline = ComputePipeline.builder("block_fog_volume_update")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_volume_update.comp")
+                .addStorageBuffer(this.uParamsDesc)
+                .addStorageBuffer(this.uLightsDesc)
+                .addStorageBuffer(this.uLightGridDesc)
+                .addImageDescriptor(this.uVoxelOccDesc)
+                .addImageDescriptor(this.uVoxelMaskDesc)
+                .addImageDescriptor(this.uVoxelAlbedoDesc)
+                .addImageDescriptor(this.uVolumeDesc)
+                .addImageDescriptor(this.uMetaDesc)
+                .build();
+
+        this.mParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.mDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mVolumeDesc = new ImageDescriptor(2, "sampler3D", "blockFogVolume", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mOutFogDesc = new ImageDescriptor(3, "image2D", "outBlockFog", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        this.marchPipeline = ComputePipeline.builder("block_fog_march")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_march.comp")
+                .addStorageBuffer(this.mParamsDesc)
+                .addImageDescriptor(this.mDepthDesc)
+                .addImageDescriptor(this.mVolumeDesc)
+                .addImageDescriptor(this.mOutFogDesc)
+                .build();
+    }
+
+    public void resize(int renderWidth, int renderHeight) {
+        int newGiW = Math.max(1, Math.max(1, renderWidth) / 2);
+        int newGiH = Math.max(1, Math.max(1, renderHeight) / 2);
+        if (newGiW == this.giWidth && newGiH == this.giHeight) {
+            return;
+        }
+        if (this.halfFog != null) {
+            this.halfFog.free();
+            this.halfFog = null;
+        }
+        this.giWidth = newGiW;
+        this.giHeight = newGiH;
+        this.halfFog = createHalfFog();
+        this.halfFogInitialized = false;
+    }
+
+    public void recreateForFrames(int framesNum) {
+        if (this.updatePipeline != null) {
+            this.updatePipeline.recreateDescriptorSets(framesNum);
+        }
+        if (this.marchPipeline != null) {
+            this.marchPipeline.recreateDescriptorSets(framesNum);
+        }
+    }
+
+    /**
+     * Records the 1/16 volume refresh and the half-res march. Must be called after the shared
+     * {@code VolumetricParams} buffer has been written for this frame.
+     */
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            int camCellX, int camCellY, int camCellZ
+    ) {
+        if (this.halfFog == null || paramsBuf == null) {
+            return;
+        }
+
+        try (MemoryStack stack = stackPush()) {
+            if (!HybridConfig.BLOCK_FOG_ENABLED) {
+                // Keep the half-res target in a valid sampled layout (zero-filled once) so the
+                // composite descriptor can always reference it without a layout hazard.
+                if (!this.halfFogInitialized) {
+                    transitionToGeneral(cmd, stack, this.halfFog,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                    clearImage(cmd, stack, this.halfFog, 0.0f);
+                    this.halfFog.transitionLayout2(
+                            stack, cmd,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    );
+                    this.halfFogInitialized = true;
+                }
+                return;
+            }
+            if (this.volume == null || this.meta == null
+                    || this.updatePipeline == null || this.marchPipeline == null
+                    || voxelWorld == null || lightGrid == null || gbuffer == null) {
+                return;
+            }
+
+            if (this.hasPrevCell) {
+                int dx = Math.abs(camCellX - this.prevCamCellX);
+                int dy = Math.abs(camCellY - this.prevCamCellY);
+                int dz = Math.abs(camCellZ - this.prevCamCellZ);
+                if (dx > TELEPORT_CELLS || dy > TELEPORT_CELLS || dz > TELEPORT_CELLS) {
+                    this.pendingClear = true;
+                }
+            }
+            this.prevCamCellX = camCellX;
+            this.prevCamCellY = camCellY;
+            this.prevCamCellZ = camCellZ;
+            this.hasPrevCell = true;
+
+            if (this.pendingClear) {
+                long dstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                long dstAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                transitionToGeneral(cmd, stack, this.volume, dstStage, dstAccess);
+                transitionToGeneral(cmd, stack, this.meta, dstStage, dstAccess);
+                clearImage(cmd, stack, this.volume, 0.0f);
+                clearImage(cmd, stack, this.meta, 0);
+                // Make the transfer clears visible to the update dispatch.
+                long computeStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                long computeAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+                clearDoneBarrier(cmd, stack, this.volume, computeStage, computeAccess);
+                clearDoneBarrier(cmd, stack, this.meta, computeStage, computeAccess);
+                this.pendingClear = false;
+            } else {
+                transitionToGeneral(cmd, stack, this.volume,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                transitionToGeneral(cmd, stack, this.meta,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+            }
+
+            this.uParamsDesc.setBuffer(paramsBuf);
+            this.uLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+            this.uLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+            this.uVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+            this.uVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+            this.uVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+            this.uVolumeDesc.setImage(this.volume);
+            this.uMetaDesc.setImage(this.meta);
+
+            this.updatePipeline.dispatch(cmd, frameIndex,
+                    EXTENT_X / LOCAL_X, EXTENT_Y / LOCAL_Y, EXTENT_Z / LOCAL_Z);
+
+            transitionComputeWriteToShaderRead(cmd, stack, this.volume);
+            transitionToGeneral(cmd, stack, this.halfFog,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+
+            this.mParamsDesc.setBuffer(paramsBuf);
+            this.mDepthDesc.setImage(gbuffer.getDepth());
+            this.mVolumeDesc.setImage(this.volume);
+            this.mOutFogDesc.setImage(this.halfFog);
+
+            int gx = (this.giWidth + 7) / 8;
+            int gy = (this.giHeight + 7) / 8;
+            this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+
+            transitionComputeWriteToShaderRead(cmd, stack, this.halfFog);
+            this.halfFogInitialized = true;
+        }
+    }
+
+    private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, float value) {
+        VkClearColorValue clear = VkClearColorValue.calloc(stack);
+        clear.float32(0, value);
+        clear.float32(1, value);
+        clear.float32(2, value);
+        clear.float32(3, value);
+        clearImage(cmd, stack, image, clear);
+    }
+
+    private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, int value) {
+        VkClearColorValue clear = VkClearColorValue.calloc(stack);
+        clear.uint32(0, value);
+        clear.uint32(1, value);
+        clear.uint32(2, value);
+        clear.uint32(3, value);
+        clearImage(cmd, stack, image, clear);
+    }
+
+    private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, VkClearColorValue clear) {
+        VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
+        range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
+        range.baseMipLevel(0);
+        range.levelCount(1);
+        range.baseArrayLayer(0);
+        range.layerCount(1);
+        vkCmdClearColorImage(cmd, image.getId(), VK_IMAGE_LAYOUT_GENERAL, clear, range);
+    }
+
+    /** Layout transition to GENERAL, with configurable destination stage/access. */
+    private static void transitionToGeneral(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image,
+                                            long dstStage, long dstAccess) {
+        int oldLayout = image.getCurrentLayout();
+        long srcStage;
+        long srcAccess;
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            srcAccess = 0L;
+        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+        } else {
+            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        }
+        image.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                dstStage, dstAccess,
+                oldLayout, VK_IMAGE_LAYOUT_GENERAL
+        );
+    }
+
+    /** Barrier after a transfer clear on a GENERAL image, making the writes visible to compute. */
+    private static void clearDoneBarrier(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image,
+                                         long dstStage, long dstAccess) {
+        image.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                dstStage, dstAccess,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL
+        );
+    }
+
+    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+        image.transitionLayout2(
+                stack, cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
+    public VulkanImage getHalfFog() {
+        return this.halfFog;
+    }
+
+    public void cleanUp() {
+        if (this.updatePipeline != null) {
+            this.updatePipeline.cleanUp();
+            this.updatePipeline = null;
+        }
+        if (this.marchPipeline != null) {
+            this.marchPipeline.cleanUp();
+            this.marchPipeline = null;
+        }
+        if (this.volume != null) {
+            this.volume.free();
+            this.volume = null;
+        }
+        if (this.meta != null) {
+            this.meta.free();
+            this.meta = null;
+        }
+        if (this.halfFog != null) {
+            this.halfFog.free();
+            this.halfFog = null;
+        }
+    }
+}

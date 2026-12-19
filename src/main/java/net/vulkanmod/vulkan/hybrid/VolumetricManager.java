@@ -28,7 +28,8 @@ import static org.lwjgl.vulkan.VK10.*;
  * <ul>
  *     <li>Half-res volumetric NUBIS clouds ({@code cloud_halfres.comp}) with temporal sky reprojection</li>
  *     <li>{@code 128x64x128} froxel volumetric fog ({@code froxel_inject.comp} + {@code froxel_raymarch.comp})
- *         with directional sun god-rays and {@code LightGrid} emissive halos</li>
+ *         with directional sun god-rays, ambient sky haze and the height density profile</li>
+ *     <li>World-anchored near-field block-light volume ({@link BlockFogManager})</li>
  *     <li>Full-render-res HDR composition ({@code volumetric_composite.comp}) -> {@code hdrColor}</li>
  * </ul>
  */
@@ -42,8 +43,9 @@ public class VolumetricManager {
     private static final float CLOUD_BOTTOM_Y = 150.0f;
     private static final float CLOUD_TOP_Y = 215.0f;
 
-    // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16) = 368 -> pad to 384 bytes
-    private static final int PARAMS_BYTES = 384;
+    // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
+    // + block-fog tail: ivec4 (16) + 3 vec4 (48) = 432 bytes
+    private static final int PARAMS_BYTES = 432;
 
     private int renderWidth;
     private int renderHeight;
@@ -56,6 +58,15 @@ public class VolumetricManager {
     private VulkanImage hdrColor;
 
     private StorageBuffer[] paramsBuffers;
+    private BlockFogManager blockFog;
+
+    // Absolute camera position in 0.5-block cells (block-fog world anchoring, double precision in Java)
+    private int camCellX;
+    private int camCellY;
+    private int camCellZ;
+    private float camFracCellX;
+    private float camFracCellY;
+    private float camFracCellZ;
 
     private ComputePipeline cloudPipeline;
     private StorageBufferDescriptor cParamsDesc;
@@ -65,8 +76,6 @@ public class VolumetricManager {
 
     private ComputePipeline froxelInjectPipeline;
     private StorageBufferDescriptor fParamsDesc;
-    private StorageBufferDescriptor fLightsDesc;
-    private StorageBufferDescriptor fLightGridDesc;
     private ImageDescriptor fShadowDesc;
     private ImageDescriptor fInFroxelDesc;
     private ImageDescriptor fOutFroxelDesc;
@@ -88,6 +97,7 @@ public class VolumetricManager {
     private ImageDescriptor mSpecularDesc;
     private ImageDescriptor mCloudDesc;
     private ImageDescriptor mFroxelAccumDesc;
+    private ImageDescriptor mBlockFogDesc;
     private ImageDescriptor mOutHdrDesc;
 
     private int ping = 0;
@@ -101,6 +111,9 @@ public class VolumetricManager {
         createScreenTargets();
         allocateParamsBuffers(framesNum);
         createPipelines();
+
+        this.blockFog = new BlockFogManager();
+        this.blockFog.init(this.renderWidth, this.renderHeight, framesNum);
     }
 
     private void updateDimensions(int w, int h) {
@@ -176,18 +189,14 @@ public class VolumetricManager {
                 .build();
 
         this.fParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.fLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.fLightGridDesc = new StorageBufferDescriptor(2, "LightGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.fShadowDesc = new ImageDescriptor(3, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fInFroxelDesc = new ImageDescriptor(4, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fOutFroxelDesc = new ImageDescriptor(5, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.fVoxelOccDesc = new ImageDescriptor(6, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fShadowDesc = new ImageDescriptor(1, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fInFroxelDesc = new ImageDescriptor(2, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fOutFroxelDesc = new ImageDescriptor(3, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.fVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.froxelInjectPipeline = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
                 .addStorageBuffer(this.fParamsDesc)
-                .addStorageBuffer(this.fLightsDesc)
-                .addStorageBuffer(this.fLightGridDesc)
                 .addImageDescriptor(this.fShadowDesc)
                 .addImageDescriptor(this.fInFroxelDesc)
                 .addImageDescriptor(this.fOutFroxelDesc)
@@ -215,6 +224,7 @@ public class VolumetricManager {
         this.mSpecularDesc = new ImageDescriptor(7, "sampler2D", "specularIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mCloudDesc = new ImageDescriptor(8, "sampler2D", "cloudHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mFroxelAccumDesc = new ImageDescriptor(9, "sampler3D", "froxelAccum", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mBlockFogDesc = new ImageDescriptor(11, "sampler2D", "blockFogHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -229,6 +239,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mSpecularDesc)
                 .addImageDescriptor(this.mCloudDesc)
                 .addImageDescriptor(this.mFroxelAccumDesc)
+                .addImageDescriptor(this.mBlockFogDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -242,6 +253,9 @@ public class VolumetricManager {
         freeScreenTargets();
         updateDimensions(w, h);
         createScreenTargets();
+        if (this.blockFog != null) {
+            this.blockFog.resize(this.renderWidth, this.renderHeight);
+        }
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -256,6 +270,9 @@ public class VolumetricManager {
         }
         if (this.compositePipeline != null) {
             this.compositePipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.blockFog != null) {
+            this.blockFog.recreateForFrames(newFramesNum);
         }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
@@ -280,6 +297,8 @@ public class VolumetricManager {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length) {
             return;
         }
+
+        updateCameraCells(camX, camY, camZ);
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
         writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec);
@@ -314,8 +333,6 @@ public class VolumetricManager {
             transitionToComputeWrite(cmd, stack, outFroxel);
 
             this.fParamsDesc.setBuffer(paramsBuf);
-            this.fLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
-            this.fLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
             this.fShadowDesc.setImage(shadowMap.getDepthImage());
             this.fInFroxelDesc.setImage(inFroxel);
             this.fOutFroxelDesc.setImage(outFroxel);
@@ -336,7 +353,17 @@ public class VolumetricManager {
 
             transitionComputeWriteToShaderRead(cmd, stack, this.froxelAccum);
 
-            // 4. Full-render-res HDR composition into hdrColor
+            // 4. World-anchored near-field block-light volume (1/16 refresh + half-res march)
+            if (this.blockFog != null) {
+                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
+                Renderer.pushDebugSection("Hybrid_BlockFog");
+                this.blockFog.render(cmd, frameIndex, paramsBuf, gbuffer, voxelWorld, lightGrid,
+                        this.camCellX, this.camCellY, this.camCellZ);
+                Renderer.popDebugSection();
+                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
+            }
+
+            // 5. Full-render-res HDR composition into hdrColor
             transitionToComputeWrite(cmd, stack, this.hdrColor);
 
             this.mParamsDesc.setBuffer(paramsBuf);
@@ -349,6 +376,7 @@ public class VolumetricManager {
             this.mSpecularDesc.setImage(giManager.getSpecularIrradiance());
             this.mCloudDesc.setImage(outCloud);
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
+            this.mBlockFogDesc.setImage(this.blockFog != null ? this.blockFog.getHalfFog() : this.hdrColor);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = (this.renderWidth + 7) / 8;
@@ -457,6 +485,42 @@ public class VolumetricManager {
         MemoryUtil.memPutInt(ptr + 356L, voxelWorld.getOriginBlockY() & 127);
         MemoryUtil.memPutInt(ptr + 360L, voxelWorld.getOriginBlockZ() & 127);
         MemoryUtil.memPutInt(ptr + 364L, 0);
+
+        // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, world anchored)
+        MemoryUtil.memPutInt(ptr + 368L, this.camCellX);
+        MemoryUtil.memPutInt(ptr + 372L, this.camCellY);
+        MemoryUtil.memPutInt(ptr + 376L, this.camCellZ);
+        MemoryUtil.memPutInt(ptr + 380L, 0);
+
+        // offset 384: blockFogAnchor (continuous volume texel space origin, cell units)
+        MemoryUtil.memPutFloat(ptr + 384L, (float) (this.camCellX & (BlockFogManager.EXTENT_X - 1)) + this.camFracCellX);
+        MemoryUtil.memPutFloat(ptr + 388L, (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY);
+        MemoryUtil.memPutFloat(ptr + 392L, (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ);
+        MemoryUtil.memPutFloat(ptr + 396L, 0.0f);
+
+        // offset 400: blockFogFrac (camera position inside its 0.5-block cell, [0,1) per axis)
+        MemoryUtil.memPutFloat(ptr + 400L, this.camFracCellX);
+        MemoryUtil.memPutFloat(ptr + 404L, this.camFracCellY);
+        MemoryUtil.memPutFloat(ptr + 408L, this.camFracCellZ);
+        MemoryUtil.memPutFloat(ptr + 412L, 0.0f);
+
+        // offset 416: blockFogParams (calibration, enabled)
+        MemoryUtil.memPutFloat(ptr + 416L, HybridConfig.BLOCK_FOG_CALIBRATION);
+        MemoryUtil.memPutFloat(ptr + 420L, HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f);
+        MemoryUtil.memPutFloat(ptr + 424L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 428L, 0.0f);
+    }
+
+    private void updateCameraCells(double camX, double camY, double camZ) {
+        double cellX = Math.floor(camX * (double) (1.0f / BlockFogManager.CELL_SIZE));
+        double cellY = Math.floor(camY * (double) (1.0f / BlockFogManager.CELL_SIZE));
+        double cellZ = Math.floor(camZ * (double) (1.0f / BlockFogManager.CELL_SIZE));
+        this.camCellX = (int) cellX;
+        this.camCellY = (int) cellY;
+        this.camCellZ = (int) cellZ;
+        this.camFracCellX = (float) (camX * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellX);
+        this.camFracCellY = (float) (camY * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellY);
+        this.camFracCellZ = (float) (camZ * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellZ);
     }
 
     private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
@@ -550,6 +614,10 @@ public class VolumetricManager {
         if (this.compositePipeline != null) {
             this.compositePipeline.cleanUp();
             this.compositePipeline = null;
+        }
+        if (this.blockFog != null) {
+            this.blockFog.cleanUp();
+            this.blockFog = null;
         }
         freeParamsBuffers();
         freeScreenTargets();

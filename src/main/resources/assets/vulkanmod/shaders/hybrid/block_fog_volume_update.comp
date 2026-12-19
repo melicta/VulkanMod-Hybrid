@@ -1,0 +1,358 @@
+#version 460
+
+// World-anchored near-field block-light light field.
+//
+// One texel == one 0.5-block world cell. The volume is a toroidal window around the
+// camera (128x64x128 cells == 64x32x64 blocks) but its addressing is anchored to
+// *world* cell coordinates (texel = worldCell & (extent - 1)), so the contents never
+// swim with camera motion. Every frame exactly 1/16 of the world cells (selected by a
+// hash of the world cell, never by screen space) is re-evaluated and blended with a
+// stable per-cell EMA. Cells that were never written, belong to another world cell
+// (camera moved) or missed a full update cycle are replaced instead of blended.
+//
+// Each update evaluates a point inside the cell from a deterministic R3 low-discrepancy
+// sequence seeded by the stable world-cell hash and the update round (frame / 16); the
+// per-cell EMA accumulates these sub-cell samples so the 0.5-block grid artifacts smooth
+// out without any extra visibility cost (still one trace per candidate per update).
+//
+// The cell value is the scattered radiance of up to 4 dominant LightGrid emitters,
+// using the same attenuation as the surface lighting (color * power*0.25/(d^2+0.65))
+// with a smooth 16-block scatter window and a voxel-space visibility/transmittance
+// ray (leaves attenuate softly, colored glass tints, opaque/partial blocks block).
+// Every cell is evaluated (no inside-solid zeroing: the visibility trace handles walls
+// and emitters and the march terminates at scene depth), and the result is smoothly
+// compressed toward MAX_CELL_LUMINANCE with tanh (no flat clipping plateau).
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+    vec4 voxelCamOffset;
+    ivec4 voxelOriginMod;
+    ivec4 blockFogCamCell;
+    vec4 blockFogAnchor;
+    vec4 blockFogFrac;
+    vec4 blockFogParams;
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform usampler3D voxelOccupancy;
+layout (binding = 4) uniform usampler3D voxelSupermask;
+layout (binding = 5) uniform sampler3D voxelAlbedoEmit;
+
+// In-place read/modify/write of the single scheduled texel per invocation.
+layout (binding = 6, rgba16f) uniform image3D blockFogVolume;
+layout (binding = 7, r32ui) uniform uimage3D blockFogMeta;
+
+const ivec3 VOLUME_DIM = ivec3(128, 64, 128);
+const ivec3 VOLUME_MASK = ivec3(127, 63, 127);
+const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
+
+const float SCATTER_RADIUS = 16.0;
+const float SCATTER_RADIUS_SQ = SCATTER_RADIUS * SCATTER_RADIUS;
+const float EMA_ALPHA = 0.25;
+const float MAX_CELL_LUMINANCE = 6.0;
+const int MAX_CANDIDATES = 4;
+const int MAX_VIS_STEPS = 64;
+// A cell is refreshed every 16 frames; allow some slack before treating history as stale.
+const int MAX_HISTORY_AGE = 26;
+
+// R3 (three-dimensional low-discrepancy) sequence constants: the generalized golden
+// ratio for d = 3 is the positive root of x^4 = x + 1, and the per-axis increments are
+// 1/phi, 1/phi^2, 1/phi^3. Used to place each update's sub-cell sample inside the cell.
+const vec3 R3_ALPHA = vec3(0.81917251339616444, 0.67104360670378900, 0.54970047790197010);
+
+uint hashUint(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// Stable hash of an absolute world cell (0.5-block units). The bias keeps the
+// unsigned mix well defined for negative coordinates without losing low bits.
+uint cellHash(ivec3 cell) {
+    uvec3 u = uvec3(cell + ivec3(0x08000000));
+    uint h = u.x * 0x9E3779B1u;
+    h ^= hashUint(u.y * 0x85EBCA77u);
+    h ^= hashUint(u.z * 0xC2B2AE3Du);
+    return hashUint(h);
+}
+
+float scatterWindow(float distSq) {
+    float r2 = distSq / SCATTER_RADIUS_SQ;
+    if (r2 >= 1.0) {
+        return 0.0;
+    }
+    float w = 1.0 - r2;
+    return w * w;
+}
+
+bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
+    vec3 bmin = vec3(vCoord) + vec3(
+        float(occ & 0xFu),
+        float((occ >> 4u) & 0xFu),
+        float((occ >> 8u) & 0xFu)
+    ) * (1.0 / 16.0);
+    vec3 bmax = vec3(vCoord) + vec3(
+        float(((occ >> 12u) & 0xFu) + 1u),
+        float(((occ >> 16u) & 0xFu) + 1u),
+        float(((occ >> 20u) & 0xFu) + 1u)
+    ) * (1.0 / 16.0);
+
+    vec3 t0 = (bmin - p) * invDir;
+    vec3 t1 = (bmax - p) * invDir;
+    vec3 tSmall = min(t0, t1);
+    vec3 tBig = max(t0, t1);
+    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
+    float tExit = min(tBig.x, min(tBig.y, tBig.z));
+    if (tExit < max(tEnter, 0.0)) {
+        return false;
+    }
+    hitT = max(tEnter, 0.0);
+    return true;
+}
+
+// Voxel DDA from a fog cell to the emitter, identical in spirit to the surface
+// lighting trace in direct_lighting.comp (brick skipping + sub-voxel AABB tests).
+vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
+    vec3 delta = lightPosCamRel - startCamRel;
+    float totalDist = length(delta);
+    if (totalDist <= 0.2) {
+        return vec3(1.0);
+    }
+    vec3 rayDir = delta / totalDist;
+    float targetDist = totalDist - 0.05;
+    ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
+
+    vec3 p = startCamRel + params.voxelCamOffset.xyz;
+    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    ivec3 brickOriginMod = originMod >> 2;
+
+    float t = 0.0;
+    vec3 transmittance = vec3(1.0);
+
+    for (int iter = 0; iter < MAX_VIS_STEPS; ++iter) {
+        if (t >= targetDist) {
+            break;
+        }
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            break;
+        }
+
+        ivec3 vCoord = ivec3(floor(p));
+        if (vCoord == targetVoxel) {
+            return transmittance;
+        }
+        ivec3 bCoord = vCoord >> 2;
+        uint brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+
+        if ((brickMask & 1u) == 0u) {
+            vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
+            vec3 tMax = (nextBrick - p) * invDir;
+            float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+            p += rayDir * dt;
+            t += dt;
+            continue;
+        }
+
+        ivec3 texCoord = (vCoord + originMod) & 127;
+        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+        if (occ != 0u) {
+            uint vtype = occ >> 28u;
+            if (vtype == 2u) {
+                transmittance *= 0.45;
+                if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                    return vec3(0.0);
+                }
+            } else if (vtype == 7u) {
+                vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                transmittance *= mix(vec3(1.0), glassCol, 0.82);
+                if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                    return vec3(0.0);
+                }
+            } else if (vtype == 5u) {
+                float subT;
+                if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
+                    return vec3(0.0);
+                }
+            } else if (vtype != 3u && vtype != 6u) {
+                return vec3(0.0);
+            }
+        }
+
+        vec3 nextVoxel = vec3(vCoord) + dirStep;
+        vec3 tMax = (nextVoxel - p) * invDir;
+        float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+        p += rayDir * dt;
+        t += dt;
+    }
+
+    return transmittance;
+}
+
+// Deterministic top-4 emitter selection by contribution score (no stochastic picks).
+vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+
+    // 4 half-block cells == 1 LightGrid cell (2x2x2 blocks). The grid is stored toroidally
+    // at index (worldGridCell & (64,32,64)) -- see light_grid_build.comp / froxel_inject.comp.
+    ivec3 gridCell = worldCell >> 2;
+    ivec3 tor = ivec3(gridCell.x & 63, gridCell.y & 31, gridCell.z & 63);
+    uint cellBase = ((uint(tor.y) * 64u + uint(tor.z)) * 64u + uint(tor.x)) * 16u;
+    uint count = min(cells[cellBase], 15u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+
+    float bestScore[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint bestIdx[4] = uint[4](0u, 0u, 0u, 0u);
+
+    for (uint i = 0u; i < count; ++i) {
+        uint lightIdx = cells[cellBase + 1u + i];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - centerRel;
+        float distSq = dot(toL, toL);
+        if (distSq >= SCATTER_RADIUS_SQ) {
+            continue;
+        }
+        float score = (l.colorAndPower.w / (distSq + 0.65)) * scatterWindow(distSq);
+        if (score <= bestScore[3]) {
+            continue;
+        }
+        bestScore[3] = score;
+        bestIdx[3] = lightIdx;
+        for (int k = 3; k > 0; --k) {
+            if (bestScore[k] > bestScore[k - 1]) {
+                float ts = bestScore[k];
+                bestScore[k] = bestScore[k - 1];
+                bestScore[k - 1] = ts;
+                uint ti = bestIdx[k];
+                bestIdx[k] = bestIdx[k - 1];
+                bestIdx[k - 1] = ti;
+            }
+        }
+    }
+
+    vec3 accum = vec3(0.0);
+    for (int k = 0; k < MAX_CANDIDATES; ++k) {
+        if (bestScore[k] <= 0.0) {
+            continue;
+        }
+        EmissiveLight l = lights[bestIdx[k]];
+        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - centerRel;
+        float distSq = dot(toL, toL);
+        float window = scatterWindow(distSq);
+        if (window <= 0.0) {
+            continue;
+        }
+        vec3 vis = traceVoxelVisibility(centerRel, lPosCamRel);
+        if (max(vis.r, max(vis.g, vis.b)) <= 0.0) {
+            continue;
+        }
+        // Same falloff as the surface block lighting (direct_lighting.comp).
+        float atten = (l.colorAndPower.w * 0.25) / (distSq + 0.65) * window;
+        accum += l.colorAndPower.rgb * (atten * vis);
+    }
+    return accum;
+}
+
+void main() {
+    ivec3 texel = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(texel, VOLUME_DIM))) {
+        return;
+    }
+
+    int frame = params.froxelSize.w;
+    ivec3 camCell = params.blockFogCamCell.xyz;
+    ivec3 camMod = camCell & VOLUME_MASK;
+    // World cell this texel must represent for the current camera window. Candidates are
+    // texel + k*extent; pick the one nearest the camera so the window is exactly [-half, half).
+    ivec3 cellDelta = (texel - camMod) & VOLUME_MASK;
+    if (cellDelta.x >= VOLUME_HALF.x) cellDelta.x -= VOLUME_DIM.x;
+    if (cellDelta.y >= VOLUME_HALF.y) cellDelta.y -= VOLUME_DIM.y;
+    if (cellDelta.z >= VOLUME_HALF.z) cellDelta.z -= VOLUME_DIM.z;
+    ivec3 worldCell = camCell + cellDelta;
+
+    uint h = cellHash(worldCell);
+    if (int(h & 15u) != (frame & 15)) {
+        // Not scheduled this frame: keep the stored value untouched.
+        return;
+    }
+
+    vec3 frac2 = params.blockFogFrac.xyz;
+    // Cell center relative to the camera (blocks), then one deterministic sub-cell sample
+    // from an R3 low-discrepancy sequence seeded by the stable world-cell hash and the
+    // update round (frame / 16). Offset is (r - 0.5) cells * 0.5 blocks, i.e. within +-0.25
+    // blocks of the center, so it always stays inside the 0.5-block cell. The per-cell EMA
+    // accumulates these samples over update cycles; no extra visibility evaluation is added.
+    vec3 cellCenterRel = (vec3(cellDelta) + 0.5 - frac2) * 0.5;
+    int updateRound = frame >> 4;
+    vec3 r3Seed = vec3(
+        float(h & 1023u) * (1.0 / 1024.0),
+        float((h >> 10u) & 1023u) * (1.0 / 1024.0),
+        float((h >> 20u) & 1023u) * (1.0 / 1024.0)
+    );
+    vec3 r3 = fract(r3Seed + float(updateRound) * R3_ALPHA);
+    vec3 centerRel = cellCenterRel + (r3 - 0.5) * 0.5;
+
+    vec3 value = gatherBlockScatter(centerRel, worldCell);
+
+    // Smooth compression to the MAX_CELL_LUMINANCE asymptote: near 1 for low values, and
+    // tanh roll-off instead of a hard clamp plateau (avoids creases around lava/torches).
+    float lum = dot(value, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 1e-6) {
+        value *= (MAX_CELL_LUMINANCE / lum) * tanh(lum / MAX_CELL_LUMINANCE);
+    }
+
+    uint idHash = (h >> 8u) & 0xFFFFFFu;
+    uint stamp = uint(frame) & 0xFFu;
+
+    uint oldMeta = imageLoad(blockFogMeta, texel).r;
+    int age = (frame - int(oldMeta & 0xFFu)) & 255;
+    bool hasHistory = ((oldMeta >> 8u) == idHash) && (age <= MAX_HISTORY_AGE);
+
+    vec3 outValue = value;
+    if (hasHistory) {
+        outValue = mix(imageLoad(blockFogVolume, texel).rgb, value, EMA_ALPHA);
+    }
+
+    imageStore(blockFogVolume, texel, vec4(outValue, 1.0));
+    imageStore(blockFogMeta, texel, uvec4((idHash << 8u) | stamp));
+}

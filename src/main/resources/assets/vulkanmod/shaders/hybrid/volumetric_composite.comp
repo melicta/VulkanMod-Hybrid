@@ -17,6 +17,10 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     ivec4 froxelSize;
     vec4 voxelCamOffset;
     ivec4 voxelOriginMod;
+    ivec4 blockFogCamCell;
+    vec4 blockFogAnchor;
+    vec4 blockFogFrac;
+    vec4 blockFogParams;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -28,8 +32,52 @@ layout (binding = 6) uniform sampler2D denoisedIrradiance;
 layout (binding = 7) uniform sampler2D specularIrradiance;
 layout (binding = 8) uniform sampler2D cloudHalf;
 layout (binding = 9) uniform sampler3D froxelAccum;
+layout (binding = 11) uniform sampler2D blockFogHalf;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
+
+// Must match MARCH_RANGE in block_fog_march.comp: half-res alpha stores
+// min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
+const float BLOCK_FOG_MARCH_RANGE = 32.0;
+
+// Depth-aware 2x2 upsample of the half-res block-fog layer. The half-res texels store
+// their marched distance in A, so taps that belong to a different depth layer (e.g. the
+// background behind a foreground silhouette) are rejected instead of bleeding through.
+vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
+    vec2 giSize = vec2(params.renderAndGiSize.zw);
+    vec2 uv = (vec2(px) + 0.5) / vec2(params.renderAndGiSize.xy);
+    vec2 hp = uv * giSize - 0.5;
+    ivec2 base = ivec2(floor(hp));
+    vec2 f = hp - vec2(base);
+    float refDist = min(worldDist, BLOCK_FOG_MARCH_RANGE);
+
+    vec3 weightedSum = vec3(0.0);
+    float wSum = 0.0;
+    vec3 plainSum = vec3(0.0);
+    float plainWeight = 0.0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(giSize) - 1);
+            vec4 s = texelFetch(blockFogHalf, tap, 0);
+            float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+            // Sky pixels prefer taps that marched the full range; geometry pixels match distance
+            // (both sides clamped to MARCH_RANGE so far-background vs foreground layers separate).
+            float depthWeight = isSky
+                    ? smoothstep(4.0, 16.0, s.a)
+                    : exp(-abs(s.a - refDist) * 1.5);
+            weightedSum += s.rgb * (bilinear * depthWeight);
+            wSum += bilinear * depthWeight;
+            plainSum += s.rgb * bilinear;
+            plainWeight += bilinear;
+        }
+    }
+    // If no tap is near the matched depth layer (or the weight is negligible), fall back to
+    // plain bilinear so far surfaces stay smooth instead of amplifying noise.
+    if (wSum > 1e-3) {
+        return weightedSum / wSum;
+    }
+    return plainSum / max(plainWeight, 1e-6);
+}
 
 vec3 reconstructCamRelPos(vec2 uv, float depth) {
     vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
@@ -151,6 +199,12 @@ void main() {
             float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
             hdr = mix(horizonHaze, hdr, tailTrans);
         }
+    }
+
+    // Near-field block-light in-scatter is already integrated with its own camera
+    // transmittance, so it is added on top of the far/ambient fog (never double attenuated).
+    if (params.blockFogParams.y > 0.5) {
+        hdr += sampleBlockFogUpsampled(px, worldDist, isSky);
     }
 
     imageStore(outHdrColor, px, vec4(hdr, 1.0));

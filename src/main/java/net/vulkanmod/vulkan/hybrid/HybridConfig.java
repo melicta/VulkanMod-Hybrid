@@ -82,6 +82,19 @@ public final class HybridConfig {
     public static final boolean BENCH_LOG_FRAMES = Boolean.getBoolean("vulkanmod.hybrid.benchLogFrames");
     public static final boolean AUTO_QUIT = Boolean.getBoolean("vulkanmod.hybrid.autoQuit");
 
+    /**
+     * World-anchored near-field block-light volumetric light field (replaces the old froxel
+     * block scattering). {@code -Dvulkanmod.hybrid.blockFog=false} disables the update/march
+     * passes entirely and contributes zero to the final image.
+     */
+    public static final boolean BLOCK_FOG_ENABLED = parseBooleanProperty("vulkanmod.hybrid.blockFog", true);
+    /**
+     * Single global calibration scalar for the block-fog in-scatter (radiance per unit density).
+     * Clear air stays visually clean; raise for a stronger lamp glow, lower to fade it out.
+     */
+    public static final float BLOCK_FOG_CALIBRATION = parseFloatClamped(
+            System.getProperty("vulkanmod.hybrid.blockFogCalibration", "40.0"), 40.0f, 0.0f, 1024.0f);
+
     public static final int SHADOW_RESOLUTION = 4096;
     public static final float SHADOW_DISTANCE = 96.0f;
 
@@ -121,7 +134,7 @@ public final class HybridConfig {
     public static void logStartupConfig() {
         if (ENABLED) {
             Initializer.LOGGER.info(
-                    "[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{})",
+                    "[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={})",
                     String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
                     UPSCALER_MODE.name(),
                     DLSS_PRESET,
@@ -130,7 +143,9 @@ public final class HybridConfig {
                     JITTER_ENABLED,
                     SHADOW_RESOLUTION,
                     VOXEL_VOLUME_DIM, VOXEL_VOLUME_DIM, VOXEL_VOLUME_DIM,
-                    LIGHT_GRID_XZ, LIGHT_GRID_Y, LIGHT_GRID_XZ
+                    LIGHT_GRID_XZ, LIGHT_GRID_Y, LIGHT_GRID_XZ,
+                    BLOCK_FOG_ENABLED,
+                    String.format(Locale.ROOT, "%.1f", BLOCK_FOG_CALIBRATION)
             );
         }
     }
@@ -193,11 +208,30 @@ public final class HybridConfig {
         return UPSCALER_MODE != UpscalerMode.NONE;
     }
 
+    private static boolean parseBooleanProperty(String key, boolean fallback) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "true", "1", "yes", "on" -> true;
+            case "false", "0", "no", "off" -> false;
+            default -> fallback;
+        };
+    }
+
     private static float parseFloatClamped(String raw, float minVal, float maxVal) {
+        return parseFloatClamped(raw, minVal, minVal, maxVal);
+    }
+
+    private static float parseFloatClamped(String raw, float fallback, float minVal, float maxVal) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
         try {
-            return Math.max(minVal, Math.min(maxVal, Float.parseFloat(raw)));
+            return Math.max(minVal, Math.min(maxVal, Float.parseFloat(raw.trim())));
         } catch (NumberFormatException ignored) {
-            return minVal;
+            return fallback;
         }
     }
 

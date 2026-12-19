@@ -37,6 +37,7 @@ public class GpuPassProfiler {
         DIFFUSE_GI,
         SVGF_DENOISE,
         CLOUDS_FOG,
+        BLOCK_FOG,
         UPSCALER,
         TONEMAP_HUD
     }

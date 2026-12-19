@@ -1,0 +1,118 @@
+#version 460
+
+// Half-resolution near-field march of the world-anchored block-fog light field
+// (see block_fog_volume_update.comp). The ray is reconstructed from the jittered
+// camera matrices, terminated at min(scene depth, 32 blocks) and integrated with
+// Beer-Lambert transmittance using exactly the same density/height profile as the
+// froxel fog, so the two layers never double count: this pass only adds in-scattered
+// block light (sun/ambient haze stays in the froxel path).
+//
+// Integration is deterministic 16-step midpoint quadrature (sample at (i + 0.5) / 16):
+// no hash dither, no temporal noise and no spatial filter, so there is no fixed ripple
+// pattern in the output.
+//
+// Output: RGB additive in-scattered radiance, A = marched distance in blocks
+// (used by the composite for a depth-aware 2x2 upsample).
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer VolumetricParams {
+    mat4 invCurrMVP;
+    mat4 prevUnjitteredVP;
+    mat4 shadowVP;
+    vec4 sunDirAndElev;
+    vec4 sunColorAndIntensity;
+    vec4 camWorldPosAndTime;
+    vec4 lightGridCamOffset;
+    vec4 cameraDeltaAndNear;
+    vec4 fogParams;
+    ivec4 lightGridOriginCell;
+    ivec4 renderAndGiSize;
+    ivec4 froxelSize;
+    vec4 voxelCamOffset;
+    ivec4 voxelOriginMod;
+    ivec4 blockFogCamCell;
+    vec4 blockFogAnchor;
+    vec4 blockFogFrac;
+    vec4 blockFogParams;
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler3D blockFogVolume;
+
+layout (binding = 3, rgba16f) uniform writeonly image2D outBlockFog;
+
+const int MARCH_STEPS = 16;
+const float MARCH_RANGE = 32.0;
+const float INV_4PI = 0.0795774715;
+const float UNDERWATER_DENSITY = 0.020;
+// Underwater density is ~10x the air density near ground, so the same field calibration
+// would be ~10x brighter. 0.5 keeps the underwater glow readable without blowing out.
+const float UNDERWATER_CALIBRATION = 0.5;
+
+// Hardware trilinear + REPEAT sampling of the world-anchored volume.
+vec3 sampleBlockFogField(vec3 camRelBlocks) {
+    vec3 q = params.blockFogAnchor.xyz + camRelBlocks * 2.0;
+    vec3 uv = vec3(q.x * (1.0 / 128.0), q.y * (1.0 / 64.0), q.z * (1.0 / 128.0));
+    return texture(blockFogVolume, uv).rgb;
+}
+
+void main() {
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = params.renderAndGiSize.zw;
+    if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
+        return;
+    }
+
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    ivec2 fullPx = clamp(giPx * 2, ivec2(0), renderSize - 1);
+    float depth = texelFetch(gDepth, fullPx, 0).r;
+
+    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec2 ndcXY = vec2(fullUV.x * 2.0 - 1.0, 1.0 - fullUV.y * 2.0);
+    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+
+    float tEnd = MARCH_RANGE;
+    if (depth < 0.999999) {
+        vec4 worldH = params.invCurrMVP * vec4(ndcXY, depth, 1.0);
+        tEnd = min(length(worldH.xyz / worldH.w), MARCH_RANGE);
+    }
+    if (tEnd <= 0.05) {
+        imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    bool underwater = params.fogParams.w > 0.5;
+    float calibration = params.blockFogParams.x * (underwater ? UNDERWATER_CALIBRATION : 1.0);
+
+    float dt = tEnd / float(MARCH_STEPS);
+    vec3 accum = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int i = 0; i < MARCH_STEPS; ++i) {
+        // Deterministic midpoint quadrature: step center (i + 0.5) / MARCH_STEPS.
+        vec3 pos = rayDir * ((float(i) + 0.5) * dt);
+        float worldY = params.camWorldPosAndTime.y + pos.y;
+
+        float density;
+        if (underwater) {
+            density = UNDERWATER_DENSITY;
+        } else {
+            float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+            density = 0.00065 + 0.0014 * heightMask;
+        }
+
+        // Fade out before the toroidal wrap seam so unrelated cells never leak in.
+        vec3 margin = vec3(31.0, 15.0, 31.0) - abs(pos);
+        float edgeFade = smoothstep(0.0, 3.0, min(margin.x, min(margin.y, margin.z)));
+        if (edgeFade > 0.0) {
+            vec3 field = sampleBlockFogField(pos) * edgeFade;
+            accum += transmittance * field * (density * dt * INV_4PI * calibration);
+        }
+        transmittance *= exp(-density * dt);
+    }
+
+    imageStore(outBlockFog, giPx, vec4(accum, tEnd));
+}
