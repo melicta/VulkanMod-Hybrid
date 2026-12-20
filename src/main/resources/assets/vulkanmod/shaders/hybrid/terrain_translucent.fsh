@@ -142,7 +142,14 @@ vec3 sampleSkyReflection(vec3 R, float skyLight, float sunVis) {
 
     vec3 sunDir = normalize(TranslucentSunDir4.xyz);
     float sunCos = max(dot(R, sunDir), 0.0);
-    float sunGlint = pow(sunCos, 256.0) * 6.0 + pow(sunCos, 32.0) * 0.15;
+    float sc2 = sunCos * sunCos;
+    float sc4 = sc2 * sc2;
+    float sc8 = sc4 * sc4;
+    float sc16 = sc8 * sc8;
+    float sc32 = sc16 * sc16;
+    float sc64 = sc32 * sc32;
+    float sc128 = sc64 * sc64;
+    float sunGlint = (sc128 * sc128) * 6.0 + sc32 * 0.15;
     vec3 sunDisc = SunColorAndElev.rgb * (sunGlint * sunVis * step(-0.02, rawElev));
     return sky * visMask + sunDisc;
 }
@@ -152,7 +159,13 @@ float evalWaterCaustics(vec3 worldPos, float timeSec) {
     float a = sin(p.x * 2.1 + timeSec * 1.8) * cos(p.y * 2.3 - timeSec * 1.4);
     float b = sin((p.x + p.y) * 1.9 - timeSec * 1.3) * cos((p.x - p.y) * 2.0 + timeSec * 1.6);
     float c = clamp(0.5 + 0.5 * (a + b), 0.0, 1.0);
-    return pow(c, 3.0) * 0.55;
+    return (c * c * c) * 0.55;
+}
+
+float fresnelPow5(float ndotv) {
+    float f = 1.0 - ndotv;
+    float f2 = f * f;
+    return f2 * f2 * f;
 }
 
 void main() {
@@ -202,8 +215,6 @@ void main() {
 
     vec3 sunColorTint;
     float sunVis = evalSunShadow(camRelPos, N, skyLight, sunColorTint);
-    vec3 sunIrr = SunColorAndElev.rgb * sunColorTint * (max(dot(N, sunDir), 0.0) * sunVis);
-    vec3 blockIrr = evalLightGrid(camRelPos, N);
     vec3 ircIrr = sampleIrcAir(camRelPos, N);
 
     if (matId == MAT_WATER) {
@@ -224,15 +235,17 @@ void main() {
         vec3 waterAbs = exp(-vec3(0.26, 0.09, 0.045) * thickness);
         bg *= waterAbs;
 
-        if (bgDepth < 0.999999 && thickness > 0.05) {
+        if (bgDepth < 0.999999 && thickness > 0.05 && SunColorAndElev.w > -0.02) {
             vec3 bgTint;
             float bgSun = evalSunShadow(bgCamRel, vec3(0.0, 1.0, 0.0), skyLight, bgTint);
-            float caustics = evalWaterCaustics(TranslucentCamTime4.xyz + bgCamRel, timeSec);
-            bg += SunColorAndElev.rgb * bgTint * (caustics * bgSun * waterAbs * 0.35);
+            if (bgSun > 0.001) {
+                float caustics = evalWaterCaustics(TranslucentCamTime4.xyz + bgCamRel, timeSec);
+                bg += SunColorAndElev.rgb * bgTint * (caustics * bgSun * waterAbs * 0.35);
+            }
         }
 
         float ndotv = max(dot(Nw, V), 0.001);
-        float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+        float fresnel = 0.02 + 0.98 * fresnelPow5(ndotv);
         vec3 R = reflect(-V, Nw);
         vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.35;
 
@@ -242,13 +255,16 @@ void main() {
         return;
     }
 
+    vec3 sunIrr = SunColorAndElev.rgb * sunColorTint * (max(dot(N, sunDir), 0.0) * sunVis);
+    vec3 blockIrr = evalLightGrid(camRelPos, N);
+
     if (matId == MAT_STAINED_GLASS) {
         vec3 bg = texture(HdrOpaqueBg, uv).rgb;
         vec3 transmittance = mix(vec3(1.0), texLin, clamp(tex.a * 1.15, 0.30, 0.90));
         vec3 tintedBg = bg * transmittance;
 
         float ndotv = max(dot(N, V), 0.001);
-        float fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+        float fresnel = 0.04 + 0.96 * fresnelPow5(ndotv);
         vec3 R = reflect(-V, N);
         vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
         vec3 surfScatter = texLin * (sunIrr + blockIrr + ircIrr) * 0.14;
@@ -265,7 +281,7 @@ void main() {
     vec3 tintedBg = bg * gelTrans;
 
     float ndotv = max(dot(N, V), 0.001);
-    float fresnel = 0.035 + 0.965 * pow(1.0 - ndotv, 5.0);
+    float fresnel = 0.035 + 0.965 * fresnelPow5(ndotv);
     vec3 R = reflect(-V, N);
     vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
     vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.90 + vec3(0.02)) * 0.42;

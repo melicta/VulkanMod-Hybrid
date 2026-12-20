@@ -68,7 +68,7 @@ uint sampleLightGridCount(vec3 posVolumeLocal) {
         (originCell.z + relCell.z) & 63
     );
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    return cells[cellFlat * 8u];
+    return cells[cellFlat * 16u];
 }
 
 vec3 raymarchVoxelVolume(vec2 uv) {
@@ -76,7 +76,11 @@ vec3 raymarchVoxelVolume(vec2 uv) {
     vec4 nearWorld = InvCurrUnjitteredVP * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     vec4 midWorld = InvCurrUnjitteredVP * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
     vec3 rayDir = normalize((midWorld.xyz / midWorld.w) - (nearWorld.xyz / nearWorld.w));
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = 1.0 / vec3(
+        abs(rayDir.x) < 1e-6 ? (rayDir.x < 0.0 ? -1e-6 : 1e-6) : rayDir.x,
+        abs(rayDir.y) < 1e-6 ? (rayDir.y < 0.0 ? -1e-6 : 1e-6) : rayDir.y,
+        abs(rayDir.z) < 1e-6 ? (rayDir.z < 0.0 ? -1e-6 : 1e-6) : rayDir.z
+    );
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
 
     vec3 p = VoxelCamOffset.xyz;
@@ -122,7 +126,7 @@ vec3 raymarchVoxelVolume(vec2 uv) {
 
             if (uv.x > 0.5) {
                 uint lc = sampleLightGridCount(p - rayDir * 0.05);
-                vec3 heat = mix(vec3(0.0), vec3(1.0, 0.2, 0.8), clamp(float(lc) / 7.0, 0.0, 1.0));
+                vec3 heat = mix(vec3(0.0), vec3(1.0, 0.2, 0.8), clamp(float(lc) / 15.0, 0.0, 1.0));
                 hitColor = mix(hitColor, heat, 0.55);
             }
             break;
