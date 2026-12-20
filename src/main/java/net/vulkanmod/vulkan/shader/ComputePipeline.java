@@ -120,21 +120,28 @@ public class ComputePipeline extends Pipeline {
     }
 
     private void createComputeShaderModule(Builder builder) {
-        ByteBuffer spirv = builder.shaderSpirv;
-        if (spirv == null) {
-            String src = builder.shaderSrc;
-            if (src == null && builder.shaderResource != null) {
-                src = loadResourceString(builder.shaderResource);
+        SpirvCompiler.SPIRV compiled = null;
+        try {
+            ByteBuffer spirv = builder.shaderSpirv;
+            if (spirv == null) {
+                String src = builder.shaderSrc;
+                if (src == null && builder.shaderResource != null) {
+                    src = loadResourceString(builder.shaderResource);
+                }
+                if (src == null) {
+                    throw new IllegalStateException("ComputePipeline '%s' has no shader source or SPIR-V".formatted(this.name));
+                }
+                compiled = SpirvCompiler.compileShaderOptimized(
+                        "%s.comp".formatted(this.name), src, SpirvCompiler.ShaderKind.COMPUTE_SHADER
+                );
+                spirv = compiled.bytecode();
             }
-            if (src == null) {
-                throw new IllegalStateException("ComputePipeline '%s' has no shader source or SPIR-V".formatted(this.name));
+            this.computeShaderModule = createShaderModule(spirv);
+        } finally {
+            if (compiled != null) {
+                compiled.free();
             }
-            SpirvCompiler.SPIRV compiled = SpirvCompiler.compileShader(
-                    "%s.comp".formatted(this.name), src, SpirvCompiler.ShaderKind.COMPUTE_SHADER
-            );
-            spirv = compiled.bytecode();
         }
-        this.computeShaderModule = createShaderModule(spirv);
     }
 
     private void createComputePipeline() {

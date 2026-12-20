@@ -262,31 +262,37 @@ public class GraphicsPipeline extends Pipeline {
     }
 
     private void createShaderModules(Builder builder) {
-        ByteBuffer vsSpirv;
-        if (builder.shadersSpirv.containsKey(SpirvCompiler.ShaderKind.VERTEX_SHADER)) {
-            vsSpirv = builder.shadersSpirv.get(SpirvCompiler.ShaderKind.VERTEX_SHADER);
-        }
-        else {
-            String vsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.VERTEX_SHADER);
-            SpirvCompiler.SPIRV vertShaderSPIRV = SpirvCompiler.compileShader(String.format("%s.vsh", name), vsh, SpirvCompiler.ShaderKind.VERTEX_SHADER);
-            vsSpirv = vertShaderSPIRV.bytecode();
-        }
+        SpirvCompiler.SPIRV vertShaderSPIRV = null;
+        SpirvCompiler.SPIRV fragShaderSPIRV = null;
+        try {
+            ByteBuffer vsSpirv;
+            if (builder.shadersSpirv.containsKey(SpirvCompiler.ShaderKind.VERTEX_SHADER)) {
+                vsSpirv = builder.shadersSpirv.get(SpirvCompiler.ShaderKind.VERTEX_SHADER);
+            }
+            else {
+                String vsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.VERTEX_SHADER);
+                vertShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.vsh", name), vsh, SpirvCompiler.ShaderKind.VERTEX_SHADER);
+                vsSpirv = vertShaderSPIRV.bytecode();
+            }
 
-        ByteBuffer fsSpirv;
-        if (builder.shadersSpirv.containsKey(SpirvCompiler.ShaderKind.FRAGMENT_SHADER)) {
-            fsSpirv = builder.shadersSpirv.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-        }
-        else  {
-            String fsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-            SpirvCompiler.SPIRV fragShaderSPIRV = SpirvCompiler.compileShader(String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-            fsSpirv = fragShaderSPIRV.bytecode();
-        }
+            ByteBuffer fsSpirv;
+            if (builder.shadersSpirv.containsKey(SpirvCompiler.ShaderKind.FRAGMENT_SHADER)) {
+                fsSpirv = builder.shadersSpirv.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+            }
+            else  {
+                String fsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+                fragShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+                fsSpirv = fragShaderSPIRV.bytecode();
+            }
 
-
-        this.vertShaderModule = createShaderModule(vsSpirv);
-        this.fragShaderModule = createShaderModule(fsSpirv);
-        if (builder.mrtFragSpirv != null) {
-            this.mrtFragShaderModule = createShaderModule(builder.mrtFragSpirv);
+            this.vertShaderModule = createShaderModule(vsSpirv);
+            this.fragShaderModule = createShaderModule(fsSpirv);
+            if (builder.mrtFragSpirv != null) {
+                this.mrtFragShaderModule = createShaderModule(builder.mrtFragSpirv);
+            }
+        } finally {
+            if (vertShaderSPIRV != null) vertShaderSPIRV.free();
+            if (fragShaderSPIRV != null) fragShaderSPIRV.free();
         }
     }
 
