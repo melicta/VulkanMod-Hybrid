@@ -78,18 +78,18 @@ public class SvgfDenoiserManager {
 
     private void createImages() {
         for (int i = 0; i < 2; i++) {
-            this.history[i] = createTarget("Hybrid SvgfHistory_" + i, false);
-            this.moments[i] = createTarget("Hybrid SvgfMoments_" + i, false);
-            this.atrous[i] = createTarget("Hybrid SvgfAtrous_" + i, true);
+            this.history[i] = createTarget("Hybrid SvgfHistory_" + i, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+            this.moments[i] = createTarget("Hybrid SvgfMoments_" + i, VK_FORMAT_R16G16_SFLOAT, false);
+            this.atrous[i] = createTarget("Hybrid SvgfAtrous_" + i, VK_FORMAT_R16G16B16A16_SFLOAT, true);
         }
         this.histPing = 0;
         this.hasHistory = false;
     }
 
-    private VulkanImage createTarget(String name, boolean linear) {
+    private VulkanImage createTarget(String name, int format, boolean linear) {
         return VulkanImage.builder(this.width, this.height)
                 .setName(name)
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(format)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(linear)
                 .setClamp(true)
@@ -245,11 +245,10 @@ public class SvgfDenoiserManager {
 
             this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, histCurr);
-            transitionComputeWriteToShaderRead(cmd, stack, momCurr);
-
             // 2. 3x A-Trous edge-stopping iterations (step = 1, 2, 4):
             // atrous[0] -> atrous[1] -> atrous[0] -> atrous[1]
+            // (histCurr and momCurr are only read next frame; their GENERAL->SHADER_READ_ONLY
+            // transition happens at the start of next frame's render without stalling A-Trous.)
             for (int s = 0; s < ATROUS_STEPS.length; s++) {
                 VulkanImage src = this.atrous[s & 1];
                 VulkanImage dst = this.atrous[1 - (s & 1)];
