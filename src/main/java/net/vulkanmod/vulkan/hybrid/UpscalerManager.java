@@ -117,13 +117,15 @@ public class UpscalerManager {
     }
 
     private void createTargets() {
-        this.depthR32f = VulkanImage.builder(this.renderWidth, this.renderHeight)
-                .setName("Hybrid UpscalerDepthR32f")
-                .setFormat(VK_FORMAT_R32_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(false)
-                .setClamp(true)
-                .createVulkanImage();
+        if (HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE) {
+            this.depthR32f = VulkanImage.builder(this.renderWidth, this.renderHeight)
+                    .setName("Hybrid UpscalerDepthR32f")
+                    .setFormat(VK_FORMAT_R32_SFLOAT)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                    .setLinearFiltering(false)
+                    .setClamp(true)
+                    .createVulkanImage();
+        }
 
         this.upscaledHdr = VulkanImage.builder(this.displayWidth, this.displayHeight)
                 .setName("Hybrid UpscaledHdr")
@@ -534,7 +536,16 @@ public class UpscalerManager {
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
         writeParams(paramsBuf, sunElevation, cameraCut);
         try (MemoryStack stack = stackPush()) {
-            // 1. Half/quarter/eighth-res bloom on render-res hdrColor (~0.08ms)
+            // 1. Kick off 1-WG exposure reduction on upscaledHdr BEFORE bloom so it overlaps
+            // completely with the 5 bloom passes on render-res hdrColor.
+            if (this.exposurePipeline != null) {
+                this.eParamsDesc.setBuffer(paramsBuf);
+                this.eInHdrDesc.setImage(this.upscaledHdr);
+                this.eStateDesc.setBuffer(this.exposureStateBuffer);
+                this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
+            }
+
+            // 2. Half/quarter/eighth-res bloom on render-res hdrColor (~0.08ms)
             ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             dispatchBloomDown(stack, cmd, frameIndex, paramsBuf, this.bloomDown0Pipeline, this.bd0ParamsDesc, this.bd0InDesc, this.bd0OutDesc, hdrColor, this.bloomMip0);
             dispatchBloomDown(stack, cmd, frameIndex, paramsBuf, this.bloomDown1Pipeline, this.bd1ParamsDesc, this.bd1InDesc, this.bd1OutDesc, this.bloomMip0, this.bloomMip1);
@@ -543,11 +554,6 @@ public class UpscalerManager {
             dispatchBloomUp(stack, cmd, frameIndex, this.bloomUp0Pipeline, this.bu0LowDesc, this.bu0HighDesc, this.bu0OutDesc, this.bloomUp1, this.bloomMip0, this.bloomUp0);
 
             if (this.exposurePipeline != null) {
-                this.eParamsDesc.setBuffer(paramsBuf);
-                this.eInHdrDesc.setImage(this.upscaledHdr);
-                this.eStateDesc.setBuffer(this.exposureStateBuffer);
-                this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
-
                 VkBufferMemoryBarrier2.Buffer bufBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
                 bufBarrier.sType$Default();
                 bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
@@ -663,11 +669,17 @@ public class UpscalerManager {
         }
         long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                   | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                   | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                   | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                   | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
         long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
                 ? 0L
-                : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                   | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR);
+                : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                   | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                   | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
+                   | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
         img.transitionLayout2(
                 stack, cmd,
                 srcStage, srcAccess,
