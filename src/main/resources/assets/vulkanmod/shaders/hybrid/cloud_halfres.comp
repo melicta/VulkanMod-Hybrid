@@ -49,7 +49,7 @@ float valueNoise3D(vec3 x) {
     );
 }
 
-float sampleCloudDensity(vec3 worldPos, float bottomY, float topY, float timeSec) {
+float sampleCloudDensity(vec3 worldPos, float bottomY, float topY, float timeSec, bool withDetail) {
     float h = clamp((worldPos.y - bottomY) / max(topY - bottomY, 1.0), 0.0, 1.0);
     float heightProfile = smoothstep(0.0, 0.22, h) * smoothstep(1.0, 0.42, h);
     if (heightProfile <= 0.001) {
@@ -64,17 +64,19 @@ float sampleCloudDensity(vec3 worldPos, float bottomY, float topY, float timeSec
 
     float coverage = 0.49;
     float base = clamp((n - coverage) / (1.0 - coverage), 0.0, 1.0) * heightProfile;
+    if (!withDetail || base <= 0.001) {
+        return base;
+    }
 
-    // Erode cloud edges with higher-frequency billow curl
+    // Erode cloud edges with higher-frequency billow curl only where base cloud exists
     float detail = valueNoise3D((worldPos + wind * 1.3) * 0.022);
-    float eroded = clamp(base - (1.0 - detail) * 0.16, 0.0, 1.0);
-    return eroded;
+    return clamp(base - (1.0 - detail) * 0.16, 0.0, 1.0);
 }
 
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+    return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
 void main() {
@@ -140,7 +142,10 @@ void main() {
 
     float cosTheta = dot(rayDir, sunDir);
     float hgPhase = mix(phaseHG(cosTheta, 0.65), phaseHG(cosTheta, -0.25), 0.28) * 12.56637; // normalized ~isotropic=1
-    float silverBoost = 1.0 + 1.4 * pow(max(cosTheta, 0.0), 8.0);
+    float cPos = max(cosTheta, 0.0);
+    float cPos2 = cPos * cPos;
+    float cPos4 = cPos2 * cPos2;
+    float silverBoost = 1.0 + 1.4 * (cPos4 * cPos4);
 
     vec3 camWorld = vec3(params.camWorldPosAndTime.x, camY, params.camWorldPosAndTime.z);
     float timeSec = params.camWorldPosAndTime.w;
@@ -151,12 +156,12 @@ void main() {
     for (int s = 0; s < 10; ++s) {
         float t = tEnter + (float(s) + ign) * stepLen;
         vec3 wp = camWorld + rayDir * t;
-        float dens = sampleCloudDensity(wp, bottomY, topY, timeSec);
+        float dens = sampleCloudDensity(wp, bottomY, topY, timeSec, true);
 
         if (dens > 0.001) {
-            // 2-tap self-shadow along sunDir inside cloud slab
-            float dSun1 = sampleCloudDensity(wp + sunDir * 14.0, bottomY, topY, timeSec);
-            float dSun2 = sampleCloudDensity(wp + sunDir * 36.0, bottomY, topY, timeSec);
+            // 2-tap self-shadow along sunDir inside cloud slab (skip fine detail octave)
+            float dSun1 = sampleCloudDensity(wp + sunDir * 14.0, bottomY, topY, timeSec, false);
+            float dSun2 = sampleCloudDensity(wp + sunDir * 36.0, bottomY, topY, timeSec, false);
             float opticalSun = (dSun1 * 16.0 + dSun2 * 28.0) * 0.055;
             float sunTrans = exp(-opticalSun) * 0.78 + 0.22 * exp(-opticalSun * 0.25);
 

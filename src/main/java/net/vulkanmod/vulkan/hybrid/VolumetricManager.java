@@ -37,7 +37,7 @@ public class VolumetricManager {
 
     private static final int FROXEL_X = 128;
     private static final int FROXEL_Y = 64;
-    private static final int FROXEL_Z = 128;
+    private static final int FROXEL_Z = 64;
     private static final float FROXEL_NEAR = 0.5f;
     private static final float FROXEL_FAR = 320.0f;
     private static final float CLOUD_BOTTOM_Y = 150.0f;
@@ -323,9 +323,7 @@ public class VolumetricManager {
             int giGy = (this.giHeight + 7) / 8;
             this.cloudPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, outCloud);
-
-            // 2. 128x64x128 froxel injection (sun shadow god-rays + LightGrid halos + temporal EMA)
+            // 2. 128x64x64 froxel injection (overlaps with cloud_halfres; outCloud transitioned before composite)
             transitionToComputeRead(cmd, stack, inFroxel);
             transitionToComputeWrite(cmd, stack, outFroxel);
 
@@ -361,6 +359,7 @@ public class VolumetricManager {
             }
 
             // 5. Full-render-res HDR composition into hdrColor
+            transitionComputeWriteToShaderRead(cmd, stack, outCloud);
             transitionToComputeWrite(cmd, stack, this.hdrColor);
 
             this.mParamsDesc.setBuffer(paramsBuf);

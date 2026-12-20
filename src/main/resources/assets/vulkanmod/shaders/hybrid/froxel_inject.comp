@@ -33,11 +33,15 @@ layout (binding = 4) uniform usampler3D voxelOccupancy;
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+    return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
 float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(-24.0))) || any(greaterThan(p, vec3(152.0)))) {
+        float worldY = params.camWorldPosAndTime.y + camRelPos.y;
+        return (worldY < 58.0) ? 0.0 : 0.40;
+    }
     ivec3 originMod = params.voxelOriginMod.xyz;
     for (int i = 1; i <= 8; ++i) {
         vec3 sp = p + sunDir * (float(i) * 3.0);
@@ -78,9 +82,21 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     return mix(vis, fallback, borderBlend);
 }
 
+shared vec3 sRayDir[8][8];
+
 void main() {
     ivec3 fCoord = ivec3(gl_GlobalInvocationID.xyz);
     ivec3 fSize = params.froxelSize.xyz;
+    uvec3 lid = gl_LocalInvocationID;
+    if (lid.z == 0u) {
+        vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
+        vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+        vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+        sRayDir[lid.y][lid.x] = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+    }
+    barrier();
+
     if (any(greaterThanEqual(fCoord, fSize))) {
         return;
     }
@@ -88,11 +104,7 @@ void main() {
     int frameCounter = params.froxelSize.w;
     float jitterZ = fract(52.9829189 * fract(dot(vec2(fCoord.xy) + vec2(float(frameCounter & 15) * 3.17, float(fCoord.z) * 1.91), vec2(0.06711056, 0.00583715))));
 
-    vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
-    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
-    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+    vec3 rayDir = sRayDir[lid.y][lid.x];
 
     float nearD = params.cameraDeltaAndNear.w;
     float farD = params.fogParams.x;

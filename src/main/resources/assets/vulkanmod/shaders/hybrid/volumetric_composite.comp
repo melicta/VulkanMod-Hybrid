@@ -128,12 +128,8 @@ void main() {
     float nearD = params.cameraDeltaAndNear.w;
     float farD = params.fogParams.x;
 
-    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
-    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
-
     vec3 hdr;
+    vec3 rayDir;
     float fogSliceW;
     float worldDist = 0.0;
     float extraDist = 0.0;
@@ -141,6 +137,10 @@ void main() {
     bool isUnderwater = (params.fogParams.w > 0.5);
 
     if (isSky) {
+        vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+        vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+        rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
         if (isUnderwater) {
             vec3 sunDir = normalize(params.sunDirAndElev.xyz);
             float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
@@ -169,6 +169,7 @@ void main() {
 
         vec3 camRelPos = reconstructCamRelPos(uv, depth);
         worldDist = length(camRelPos);
+        rayDir = camRelPos / max(worldDist, 1e-4);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
         extraDist = max(worldDist - farD, 0.0);
 
