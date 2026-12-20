@@ -264,10 +264,11 @@ public class BlockFogManager {
                 clearDoneBarrier(cmd, stack, this.meta, computeStage, computeAccess);
                 this.pendingClear = false;
             } else {
+                long computeRw = VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
                 transitionToGeneral(cmd, stack, this.volume,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, computeRw);
                 transitionToGeneral(cmd, stack, this.meta,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, computeRw);
             }
 
             this.uParamsDesc.setBuffer(paramsBuf);
@@ -280,8 +281,9 @@ public class BlockFogManager {
             this.uMetaDesc.setImage(this.meta);
             this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
 
+            // Compact 1/16 world-anchored dispatch over 64x32x32 2x2x4-cell blocks (65,536 threads).
             this.updatePipeline.dispatch(cmd, frameIndex,
-                    EXTENT_X / LOCAL_X, EXTENT_Y / LOCAL_Y, EXTENT_Z / LOCAL_Z);
+                    (EXTENT_X / 2) / LOCAL_X, (EXTENT_Y / 2) / LOCAL_Y, (EXTENT_Z / 4) / LOCAL_Z);
 
             transitionComputeWriteToShaderRead(cmd, stack, this.volume);
             transitionToGeneral(cmd, stack, this.halfFog,

@@ -83,7 +83,7 @@ const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
 const float EMA_ALPHA = 0.25;
 const float MAX_CELL_LUMINANCE = 6.0;
 const int MAX_CANDIDATES = 4;
-const int MAX_VIS_STEPS = 64;
+const int MAX_VIS_STEPS = 32;
 // A cell is refreshed every 16 frames; allow some slack before treating history as stale.
 const int MAX_HISTORY_AGE = 26;
 
@@ -148,6 +148,14 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
     return true;
 }
 
+vec3 safeInvDir(vec3 d) {
+    return 1.0 / vec3(
+        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
+        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
+        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
+    );
+}
+
 // Voxel DDA from a fog cell to the emitter, identical in spirit to the surface
 // lighting trace in direct_lighting.comp (brick skipping + sub-voxel AABB tests).
 vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
@@ -161,11 +169,13 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
     ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
 
     vec3 p = startCamRel + params.voxelCamOffset.xyz;
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
 
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
@@ -183,7 +193,10 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
             return transmittance;
         }
         ivec3 bCoord = vCoord >> 2;
-        uint brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
 
         if ((brickMask & 1u) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
@@ -247,7 +260,8 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
     }
 
     float bestScore[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    uint bestIdx[4] = uint[4](0u, 0u, 0u, 0u);
+    vec3 bestPosRel[4];
+    vec3 bestColor[4];
 
     for (uint i = 0u; i < count; ++i) {
         uint lightIdx = cells[cellBase + 1u + i];
@@ -273,15 +287,19 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
             continue;
         }
         bestScore[3] = score;
-        bestIdx[3] = lightIdx;
+        bestPosRel[3] = lPosCamRel;
+        bestColor[3] = l.colorAndPower.rgb;
         for (int k = 3; k > 0; --k) {
             if (bestScore[k] > bestScore[k - 1]) {
                 float ts = bestScore[k];
                 bestScore[k] = bestScore[k - 1];
                 bestScore[k - 1] = ts;
-                uint ti = bestIdx[k];
-                bestIdx[k] = bestIdx[k - 1];
-                bestIdx[k - 1] = ti;
+                vec3 tp = bestPosRel[k];
+                bestPosRel[k] = bestPosRel[k - 1];
+                bestPosRel[k - 1] = tp;
+                vec3 tc = bestColor[k];
+                bestColor[k] = bestColor[k - 1];
+                bestColor[k - 1] = tc;
             }
         }
     }
@@ -289,57 +307,49 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
     vec3 accum = vec3(0.0);
     for (int k = 0; k < MAX_CANDIDATES; ++k) {
         if (bestScore[k] <= 0.0) {
-            continue;
+            break;
         }
-        uint lightIdx = bestIdx[k];
-        vec4 fogData = fog[lightIdx];
-        float strength = fogData.x;
-        float radius = fogData.y;
-        if (strength <= 0.0 || radius <= 0.0) {
-            continue;
-        }
-        EmissiveLight l = lights[lightIdx];
-        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
-        vec3 toL = lPosCamRel - centerRel;
-        float distSq = dot(toL, toL);
-        float window = scatterWindow(distSq, radius);
-        if (window <= 0.0) {
-            continue;
-        }
-        vec3 vis = traceVoxelVisibility(centerRel, lPosCamRel);
+        vec3 vis = traceVoxelVisibility(centerRel, bestPosRel[k]);
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) {
             continue;
         }
-        // Same falloff as the surface block lighting (direct_lighting.comp), scaled by the
-        // block's per-emitter fog strength.
-        float atten = (l.colorAndPower.w * 0.25 * strength) / (distSq + 0.65) * window;
-        accum += l.colorAndPower.rgb * (atten * vis);
+        // bestScore[k] already equals (power * strength / (distSq + 0.65)) * window.
+        accum += bestColor[k] * ((bestScore[k] * 0.25) * vis);
     }
     return accum;
 }
 
 void main() {
-    ivec3 texel = ivec3(gl_GlobalInvocationID.xyz);
-    if (any(greaterThanEqual(texel, VOLUME_DIM))) {
+    // Compact 1/16 world-anchored dispatch: 64x32x32 blocks of 2x2x4 half-block cells = 65,536 threads
+    // (100% warp occupancy vs 6.25% previously; exact 16-frame bijection over every cell in the volume).
+    const ivec3 BLOCK_DIM = ivec3(64, 32, 32);
+    const ivec3 BLOCK_HALF = ivec3(32, 16, 16);
+    const ivec3 BLOCK_MASK = ivec3(63, 31, 31);
+
+    ivec3 bTexel = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(bTexel, BLOCK_DIM))) {
         return;
     }
 
     int frame = params.froxelSize.w;
     ivec3 camCell = params.blockFogCamCell.xyz;
-    ivec3 camMod = camCell & VOLUME_MASK;
-    // World cell this texel must represent for the current camera window. Candidates are
-    // texel + k*extent; pick the one nearest the camera so the window is exactly [-half, half).
-    ivec3 cellDelta = (texel - camMod) & VOLUME_MASK;
-    if (cellDelta.x >= VOLUME_HALF.x) cellDelta.x -= VOLUME_DIM.x;
-    if (cellDelta.y >= VOLUME_HALF.y) cellDelta.y -= VOLUME_DIM.y;
-    if (cellDelta.z >= VOLUME_HALF.z) cellDelta.z -= VOLUME_DIM.z;
-    ivec3 worldCell = camCell + cellDelta;
+    ivec3 camBlock = ivec3(camCell.x >> 1, camCell.y >> 1, camCell.z >> 2);
+    ivec3 camBlockMod = camBlock & BLOCK_MASK;
 
+    ivec3 blockDelta = (bTexel - camBlockMod) & BLOCK_MASK;
+    if (blockDelta.x >= BLOCK_HALF.x) blockDelta.x -= BLOCK_DIM.x;
+    if (blockDelta.y >= BLOCK_HALF.y) blockDelta.y -= BLOCK_DIM.y;
+    if (blockDelta.z >= BLOCK_HALF.z) blockDelta.z -= BLOCK_DIM.z;
+    ivec3 worldBlock = camBlock + blockDelta;
+
+    uint blockHash = cellHash(worldBlock);
+    uint slot = (blockHash + uint(frame)) & 15u;
+    ivec3 subCell = ivec3(int(slot & 1u), int((slot >> 1u) & 1u), int((slot >> 2u) & 3u));
+
+    ivec3 worldCell = ivec3(worldBlock.x * 2, worldBlock.y * 2, worldBlock.z * 4) + subCell;
+    ivec3 cellDelta = worldCell - camCell;
+    ivec3 texel = worldCell & VOLUME_MASK;
     uint h = cellHash(worldCell);
-    if (int(h & 15u) != (frame & 15)) {
-        // Not scheduled this frame: keep the stored value untouched.
-        return;
-    }
 
     vec3 frac2 = params.blockFogFrac.xyz;
     // Cell center relative to the camera (blocks), then one deterministic sub-cell sample
