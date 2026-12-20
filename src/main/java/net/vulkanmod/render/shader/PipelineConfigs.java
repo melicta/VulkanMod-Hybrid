@@ -52,6 +52,16 @@ public class PipelineConfigs {
                                                                  .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
                                                                  .build();
 
+    public static final PipelineConfig TERRAIN_GBUFFER_SOLID = PipelineConfig.builder()
+                                                                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain_gbuffer")
+                                                                 .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain_gbuffer_solid")
+                                                                 .addUB(TERRAIN_GBUFFER_UB0)
+                                                                 .addUB(TERRAIN_UB1)
+                                                                 .addUB(TERRAIN_UB2)
+                                                                 .setPushConstants(TERRAIN_PC)
+                                                                 .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                                                                 .build();
+
     public static final PipelineConfig TERRAIN = PipelineConfig.builder()
                                                         .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain/terrain")
                                                         .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain/terrain")

@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.interfaces.ExtendedRenderType;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 
 import java.util.EnumSet;
 import java.util.function.Function;
@@ -71,8 +72,14 @@ public enum TerrainRenderType {
         };
     }
 
+    public static boolean useCompactOpaqueLayer() {
+        // In hybrid path-tracer mode, keep SOLID separate from CUTOUT so solid terrain
+        // runs discard-free Early-Z in G-Buffer and depth-only fast-Z in ShadowMap.
+        return Initializer.CONFIG.uniqueOpaqueLayer && !HybridConfig.ENABLED;
+    }
+
     public static void updateMapping() {
-        if (Initializer.CONFIG.uniqueOpaqueLayer) {
+        if (useCompactOpaqueLayer()) {
             remapper = (renderType) -> switch (renderType) {
                 case SOLID, CUTOUT -> TerrainRenderType.CUTOUT;
                 case TRANSLUCENT, TRIPWIRE -> TerrainRenderType.TRANSLUCENT;

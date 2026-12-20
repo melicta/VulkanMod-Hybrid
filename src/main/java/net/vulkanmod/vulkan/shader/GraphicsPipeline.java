@@ -75,7 +75,12 @@ public class GraphicsPipeline extends Pipeline {
         try (MemoryStack stack = stackPush()) {
             ByteBuffer entryPoint = stack.UTF8("main");
 
-            VkPipelineShaderStageCreateInfo.Buffer shaderStages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
+            long activeFragModule = (state.targetSignature == 1 && this.mrtFragShaderModule != 0)
+                    ? this.mrtFragShaderModule
+                    : this.fragShaderModule;
+            int stageCount = activeFragModule != 0 ? 2 : 1;
+
+            VkPipelineShaderStageCreateInfo.Buffer shaderStages = VkPipelineShaderStageCreateInfo.calloc(stageCount, stack);
 
             VkPipelineShaderStageCreateInfo vertShaderStageInfo = shaderStages.get(0);
 
@@ -84,15 +89,14 @@ public class GraphicsPipeline extends Pipeline {
             vertShaderStageInfo.module(vertShaderModule);
             vertShaderStageInfo.pName(entryPoint);
 
-            VkPipelineShaderStageCreateInfo fragShaderStageInfo = shaderStages.get(1);
+            if (stageCount == 2) {
+                VkPipelineShaderStageCreateInfo fragShaderStageInfo = shaderStages.get(1);
 
-            fragShaderStageInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-            fragShaderStageInfo.stage(VK_SHADER_STAGE_FRAGMENT_BIT);
-            long activeFragModule = (state.targetSignature == 1 && this.mrtFragShaderModule != 0)
-                    ? this.mrtFragShaderModule
-                    : this.fragShaderModule;
-            fragShaderStageInfo.module(activeFragModule);
-            fragShaderStageInfo.pName(entryPoint);
+                fragShaderStageInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+                fragShaderStageInfo.stage(VK_SHADER_STAGE_FRAGMENT_BIT);
+                fragShaderStageInfo.module(activeFragModule);
+                fragShaderStageInfo.pName(entryPoint);
+            }
 
             // ===> VERTEX STAGE <===
 
@@ -281,18 +285,20 @@ public class GraphicsPipeline extends Pipeline {
                 vsSpirv = vertShaderSPIRV.bytecode();
             }
 
-            ByteBuffer fsSpirv;
+            ByteBuffer fsSpirv = null;
             if (builder.shadersSpirv.containsKey(SpirvCompiler.ShaderKind.FRAGMENT_SHADER)) {
                 fsSpirv = builder.shadersSpirv.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
             }
-            else  {
+            else if (builder.shadersSrc.containsKey(SpirvCompiler.ShaderKind.FRAGMENT_SHADER)) {
                 String fsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-                fragShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-                fsSpirv = fragShaderSPIRV.bytecode();
+                if (fsh != null) {
+                    fragShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+                    fsSpirv = fragShaderSPIRV.bytecode();
+                }
             }
 
             this.vertShaderModule = createShaderModule(vsSpirv);
-            this.fragShaderModule = createShaderModule(fsSpirv);
+            this.fragShaderModule = fsSpirv != null ? createShaderModule(fsSpirv) : 0;
             if (builder.mrtFragSpirv != null) {
                 this.mrtFragShaderModule = createShaderModule(builder.mrtFragSpirv);
             }
@@ -304,7 +310,10 @@ public class GraphicsPipeline extends Pipeline {
 
     public void cleanUp() {
         vkDestroyShaderModule(DeviceManager.vkDevice, vertShaderModule, null);
-        vkDestroyShaderModule(DeviceManager.vkDevice, fragShaderModule, null);
+        if (this.fragShaderModule != 0) {
+            vkDestroyShaderModule(DeviceManager.vkDevice, fragShaderModule, null);
+            this.fragShaderModule = 0;
+        }
         if (this.mrtFragShaderModule != 0) {
             vkDestroyShaderModule(DeviceManager.vkDevice, this.mrtFragShaderModule, null);
             this.mrtFragShaderModule = 0;

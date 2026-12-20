@@ -87,6 +87,7 @@ public class ShadowMap {
     private long shadowSampler;
     private long atlasCutoutSampler;
     private GraphicsPipeline shadowPipeline;
+    private GraphicsPipeline shadowSolidPipeline;
     private GraphicsPipeline coloredShadowPipeline;
     private IndirectBuffer[] indirectBuffers;
 
@@ -126,6 +127,25 @@ public class ShadowMap {
                 "shadow_terrain",
                 "hybrid",
                 config,
+                PipelineManager.getTerrainVertexFormat(),
+                new int[0],
+                DEPTH_FORMAT
+        );
+
+        // Depth-only opaque shadow pipeline (no fragment shader / no discard -> hardware fast-Z & Early-Z).
+        PipelineConfig solidConfig = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_terrain_solid")
+                .addUB(PipelineConfig.UB.builder(0, VK_SHADER_STAGE_VERTEX_BIT)
+                        .addUniform("mat4", "ShadowVP")
+                        .build())
+                .addUB(PipelineConfigs.TERRAIN_UB2)
+                .setPushConstants(PipelineConfigs.TERRAIN_PC)
+                .build();
+
+        this.shadowSolidPipeline = PipelineManager.createHybridPipeline(
+                "shadow_terrain_solid",
+                "hybrid",
+                solidConfig,
                 PipelineManager.getTerrainVertexFormat(),
                 new int[0],
                 DEPTH_FORMAT
@@ -521,23 +541,34 @@ public class ShadowMap {
             IndirectBuffer indirectBuffer = getIndirectBuffer(Renderer.getCurrentFrame());
             indirectBuffer.reset();
 
-            UBO sectionData = this.shadowPipeline.getUBO(2);
-            sectionData.setUseGlobalBuffer(false);
-
             long currentTimeMs = System.currentTimeMillis();
             float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
             int fadeTimeMs = (int) (fadeTime * 1000);
             float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
 
-            Set<TerrainRenderType> allowedRenderTypes = Initializer.CONFIG.uniqueOpaqueLayer
+            Set<TerrainRenderType> allowedRenderTypes = TerrainRenderType.useCompactOpaqueLayer()
                     ? TerrainRenderType.COMPACT_RENDER_TYPES
                     : TerrainRenderType.SEMI_COMPACT_RENDER_TYPES;
 
+            GraphicsPipeline activePipeline = null;
             for (TerrainRenderType renderType : allowedRenderTypes) {
                 if (renderType == TerrainRenderType.TRANSLUCENT || renderType == TerrainRenderType.TRIPWIRE) {
                     continue;
                 }
                 renderType.setCutoutUniform();
+
+                GraphicsPipeline targetPipeline = (renderType == TerrainRenderType.SOLID && this.shadowSolidPipeline != null)
+                        ? this.shadowSolidPipeline
+                        : this.shadowPipeline;
+                if (targetPipeline != activePipeline) {
+                    activePipeline = targetPipeline;
+                    renderer.bindGraphicsPipeline(activePipeline);
+                    if (activePipeline == this.shadowPipeline) {
+                        VTextureSelector.bindShaderTextures(activePipeline);
+                    }
+                }
+                UBO sectionData = activePipeline.getUBO(2);
+                sectionData.setUseGlobalBuffer(false);
 
                 for (int i = 0; i < this.activeAreaCount; i++) {
                     ChunkArea area = this.activeAreas[i];
@@ -552,19 +583,19 @@ public class ShadowMap {
                     }
 
                     drawBuffers.bindBuffers(
-                            cmd, this.shadowPipeline, renderType,
+                            cmd, activePipeline, renderType,
                             sectionData,
                             camX, camY, camZ,
                             currentTimeMs, fadeTimeMs, fadeTimeInv
                     );
-                    renderer.uploadAndBindUBOs(this.shadowPipeline);
+                    renderer.uploadAndBindUBOs(activePipeline);
                     drawBuffers.buildShadowBatchesIndirect(indirectBuffer, queue, renderType, maxAutoIndexCount);
                 }
             }
             indirectBuffer.submitUploads();
 
             VRenderSystem.setModelOffset(0.0f, 0.0f, 0.0f);
-            renderer.pushConstants(this.shadowPipeline);
+            renderer.pushConstants(activePipeline != null ? activePipeline : this.shadowPipeline);
             VRenderSystem.colorMask(true, true, true, true);
             VkGlFramebuffer.resetBoundFramebuffer();
         } finally {
@@ -751,6 +782,10 @@ public class ShadowMap {
         if (this.shadowPipeline != null) {
             this.shadowPipeline.cleanUp();
             this.shadowPipeline = null;
+        }
+        if (this.shadowSolidPipeline != null) {
+            this.shadowSolidPipeline.cleanUp();
+            this.shadowSolidPipeline = null;
         }
         if (this.coloredShadowPipeline != null) {
             this.coloredShadowPipeline.cleanUp();

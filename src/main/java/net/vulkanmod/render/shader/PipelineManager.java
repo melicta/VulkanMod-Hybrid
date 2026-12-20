@@ -20,7 +20,7 @@ public abstract class PipelineManager {
 
     static GraphicsPipeline
             terrainShader, terrainShaderEarlyZ,
-            terrainGbufferPipeline,
+            terrainGbufferPipeline, terrainGbufferSolidPipeline,
             fastBlitPipeline, cloudsPipeline;
 
     private static Function<TerrainRenderType, GraphicsPipeline> shaderGetter;
@@ -36,9 +36,14 @@ public abstract class PipelineManager {
     }
 
     public static void setDefaultTerrainShaderGetter() {
-        setShaderGetter(renderType -> (HybridConfig.ENABLED && Renderer.getInstance().isMrtBound())
-                ? terrainGbufferPipeline
-                : terrainShader);
+        setShaderGetter(renderType -> {
+            if (HybridConfig.ENABLED && Renderer.getInstance().isMrtBound()) {
+                return (renderType == TerrainRenderType.SOLID)
+                        ? terrainGbufferSolidPipeline
+                        : terrainGbufferPipeline;
+            }
+            return terrainShader;
+        });
     }
 
     private static void createBasicPipelines() {
@@ -47,6 +52,9 @@ public abstract class PipelineManager {
         if (HybridConfig.ENABLED) {
             terrainGbufferPipeline = createHybridPipeline(
                     "terrain_gbuffer", "hybrid", PipelineConfigs.TERRAIN_GBUFFER, terrainVertexFormat,
+                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
+            terrainGbufferSolidPipeline = createHybridPipeline(
+                    "terrain_gbuffer_solid", "hybrid", PipelineConfigs.TERRAIN_GBUFFER_SOLID, terrainVertexFormat,
                     MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
         }
         fastBlitPipeline = createPipeline("blit", "basic/blit", CustomVertexFormat.NONE);
@@ -77,9 +85,12 @@ public abstract class PipelineManager {
         pipelineBuilder.setShaderSrc(
                 SpirvCompiler.ShaderKind.VERTEX_SHADER,
                 ShaderLoadUtil.loadShader(path, "%s.vsh".formatted(config.shaderPaths.get(SpirvCompiler.ShaderKind.VERTEX_SHADER))));
-        pipelineBuilder.setShaderSrc(
-                SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
-                ShaderLoadUtil.loadShader(path, "%s.fsh".formatted(config.shaderPaths.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER))));
+        String fragPath = config.shaderPaths.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+        if (fragPath != null) {
+            pipelineBuilder.setShaderSrc(
+                    SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
+                    ShaderLoadUtil.loadShader(path, "%s.fsh".formatted(fragPath)));
+        }
 
         var pipeline = pipelineBuilder.createGraphicsPipeline();
         for (var buffer : pipeline.getBuffers()) {
