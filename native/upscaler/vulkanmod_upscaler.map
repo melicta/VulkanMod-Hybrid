@@ -1,0 +1,6 @@
+{
+    global:
+        Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_*;
+    local:
+        *;
+};

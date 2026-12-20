@@ -153,10 +153,20 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
     ffx::Context ctx = static_cast<ffx::Context>(context_);
     ffx::DispatchDescUpscale desc{};
     desc.commandList = params.commandBuffer;
+    bool isDepthFmt = (params.depthFormat == VK_FORMAT_D32_SFLOAT ||
+                       params.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                       params.depthFormat == VK_FORMAT_D24_UNORM_S8_UINT ||
+                       params.depthFormat == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+                       params.depthFormat == VK_FORMAT_D16_UNORM ||
+                       params.depthFormat == VK_FORMAT_D16_UNORM_S8_UINT);
+    uint32_t depthUsage = isDepthFmt
+            ? (FFX_API_RESOURCE_USAGE_DEPTHTARGET | FFX_API_RESOURCE_USAGE_READ_ONLY)
+            : FFX_API_RESOURCE_USAGE_READ_ONLY;
+
     desc.color = makeResource(params.colorImage, params.colorFormat, params.renderWidth, params.renderHeight,
                               FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
     desc.depth = makeResource(params.depthImage, params.depthFormat, params.renderWidth, params.renderHeight,
-                              FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
+                              FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ, depthUsage);
     desc.motionVectors = makeResource(params.mvImage, params.mvFormat, params.renderWidth, params.renderHeight,
                                       FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
     desc.output = makeResource(params.outImage, params.outFormat, params.displayWidth, params.displayHeight,

@@ -4,6 +4,9 @@ project(vulkanmod_upscaler LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 set(RADIANTE_EXTERN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../Radiante/native/extern"
     CACHE PATH "Path to external SDKs (read-only)")
@@ -115,6 +118,17 @@ add_library(vulkanmod_upscaler SHARED
 set_target_properties(vulkanmod_upscaler PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "vulkanmod_upscaler"
+)
+
+target_compile_options(vulkanmod_upscaler PRIVATE
+    -ffunction-sections
+    -fdata-sections
+)
+
+target_link_options(vulkanmod_upscaler PRIVATE
+    -Wl,--gc-sections
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map
+    -Wl,-s
 )
 
 target_include_directories(vulkanmod_upscaler PRIVATE

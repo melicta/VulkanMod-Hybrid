@@ -43,6 +43,8 @@ public:
     const std::string &providerInfo() const { return providerInfo_; }
 
 private:
+    void destroyOnCurrentStack();
+
     VkDevice device_ = VK_NULL_HANDLE;
     NVSDK_NGX_Parameter *ngxParams_ = nullptr;
     NVSDK_NGX_Handle *dlssHandle_ = nullptr;

@@ -281,7 +281,7 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         res = NVSDK_NGX_VULKAN_GetCapabilityParameters(&ngxParams_);
         if (NVSDK_NGX_FAILED(res) || ngxParams_ == nullptr) {
             std::cerr << "[DLSS] GetCapabilityParameters failed: " << toNarrow(GetNGXResultAsString(res)) << std::endl;
-            destroy();
+            destroyOnCurrentStack();
             return false;
         }
 
@@ -292,7 +292,7 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         if (!available || !featureInit) {
             std::cerr << "[DLSS] SuperSampling unavailable (available=" << available
                       << ", featureInit=" << featureInit << ")" << std::endl;
-            destroy();
+            destroyOnCurrentStack();
             return false;
         }
 
@@ -307,7 +307,7 @@ bool DlssBackend::init(const DlssInitConfig &config) {
 
         VkCommandPool tempPool = VK_NULL_HANDLE;
         if (vkCreateCommandPool(config.device, &poolInfo, nullptr, &tempPool) != VK_SUCCESS) {
-            destroy();
+            destroyOnCurrentStack();
             return false;
         }
 
@@ -320,14 +320,18 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         if (vkAllocateCommandBuffers(config.device, &allocInfo, &cmd) != VK_SUCCESS) {
             vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroy();
+            destroyOnCurrentStack();
             return false;
         }
 
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &beginInfo);
+        if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+            vkDestroyCommandPool(config.device, tempPool, nullptr);
+            destroyOnCurrentStack();
+            return false;
+        }
 
         NVSDK_NGX_DLSS_Create_Params createParams{};
         createParams.Feature.InWidth = config.renderWidth;
@@ -355,25 +359,40 @@ bool DlssBackend::init(const DlssInitConfig &config) {
                       << std::endl;
             vkEndCommandBuffer(cmd);
             vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroy();
+            destroyOnCurrentStack();
             return false;
         }
 
-        vkEndCommandBuffer(cmd);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            vkDestroyCommandPool(config.device, tempPool, nullptr);
+            destroyOnCurrentStack();
+            return false;
+        }
 
         VkFenceCreateInfo fenceInfo{};
         fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkFence fence = VK_NULL_HANDLE;
-        vkCreateFence(config.device, &fenceInfo, nullptr, &fence);
+        if (vkCreateFence(config.device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+            vkDestroyCommandPool(config.device, tempPool, nullptr);
+            destroyOnCurrentStack();
+            return false;
+        }
 
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &cmd;
-        vkQueueSubmit(config.graphicsQueue, 1, &submitInfo, fence);
-        vkWaitForFences(config.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        VkResult submitRes = vkQueueSubmit(config.graphicsQueue, 1, &submitInfo, fence);
+        if (submitRes == VK_SUCCESS) {
+            vkWaitForFences(config.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
         vkDestroyFence(config.device, fence, nullptr);
         vkDestroyCommandPool(config.device, tempPool, nullptr);
+        if (submitRes != VK_SUCCESS) {
+            std::cerr << "[DLSS] vkQueueSubmit failed during init: " << submitRes << std::endl;
+            destroyOnCurrentStack();
+            return false;
+        }
 
         std::ostringstream oss;
         oss << "NGX DLSS SR (preset=" << presetName << ", code=" << presetCode << ")";
@@ -425,7 +444,7 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     return true;
 }
 
-void DlssBackend::destroy() {
+void DlssBackend::destroyOnCurrentStack() {
     if (dlssHandle_ != nullptr) {
         NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
         dlssHandle_ = nullptr;
@@ -438,6 +457,16 @@ void DlssBackend::destroy() {
         NVSDK_NGX_VULKAN_Shutdown1(device_);
         device_ = VK_NULL_HANDLE;
     }
+}
+
+void DlssBackend::destroy() {
+    if (dlssHandle_ == nullptr && ngxParams_ == nullptr && device_ == VK_NULL_HANDLE) {
+        return;
+    }
+    runOnLargeStack([this]() -> int {
+        destroyOnCurrentStack();
+        return 0;
+    });
 }
 
 } // namespace vkmod::upscaler
