@@ -138,16 +138,18 @@ public class UpscalerManager {
                 .setClamp(true)
                 .createVulkanImage();
 
-        this.ldrDisplay = VulkanImage.builder(this.displayWidth, this.displayHeight)
-                .setName("Hybrid LdrDisplay")
-                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
-                        | VK_IMAGE_USAGE_STORAGE_BIT
-                        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
+        if (HybridConfig.DEBUG_VIEW != HybridConfig.DebugView.LIT) {
+            this.ldrDisplay = VulkanImage.builder(this.displayWidth, this.displayHeight)
+                    .setName("Hybrid LdrDisplay")
+                    .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                            | VK_IMAGE_USAGE_STORAGE_BIT
+                            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                            | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .setLinearFiltering(true)
+                    .setClamp(true)
+                    .createVulkanImage();
+        }
 
         int bw0 = Math.max(1, this.renderWidth / 2);
         int bh0 = Math.max(1, this.renderHeight / 2);
@@ -488,13 +490,13 @@ public class UpscalerManager {
                 this.fallbackPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
             }
 
-            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for tonemap.comp
+            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for exposure & tonemap
             this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
             transitionToLayout(
                     stack, cmd, this.upscaledHdr,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
                     VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                     VK_ACCESS_2_SHADER_READ_BIT_KHR,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             );
@@ -513,6 +515,10 @@ public class UpscalerManager {
     }
 
     public void tonemap(VkCommandBuffer cmd, int frameIndex, VulkanImage hdrColor, float sunElevation, boolean cameraCut) {
+        tonemap(cmd, frameIndex, hdrColor, sunElevation, cameraCut, this.ldrDisplay != null);
+    }
+
+    public void tonemap(VkCommandBuffer cmd, int frameIndex, VulkanImage hdrColor, float sunElevation, boolean cameraCut, boolean writeLdrDisplay) {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
                 || this.exposureStateBuffer == null || hdrColor == null) {
             return;
@@ -542,7 +548,7 @@ public class UpscalerManager {
                 bufBarrier.sType$Default();
                 bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
                 bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+                bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
                 bufBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
                 bufBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
                 bufBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
@@ -556,27 +562,29 @@ public class UpscalerManager {
                 vkCmdPipelineBarrier2KHR(cmd, depInfo);
             }
 
-            transitionToLayout(
-                    stack, cmd, this.ldrDisplay,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                    VK_IMAGE_LAYOUT_GENERAL
-            );
-            this.tParamsDesc.setBuffer(paramsBuf);
-            this.tInHdrDesc.setImage(this.upscaledHdr);
-            this.tOutLdrDesc.setImage(this.ldrDisplay);
-            this.tExposureDesc.setBuffer(this.exposureStateBuffer);
-            this.tInBloomDesc.setImage(this.bloomUp0);
-            int gx = (this.displayWidth + 7) / 8;
-            int gy = (this.displayHeight + 7) / 8;
-            this.tonemapPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            if (writeLdrDisplay && this.ldrDisplay != null) {
+                transitionToLayout(
+                        stack, cmd, this.ldrDisplay,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_IMAGE_LAYOUT_GENERAL
+                );
+                this.tParamsDesc.setBuffer(paramsBuf);
+                this.tInHdrDesc.setImage(this.upscaledHdr);
+                this.tOutLdrDesc.setImage(this.ldrDisplay);
+                this.tExposureDesc.setBuffer(this.exposureStateBuffer);
+                this.tInBloomDesc.setImage(this.bloomUp0);
+                int gx = (this.displayWidth + 7) / 8;
+                int gy = (this.displayHeight + 7) / 8;
+                this.tonemapPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
-            transitionToLayout(
-                    stack, cmd, this.ldrDisplay,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            );
+                transitionToLayout(
+                        stack, cmd, this.ldrDisplay,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                );
+            }
         }
     }
 
@@ -610,7 +618,8 @@ public class UpscalerManager {
     ) {
         transitionToLayout(
                 stack, cmd, dst,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                 VK_IMAGE_LAYOUT_GENERAL
         );
@@ -621,7 +630,8 @@ public class UpscalerManager {
         transitionToLayout(
                 stack, cmd, dst,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         );
     }
@@ -696,6 +706,20 @@ public class UpscalerManager {
 
     public VulkanImage getUpscaledHdr() {
         return this.upscaledHdr;
+    }
+
+    public VulkanImage getBloomUp0() {
+        return this.bloomUp0;
+    }
+
+    public StorageBuffer getParamsBuffer(int frameIndex) {
+        return (this.paramsBuffers != null && frameIndex >= 0 && frameIndex < this.paramsBuffers.length)
+                ? this.paramsBuffers[frameIndex]
+                : null;
+    }
+
+    public StorageBuffer getExposureStateBuffer() {
+        return this.exposureStateBuffer;
     }
 
     public VulkanImage getLdrDisplay() {

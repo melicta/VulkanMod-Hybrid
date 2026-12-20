@@ -88,6 +88,9 @@ public class HybridWorldRenderer {
     private UpscalerManager upscalerManager;
     private GraphicsPipeline debugCompositePipeline;
     private StorageBufferDescriptor debugLightGridDesc;
+    private GraphicsPipeline tonemapPresentPipeline;
+    private StorageBufferDescriptor presentParamsDesc;
+    private StorageBufferDescriptor presentExposureDesc;
 
     private int displayWidth;
     private int displayHeight;
@@ -223,6 +226,27 @@ public class HybridWorldRenderer {
                 new int[]{mainFb.getFormat()},
                 mainFb.getDepthFormat(),
                 this.debugLightGridDesc
+        );
+
+        // Lean 4-binding SwapChain tonemap pass for normal LIT mode: eliminates ldrDisplay (-18.9 MiB)
+        // and full-res write+readback bandwidth (-37.8 MiB/frame @ 3440x1440).
+        PipelineConfig presentConfig = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "gbuffer_debug")
+                .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "tonemap_present")
+                .addImageDescriptor(1, "sampler2D", "InUpscaledHdr", 0)
+                .addImageDescriptor(2, "sampler2D", "InBloom", 1)
+                .build();
+        this.presentParamsDesc = new StorageBufferDescriptor(0, "TonemapParams", VK_SHADER_STAGE_FRAGMENT_BIT);
+        this.presentExposureDesc = new StorageBufferDescriptor(3, "ExposureState", VK_SHADER_STAGE_FRAGMENT_BIT);
+        this.tonemapPresentPipeline = PipelineManager.createHybridPipeline(
+                "tonemap_present",
+                "hybrid",
+                presentConfig,
+                CustomVertexFormat.NONE,
+                new int[]{mainFb.getFormat()},
+                mainFb.getDepthFormat(),
+                this.presentParamsDesc,
+                this.presentExposureDesc
         );
     }
 
@@ -568,7 +592,10 @@ public class HybridWorldRenderer {
     }
 
     private void drawDebugComposite(Renderer renderer, VkCommandBuffer cmd) {
-        if (this.debugCompositePipeline == null) {
+        boolean useDirectTonemap = (HybridConfig.DEBUG_VIEW == HybridConfig.DebugView.LIT
+                && this.tonemapPresentPipeline != null
+                && this.upscalerManager != null);
+        if (!useDirectTonemap && this.debugCompositePipeline == null) {
             return;
         }
 
@@ -580,26 +607,37 @@ public class HybridWorldRenderer {
         VRenderSystem.setPrimitiveTopologyGL(GL11.GL_TRIANGLES);
         VRenderSystem.setPolygonModeGL(GL11.GL_FILL);
 
-        renderer.bindGraphicsPipeline(this.debugCompositePipeline);
+        if (useDirectTonemap) {
+            int currentFrame = Renderer.getCurrentFrame();
+            renderer.bindGraphicsPipeline(this.tonemapPresentPipeline);
+            this.presentParamsDesc.setBuffer(this.upscalerManager.getParamsBuffer(currentFrame));
+            this.presentExposureDesc.setBuffer(this.upscalerManager.getExposureStateBuffer());
+            VTextureSelector.bindTexture(0, this.upscalerManager.getUpscaledHdr());
+            VTextureSelector.bindTexture(1, this.upscalerManager.getBloomUp0());
+            renderer.uploadAndBindUBOs(this.tonemapPresentPipeline);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        } else {
+            renderer.bindGraphicsPipeline(this.debugCompositePipeline);
 
-        VTextureSelector.bindTexture(0, this.mrtGbuffer.getAlbedo());
-        VTextureSelector.bindTexture(1, this.mrtGbuffer.getNormalMat());
-        VTextureSelector.bindTexture(2, this.mrtGbuffer.getMotion());
-        VTextureSelector.bindTexture(3, this.mrtGbuffer.getEmissive());
-        VTextureSelector.bindTexture(4, this.shadowMap.getDepthImage());
-        VTextureSelector.bindTexture(5, this.voxelWorldManager.getVoxelOccupancy());
-        VTextureSelector.bindTexture(6, this.voxelWorldManager.getVoxelAlbedoEmit());
-        VTextureSelector.bindTexture(7, this.voxelWorldManager.getVoxelSupermask());
-        VTextureSelector.bindTexture(8, this.mrtGbuffer.getDepth());
-        VTextureSelector.bindTexture(9, this.svgfDenoiserManager.getDenoisedIrradiance());
-        VTextureSelector.bindTexture(10, this.giManager.getGiPrefilteredHalf());
-        VTextureSelector.bindTexture(11, this.directLightManager.getSunIrradiance());
-        VTextureSelector.bindTexture(12, this.volumetricManager.getHdrColor());
-        VTextureSelector.bindTexture(13, this.upscalerManager.getLdrDisplay());
-        this.debugLightGridDesc.setBuffer(this.lightGridManager.getLightGridBuffer());
+            VTextureSelector.bindTexture(0, this.mrtGbuffer.getAlbedo());
+            VTextureSelector.bindTexture(1, this.mrtGbuffer.getNormalMat());
+            VTextureSelector.bindTexture(2, this.mrtGbuffer.getMotion());
+            VTextureSelector.bindTexture(3, this.mrtGbuffer.getEmissive());
+            VTextureSelector.bindTexture(4, this.shadowMap.getDepthImage());
+            VTextureSelector.bindTexture(5, this.voxelWorldManager.getVoxelOccupancy());
+            VTextureSelector.bindTexture(6, this.voxelWorldManager.getVoxelAlbedoEmit());
+            VTextureSelector.bindTexture(7, this.voxelWorldManager.getVoxelSupermask());
+            VTextureSelector.bindTexture(8, this.mrtGbuffer.getDepth());
+            VTextureSelector.bindTexture(9, this.svgfDenoiserManager.getDenoisedIrradiance());
+            VTextureSelector.bindTexture(10, this.giManager.getGiPrefilteredHalf());
+            VTextureSelector.bindTexture(11, this.directLightManager.getSunIrradiance());
+            VTextureSelector.bindTexture(12, this.volumetricManager.getHdrColor());
+            VTextureSelector.bindTexture(13, this.upscalerManager.getLdrDisplay());
+            this.debugLightGridDesc.setBuffer(this.lightGridManager.getLightGridBuffer());
 
-        renderer.uploadAndBindUBOs(this.debugCompositePipeline);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+            renderer.uploadAndBindUBOs(this.debugCompositePipeline);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
 
         VRenderSystem.enableCull();
         GlStateManager._enableDepthTest();
@@ -801,6 +839,10 @@ public class HybridWorldRenderer {
         if (this.debugCompositePipeline != null) {
             this.debugCompositePipeline.cleanUp();
             this.debugCompositePipeline = null;
+        }
+        if (this.tonemapPresentPipeline != null) {
+            this.tonemapPresentPipeline.cleanUp();
+            this.tonemapPresentPipeline = null;
         }
         if (this.upscalerManager != null) {
             this.upscalerManager.cleanUp();
