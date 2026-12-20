@@ -94,8 +94,8 @@ public class DirectLightManager {
     }
 
     private void createImages() {
-        this.blockIrradiance = createComputeTarget("Hybrid BlockIrradiance", VK_FORMAT_R16G16B16A16_SFLOAT);
-        this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.blockIrradiance = createComputeTarget("Hybrid BlockIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
         this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
         this.normalHistory[0] = createComputeTarget("Hybrid NormalHistory_0", VK_FORMAT_R16G16B16A16_SFLOAT);

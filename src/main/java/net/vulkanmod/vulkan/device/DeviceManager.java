@@ -204,6 +204,9 @@ public abstract class DeviceManager {
                 if (device.availableFeatures.features().shaderStorageImageWriteWithoutFormat()) {
                     deviceFeatures.features().shaderStorageImageWriteWithoutFormat(true);
                 }
+                if (device.availableFeatures.features().shaderStorageImageExtendedFormats()) {
+                    deviceFeatures.features().shaderStorageImageExtendedFormats(true);
+                }
                 if (device.availableFeatures.features().shaderInt16()) {
                     deviceFeatures.features().shaderInt16(true);
                 }
