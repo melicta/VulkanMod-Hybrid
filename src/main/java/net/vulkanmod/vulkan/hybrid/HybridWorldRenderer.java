@@ -487,6 +487,7 @@ public class HybridWorldRenderer {
                     this.directLightManager,
                     this.giManager,
                     this.svgfDenoiserManager,
+                    this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null,
                     this.invCurrMVP,
                     this.prevUnjitteredVP,
                     this.cameraDelta,

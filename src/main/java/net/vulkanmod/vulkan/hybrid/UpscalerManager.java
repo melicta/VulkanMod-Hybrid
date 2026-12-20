@@ -117,15 +117,15 @@ public class UpscalerManager {
     }
 
     private void createTargets() {
-        if (HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE) {
-            this.depthR32f = VulkanImage.builder(this.renderWidth, this.renderHeight)
-                    .setName("Hybrid UpscalerDepthR32f")
-                    .setFormat(VK_FORMAT_R32_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(false)
-                    .setClamp(true)
-                    .createVulkanImage();
-        }
+        int depthW = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE ? this.renderWidth : 1;
+        int depthH = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE ? this.renderHeight : 1;
+        this.depthR32f = VulkanImage.builder(depthW, depthH)
+                .setName("Hybrid UpscalerDepthR32f")
+                .setFormat(VK_FORMAT_R32_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
 
         this.upscaledHdr = VulkanImage.builder(this.displayWidth, this.displayHeight)
                 .setName("Hybrid UpscaledHdr")
@@ -433,25 +433,9 @@ public class UpscalerManager {
                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
                 VulkanImage depthInput = gbuffer.getDepth();
-                if (!isDlss && this.depthCopyPipeline != null && this.depthR32f != null) {
-                    ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    transitionToLayout(
-                            stack, cmd, this.depthR32f,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                            VK_IMAGE_LAYOUT_GENERAL
-                    );
-                    this.dParamsDesc.setBuffer(paramsBuf);
-                    this.dInDepthDesc.setImage(gbuffer.getDepth());
-                    this.dOutDepthDesc.setImage(this.depthR32f);
-                    this.depthCopyPipeline.dispatch(
-                            cmd, frameIndex, (this.renderWidth + 7) / 8, (this.renderHeight + 7) / 8, 1);
-                    transitionToLayout(
-                            stack, cmd, this.depthR32f,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    );
+                if (!isDlss && this.depthR32f != null && this.depthR32f.width == this.renderWidth && this.depthR32f.height == this.renderHeight) {
+                    // depthR32f was already written and transitioned to SHADER_READ_ONLY_OPTIMAL by volumetric_composite.comp
+                    ensureComputeReadLayout(stack, cmd, this.depthR32f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     depthInput = this.depthR32f;
                 } else {
                     ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), inputLayout);
@@ -704,6 +688,10 @@ public class UpscalerManager {
             srcAccess = 0L;
         }
         img.transitionLayout2(stack, cmd, srcStage, srcAccess, dstStage, dstAccess, old, newLayout);
+    }
+
+    public VulkanImage getDepthR32f() {
+        return this.depthR32f;
     }
 
     public VulkanImage getUpscaledHdr() {
