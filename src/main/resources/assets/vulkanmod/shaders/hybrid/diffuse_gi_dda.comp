@@ -96,7 +96,7 @@ float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal, float skyLight) {
     if (mapDepth >= 0.9999 && skyLight < 0.15) {
         return smoothstep(0.05, 0.45, skyLight);
     }
-    return ((ndc.z - 0.00075) <= mapDepth) ? 1.0 : 0.0;
+    return ((ndc.z - 0.00045) <= mapDepth) ? 1.0 : 0.0;
 }
 
 vec3 bounceReflectance(vec3 albedo) {
@@ -309,11 +309,30 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
     vec3 horizon = mix(vec3(0.025, 0.04, 0.09), vec3(0.45, 0.58, 0.78), dayFactor);
     vec3 zenith = mix(vec3(0.012, 0.02, 0.06), vec3(0.24, 0.42, 0.74), dayFactor);
     vec3 sky = mix(horizon, zenith, clamp(rayDir.y * 0.8 + 0.2, 0.0, 1.0));
-    bool exitedTopOrOpenSky = (p.y >= 127.5) || (exitedBox && rayDir.y > 0.08);
-    if (exitedTopOrOpenSky) {
+    vec3 caveFloor = vec3(0.006, 0.008, 0.012);
+
+    if (skyLight >= 0.85) {
         return sky;
     }
-    vec3 caveFloor = vec3(0.006, 0.008, 0.012);
+
+    // Verify rays exiting the 128^3 voxel box against the shadow map so cave rays exiting the
+    // sides (or distant cave walls near/past the 64m voxel boundary) never leak daytime sky.
+    bool exitedTopOrOpenSky = (p.y >= 127.5) || (exitedBox && rayDir.y > 0.08);
+    if (exitedTopOrOpenSky) {
+        vec3 endCamRel = p - params.voxelCamOffset.xyz;
+        vec4 sc = params.shadowVP * vec4(endCamRel, 1.0);
+        vec3 ndc = sc.xyz / sc.w;
+        vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        bool inShadow = all(greaterThanEqual(suv, vec2(0.0)))
+                && all(lessThanEqual(suv, vec2(1.0)))
+                && ndc.z >= 0.0 && ndc.z <= 1.0;
+        if (inShadow) {
+            float mapDepth = texture(shadowMap, suv).r;
+            if (mapDepth < 0.9999 && ndc.z <= mapDepth + 0.002) {
+                return sky;
+            }
+        }
+    }
     return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
 }
 

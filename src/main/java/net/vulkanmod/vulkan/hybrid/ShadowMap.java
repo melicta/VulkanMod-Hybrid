@@ -107,7 +107,7 @@ public class ShadowMap {
                 .setClamp(true)
                 .createVulkanImage();
 
-        this.shadowSampler = SamplerManager.getSampler(true, false, 0, false, 0);
+        this.shadowSampler = SamplerManager.getSampler(false, false, 0, false, 0);
         this.atlasCutoutSampler = SamplerManager.getSampler(false, false, 0, false, 0);
         this.depthImage.setSampler(this.shadowSampler);
 
@@ -338,11 +338,25 @@ public class ShadowMap {
     }
 
     private void gatherVisibleSections(SectionGrid sectionGrid, double camX, double camY, double camZ) {
-        int secRadius = (int) Math.ceil(DISTANCE / 16.0f) + 1;
-        int maxRadius = Math.min(secRadius, (sectionGrid.getGridWidth() - 1) >> 1);
+        int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
         int camSecX = Mth.floor(camX) >> 4;
         int camSecZ = Mth.floor(camZ) >> 4;
         int gridHeight = sectionGrid.getGridHeight();
+
+        // Compute world-space XZ bounds of the orthographic shadow frustum
+        // ([-DISTANCE, +DISTANCE]^2 x [-SHADOW_Z_RANGE, +SHADOW_Z_RANGE] in shadowView space)
+        // so low-angle sun occluders (hills/mountains >112m toward +sunDirection) are never missed.
+        final float vm00 = this.shadowView.m00(), vm01 = this.shadowView.m01(), vm02 = this.shadowView.m02();
+        final float vm20 = this.shadowView.m20(), vm21 = this.shadowView.m21(), vm22 = this.shadowView.m22();
+        final float halfSpanX = DISTANCE * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f;
+        final float halfSpanZ = DISTANCE * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f;
+        final float zSpanX = SHADOW_Z_RANGE * Math.abs(vm02);
+        final float zSpanZ = SHADOW_Z_RANGE * Math.abs(vm22);
+
+        int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - halfSpanX - zSpanX) >> 4);
+        int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + halfSpanX + zSpanX) >> 4);
+        int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - halfSpanZ - zSpanZ) >> 4);
+        int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + halfSpanZ + zSpanZ) >> 4);
 
         // Precompute shadowVP rows and section half-extents (8 blocks) for exact ortho frustum culling.
         final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
@@ -355,11 +369,12 @@ public class ShadowMap {
         this.activeAreaCount = 0;
 
         this.hasColoredGlassInRange = false;
-        for (int sx = camSecX - maxRadius; sx <= camSecX + maxRadius; sx++) {
-            for (int sz = camSecZ - maxRadius; sz <= camSecZ + maxRadius; sz++) {
+        for (int sx = minSecX; sx <= maxSecX; sx++) {
+            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
                 for (int sy = 0; sy < gridHeight; sy++) {
                     RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
-                    if (section == null || section.isCompletelyEmpty()) {
+                    if (section == null || section.isCompletelyEmpty()
+                            || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz) {
                         continue;
                     }
 

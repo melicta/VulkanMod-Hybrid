@@ -70,7 +70,10 @@ float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal) {
         return 0.0;
     }
     float mapDepth = texture(shadowMap, suv).r;
-    return ((ndc.z - 0.00075) <= mapDepth) ? 1.0 : 0.0;
+    if (mapDepth >= 0.9999) {
+        return 0.0;
+    }
+    return ((ndc.z - 0.00045) <= mapDepth) ? 1.0 : 0.0;
 }
 
 vec3 bounceReflectance(vec3 albedo) {
@@ -285,9 +288,11 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
     vec3 p = startWin + rayDir * 0.55;
     vec3 hitNormal = -rayDir;
     vec3 rayTint = vec3(1.0);
+    bool exitedBox = false;
 
     for (int stepIdx = 0; stepIdx < 24; ++stepIdx) {
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            exitedBox = true;
             break;
         }
 
@@ -373,9 +378,33 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
         p += rayDir * (max(dt, 0.001) + 1e-3);
     }
 
+    // Downward or horizontal rays that run out of steps inside a large cave must never inject sky.
+    const vec3 caveDark = vec3(0.004, 0.005, 0.008);
+    if (rayDir.y <= 0.02) {
+        return caveDark * rayTint;
+    }
+
     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
     vec3 skyBounce = mix(vec3(0.025, 0.04, 0.09), vec3(0.28, 0.40, 0.62), dayFactor);
-    return skyBounce * rayTint;
+    if (p.y >= 127.5) {
+        return skyBounce * rayTint;
+    }
+
+    // For non-top misses, confirm the ray endpoint is above terrain in ShadowMap (not under a cave roof).
+    if (exitedBox && rayDir.y > 0.08) {
+        vec3 endCamRel = p - params.voxelCamOffset.xyz;
+        vec4 sc = params.shadowVP * vec4(endCamRel, 1.0);
+        vec3 ndc = sc.xyz / sc.w;
+        vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (all(greaterThanEqual(suv, vec2(0.0))) && all(lessThanEqual(suv, vec2(1.0)))
+                && ndc.z >= 0.0 && ndc.z <= 1.0) {
+            float mapDepth = texture(shadowMap, suv).r;
+            if (mapDepth < 0.9999 && ndc.z <= mapDepth + 0.002) {
+                return skyBounce * rayTint;
+            }
+        }
+    }
+    return caveDark * rayTint;
 }
 
 void main() {

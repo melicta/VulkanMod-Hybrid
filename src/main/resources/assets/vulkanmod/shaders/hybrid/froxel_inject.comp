@@ -43,8 +43,9 @@ float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
         return (worldY < 58.0) ? 0.0 : 0.40;
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
-    for (int i = 1; i <= 8; ++i) {
-        vec3 sp = p + sunDir * (float(i) * 3.0);
+    const float STEP_DISTS[8] = float[](1.0, 2.0, 3.5, 5.5, 8.5, 12.5, 18.0, 25.0);
+    for (int i = 0; i < 8; ++i) {
+        vec3 sp = p + sunDir * STEP_DISTS[i];
         if (any(lessThan(sp, vec3(0.0))) || any(greaterThanEqual(sp, vec3(128.0)))) {
             break;
         }
@@ -74,7 +75,10 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMap, suv).r;
-    float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
+    if (mapZ >= 0.9999) {
+        return evalVoxelSunFallback(camRelPos, sunDir);
+    }
+    float vis = ((ndc.z - 0.0005) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
     float zFade = smoothstep(0.86, 1.0, ndc.z);
     float borderBlend = max(xyFade, zFade);

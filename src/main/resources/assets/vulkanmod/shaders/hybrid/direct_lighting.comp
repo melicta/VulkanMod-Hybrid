@@ -99,7 +99,7 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
 
     int res = max(params.renderSize.z, 1);
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float bias = max(0.00045 * (1.0 - ndotl), 0.00012);
+    float bias = max(0.00036 * (1.0 - ndotl), 0.00010);
     float refZ = ndc.z - bias;
 
     // Smooth deterministic 5x5 Tent PCF over 4096x4096 NEAREST depth texels (25 taps vs 50):
@@ -272,6 +272,58 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     return transmittance;
 }
 
+// Watertight voxel shadow check invoked ONLY for deep-cave pixels (skyLight==0) that still
+// passed ShadowMap PCF, eliminating grazing-angle thin-corner/bias/unloaded-roof leaks while
+// preserving real diagonal sunbeams through open cavern skylights.
+bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
+    ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));
+    vec3 p = startCamRel + N * 0.05 + sunDir * 0.04 + params.voxelCamOffset.xyz;
+    vec3 invDir = safeInvDir(sunDir);
+    vec3 dirStep = vec3(greaterThanEqual(sunDir, vec3(0.0)));
+
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
+
+    for (int iter = 0; iter < 48; ++iter) {
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            return false;
+        }
+        ivec3 vCoord = ivec3(floor(p));
+        ivec3 bCoord = vCoord >> 2;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
+        if ((brickMask & 1u) == 0u) {
+            vec3 tMax = ((vec3(bCoord) + dirStep) * 4.0 - p) * invDir;
+            float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+            p += sunDir * dt;
+            continue;
+        }
+        if (vCoord != startVoxel) {
+            ivec3 texCoord = (vCoord + originMod) & 127;
+            uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+            if (occ != 0u) {
+                uint vtype = occ >> 28u;
+                if (vtype == 5u) {
+                    float subT;
+                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT)) {
+                        return true;
+                    }
+                } else if (vtype != 2u && vtype != 3u && vtype != 6u && vtype != 7u) {
+                    return true;
+                }
+            }
+        }
+        vec3 tMax = (vec3(vCoord) + dirStep - p) * invDir;
+        float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
+        p += sunDir * dt;
+    }
+    return false;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = params.renderSize.xy;
@@ -403,6 +455,9 @@ void main() {
     if (sunTerm > 0.0 && params.sunColorAndIntensity.w > 0.001) {
         vec3 sunColorTint;
         sunVis = sampleShadowTent4x4(camRelPos, N, sunDir, skyLight, sunColorTint);
+        if (skyLight <= 0.01 && sunVis > 0.001 && isSunBlockedInVoxels(camRelPos, N, sunDir)) {
+            sunVis = 0.0;
+        }
         sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
     }
 

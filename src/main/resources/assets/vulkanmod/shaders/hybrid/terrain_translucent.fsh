@@ -57,15 +57,19 @@ vec3 reconstructCamRel(vec2 uv, float depth) {
 
 float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) {
     colorTint = vec3(1.0);
+    float fallback = (skyLight <= 0.01) ? 0.0 : smoothstep(0.08, 0.65, skyLight);
     vec4 sc = ShadowVP * vec4(posCamRel + N * 0.05, 1.0);
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return smoothstep(0.08, 0.65, skyLight);
+        return fallback;
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(ShadowMap, suv).r;
-    float vis = ((ndc.z - 0.0005) <= mapZ) ? 1.0 : 0.0;
+    if (mapZ >= 0.9999 && skyLight < 0.15) {
+        return smoothstep(0.05, 0.45, skyLight);
+    }
+    float vis = ((ndc.z - 0.00045) <= mapZ) ? 1.0 : 0.0;
     if (TranslucentRenderSize4.z > 0.5 && vis > 0.01) {
         colorTint = texture(ColoredShadowMap, suv).rgb;
     }
