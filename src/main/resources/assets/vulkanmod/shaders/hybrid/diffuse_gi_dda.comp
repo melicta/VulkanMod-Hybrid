@@ -93,10 +93,10 @@ float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal, float skyLight) {
         return smoothstep(0.15, 0.70, skyLight);
     }
     float mapDepth = texture(shadowMap, suv).r;
-    if (mapDepth >= 0.9999 && skyLight < 0.15) {
+    if (mapDepth >= 0.99999 && skyLight < 0.15) {
         return smoothstep(0.05, 0.45, skyLight);
     }
-    return ((ndc.z - 0.00045) <= mapDepth) ? 1.0 : 0.0;
+    return ((ndc.z - 0.00065) <= mapDepth) ? 1.0 : 0.0;
 }
 
 vec3 bounceReflectance(vec3 albedo) {
@@ -328,7 +328,7 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
                 && ndc.z >= 0.0 && ndc.z <= 1.0;
         if (inShadow) {
             float mapDepth = texture(shadowMap, suv).r;
-            if (mapDepth < 0.9999 && ndc.z <= mapDepth + 0.002) {
+            if (mapDepth < 0.99999 && ndc.z <= mapDepth + 0.003) {
                 return sky;
             }
         }

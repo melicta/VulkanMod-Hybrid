@@ -60,10 +60,13 @@ public class ShadowMap {
     public static final int RESOLUTION = HybridConfig.SHADOW_RESOLUTION;
     public static final int COLORED_RESOLUTION = 1024;
     public static final float DISTANCE = HybridConfig.SHADOW_DISTANCE;
-    public static final int DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
+    public static final int DEPTH_FORMAT = VK_FORMAT_D16_UNORM;
     public static final int COLORED_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 
-    private static final float SHADOW_Z_RANGE = 256.0f;
+    // Asymmetric light-space Z bounds: 192m toward +sunDirection catches mountains & cave roofs,
+    // while 112m behind/below camera drops irrelevant far/underground sections and boosts D16 precision (4.6mm/ULP).
+    private static final float SHADOW_Z_NEAR = -192.0f;
+    private static final float SHADOW_Z_FAR = 112.0f;
     private static final long TICK_IDLE_THRESHOLD_NS = 250_000_000L;
 
     private static final MappedBuffer shadowVPBuffer = new MappedBuffer(16 * Float.BYTES);
@@ -332,7 +335,7 @@ public class ShadowMap {
         this.shadowView.m31(offsetY);
         this.shadowView.m32(0.0f);
 
-        this.shadowProj.identity().orthoSymmetric(2.0f * DISTANCE, 2.0f * DISTANCE, -SHADOW_Z_RANGE, SHADOW_Z_RANGE, true);
+        this.shadowProj.identity().orthoSymmetric(2.0f * DISTANCE, 2.0f * DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, true);
         this.shadowProj.mul(this.shadowView, this.shadowVP);
         this.shadowVP.getToAddress(shadowVPBuffer.ptr);
     }
@@ -343,20 +346,23 @@ public class ShadowMap {
         int camSecZ = Mth.floor(camZ) >> 4;
         int gridHeight = sectionGrid.getGridHeight();
 
-        // Compute world-space XZ bounds of the orthographic shadow frustum
-        // ([-DISTANCE, +DISTANCE]^2 x [-SHADOW_Z_RANGE, +SHADOW_Z_RANGE] in shadowView space)
-        // so low-angle sun occluders (hills/mountains >112m toward +sunDirection) are never missed.
+        // Compute exact world-space XZ bounds of the asymmetric orthographic shadow frustum
+        // ([-DISTANCE, +DISTANCE]^2 x [-SHADOW_Z_FAR, -SHADOW_Z_NEAR] in shadowView space)
+        // so low-angle sun occluders up to 192m toward +sunDirection are captured while sections
+        // far behind the camera are skipped.
         final float vm00 = this.shadowView.m00(), vm01 = this.shadowView.m01(), vm02 = this.shadowView.m02();
         final float vm20 = this.shadowView.m20(), vm21 = this.shadowView.m21(), vm22 = this.shadowView.m22();
         final float halfSpanX = DISTANCE * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f;
         final float halfSpanZ = DISTANCE * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f;
-        final float zSpanX = SHADOW_Z_RANGE * Math.abs(vm02);
-        final float zSpanZ = SHADOW_Z_RANGE * Math.abs(vm22);
+        final float zMinX = Math.min(-SHADOW_Z_FAR * vm02, -SHADOW_Z_NEAR * vm02);
+        final float zMaxX = Math.max(-SHADOW_Z_FAR * vm02, -SHADOW_Z_NEAR * vm02);
+        final float zMinZ = Math.min(-SHADOW_Z_FAR * vm22, -SHADOW_Z_NEAR * vm22);
+        final float zMaxZ = Math.max(-SHADOW_Z_FAR * vm22, -SHADOW_Z_NEAR * vm22);
 
-        int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - halfSpanX - zSpanX) >> 4);
-        int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + halfSpanX + zSpanX) >> 4);
-        int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - halfSpanZ - zSpanZ) >> 4);
-        int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + halfSpanZ + zSpanZ) >> 4);
+        int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - halfSpanX + zMinX) >> 4);
+        int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + halfSpanX + zMaxX) >> 4);
+        int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - halfSpanZ + zMinZ) >> 4);
+        int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + halfSpanZ + zMaxZ) >> 4);
 
         // Precompute shadowVP rows and section half-extents (8 blocks) for exact ortho frustum culling.
         final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
@@ -366,15 +372,29 @@ public class ShadowMap {
         final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * 8.0f + 0.001f;
         final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * 8.0f + 0.001f;
 
+        // sunDirection.y >= 0.14 always shines downward, so sections strictly below camY - SHADOW_Z_FAR
+        // cannot cast shadows onto any visible receiver above that elevation.
+        final double minCasterTopY = camY - SHADOW_Z_FAR;
+
+        // Traverse front-to-back along +sunDirection (top-to-bottom in Y, sunward first in XZ)
+        // so surface terrain populates the Z-buffer first and underground caves are Hi-Z/Early-Z rejected.
+        final int stepX = this.sunDirection.x >= 0.0f ? -1 : 1;
+        final int startX = stepX < 0 ? maxSecX : minSecX;
+        final int endX = stepX < 0 ? minSecX - 1 : maxSecX + 1;
+        final int stepZ = this.sunDirection.z >= 0.0f ? -1 : 1;
+        final int startZ = stepZ < 0 ? maxSecZ : minSecZ;
+        final int endZ = stepZ < 0 ? minSecZ - 1 : maxSecZ + 1;
+
         this.activeAreaCount = 0;
 
         this.hasColoredGlassInRange = false;
-        for (int sx = minSecX; sx <= maxSecX; sx++) {
-            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
-                for (int sy = 0; sy < gridHeight; sy++) {
+        for (int sx = startX; sx != endX; sx += stepX) {
+            for (int sz = startZ; sz != endZ; sz += stepZ) {
+                for (int sy = gridHeight - 1; sy >= 0; sy--) {
                     RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
                     if (section == null || section.isCompletelyEmpty()
-                            || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz) {
+                            || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz
+                            || (section.yOffset + 16) < minCasterTopY) {
                         continue;
                     }
 
@@ -413,6 +433,27 @@ public class ShadowMap {
                     }
                 }
             }
+        }
+
+        // Insertion-sort activeAreas front-to-back along +sunDirection so upper/sunward ChunkAreas
+        // populate Hi-Z before underground/farther ChunkAreas are rasterized.
+        final float sdx = this.sunDirection.x;
+        final float sdy = this.sunDirection.y;
+        final float sdz = this.sunDirection.z;
+        for (int i = 1; i < this.activeAreaCount; i++) {
+            ChunkArea key = this.activeAreas[i];
+            var kp = key.getPosition();
+            float keyProj = kp.x * sdx + kp.y * sdy + kp.z * sdz;
+            int j = i - 1;
+            while (j >= 0) {
+                var jp = this.activeAreas[j].getPosition();
+                if ((jp.x * sdx + jp.y * sdy + jp.z * sdz) >= keyProj) {
+                    break;
+                }
+                this.activeAreas[j + 1] = this.activeAreas[j];
+                j--;
+            }
+            this.activeAreas[j + 1] = key;
         }
     }
 
@@ -571,6 +612,15 @@ public class ShadowMap {
                     continue;
                 }
                 renderType.setCutoutUniform();
+
+                // Keep cull disabled for SOLID so downward-facing cave ceilings cast watertight shadows,
+                // but enable hardware backface culling for CUTOUT (closed leaf cubes + double-sided grass/flowers)
+                // to cut alpha-tested shadow fragment work nearly in half.
+                if (renderType == TerrainRenderType.SOLID) {
+                    VRenderSystem.disableCull();
+                } else {
+                    VRenderSystem.enableCull();
+                }
 
                 GraphicsPipeline targetPipeline = (renderType == TerrainRenderType.SOLID && this.shadowSolidPipeline != null)
                         ? this.shadowSolidPipeline

@@ -66,10 +66,10 @@ float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) 
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(ShadowMap, suv).r;
-    if (mapZ >= 0.9999 && skyLight < 0.15) {
+    if (mapZ >= 0.99999 && skyLight < 0.15) {
         return smoothstep(0.05, 0.45, skyLight);
     }
-    float vis = ((ndc.z - 0.00045) <= mapZ) ? 1.0 : 0.0;
+    float vis = ((ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
     if (TranslucentRenderSize4.z > 0.5 && vis > 0.01) {
         colorTint = texture(ColoredShadowMap, suv).rgb;
     }

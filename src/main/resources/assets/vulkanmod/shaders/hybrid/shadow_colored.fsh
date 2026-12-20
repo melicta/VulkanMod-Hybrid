@@ -17,7 +17,7 @@ void main() {
     }
 
     float mapZ = texture(OpaqueShadowMap, gl_FragCoord.xy * (1.0 / 1024.0)).r;
-    if (gl_FragCoord.z > mapZ + 0.0004) {
+    if (gl_FragCoord.z > mapZ + 0.00065) {
         discard;
     }
 

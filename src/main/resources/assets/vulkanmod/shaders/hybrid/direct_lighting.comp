@@ -99,7 +99,7 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
 
     int res = max(params.renderSize.z, 1);
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float bias = max(0.00036 * (1.0 - ndotl), 0.00010);
+    float bias = max(0.00055 * (1.0 - ndotl), 0.00016);
     float refZ = ndc.z - bias;
 
     // Smooth deterministic 5x5 Tent PCF over 4096x4096 NEAREST depth texels (25 taps vs 50):
@@ -111,7 +111,7 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
     // Fast 1-tap early-out for deep cave pixels (skyLight==0) clearly underneath a solid roof.
     if (skyLight <= 0.01) {
         float cZ = texelFetch(shadowMap, clamp(baseTex, ivec2(0), ivec2(res - 1)), 0).r;
-        if (refZ > cZ + 0.002) {
+        if (refZ > cZ + 0.003) {
             return 0.0;
         }
     }
@@ -136,7 +136,7 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
         }
     }
     float vis = visSum / max(wSum, 1e-4);
-    if (centerMapZ >= 0.9999 && skyLight < 0.15) {
+    if (centerMapZ >= 0.99999 && skyLight < 0.15) {
         vis = min(vis, smoothstep(0.05, 0.45, skyLight));
     }
 

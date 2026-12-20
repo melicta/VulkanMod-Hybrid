@@ -75,10 +75,10 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMap, suv).r;
-    if (mapZ >= 0.9999) {
+    if (mapZ >= 0.99999) {
         return evalVoxelSunFallback(camRelPos, sunDir);
     }
-    float vis = ((ndc.z - 0.0005) <= mapZ) ? 1.0 : 0.0;
+    float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
     float zFade = smoothstep(0.86, 1.0, ndc.z);
     float borderBlend = max(xyFade, zFade);
