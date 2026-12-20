@@ -22,7 +22,9 @@ import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
+import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
@@ -34,6 +36,7 @@ import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkRect2D;
@@ -85,6 +88,7 @@ public class ShadowMap {
     private long atlasCutoutSampler;
     private GraphicsPipeline shadowPipeline;
     private GraphicsPipeline coloredShadowPipeline;
+    private IndirectBuffer[] indirectBuffers;
 
     private StaticQueue<RenderSection>[] areaQueues = new StaticQueue[0];
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
@@ -277,10 +281,9 @@ public class ShadowMap {
             this.sunDirection.normalize();
         }
 
-        sunDirectionBuffer.buffer.asFloatBuffer()
-                .put(0, this.sunDirection.x)
-                .put(1, this.sunDirection.y)
-                .put(2, this.sunDirection.z);
+        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr, this.sunDirection.x);
+        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 4L, this.sunDirection.y);
+        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 8L, this.sunDirection.z);
 
         float upX = 0.0f;
         float upY = 1.0f;
@@ -311,7 +314,7 @@ public class ShadowMap {
 
         this.shadowProj.identity().orthoSymmetric(2.0f * DISTANCE, 2.0f * DISTANCE, -SHADOW_Z_RANGE, SHADOW_Z_RANGE, true);
         this.shadowProj.mul(this.shadowView, this.shadowVP);
-        this.shadowVP.get(shadowVPBuffer.buffer.asFloatBuffer());
+        this.shadowVP.getToAddress(shadowVPBuffer.ptr);
     }
 
     private void gatherVisibleSections(SectionGrid sectionGrid, double camX, double camY, double camZ) {
@@ -320,6 +323,14 @@ public class ShadowMap {
         int camSecX = Mth.floor(camX) >> 4;
         int camSecZ = Mth.floor(camZ) >> 4;
         int gridHeight = sectionGrid.getGridHeight();
+
+        // Precompute shadowVP rows and section half-extents (8 blocks) for exact ortho frustum culling.
+        final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
+        final float m01 = this.shadowVP.m01(), m11 = this.shadowVP.m11(), m21 = this.shadowVP.m21(), m31 = this.shadowVP.m31();
+        final float m02 = this.shadowVP.m02(), m12 = this.shadowVP.m12(), m22 = this.shadowVP.m22(), m32 = this.shadowVP.m32();
+        final float ex = (Math.abs(m00) + Math.abs(m10) + Math.abs(m20)) * 8.0f + 0.001f;
+        final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * 8.0f + 0.001f;
+        final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * 8.0f + 0.001f;
 
         this.activeAreaCount = 0;
 
@@ -332,12 +343,20 @@ public class ShadowMap {
                         continue;
                     }
 
-                    // Coarse sphere/box check against shadow radius around camera.
-                    double dx = (section.xOffset + 8.0) - camX;
-                    double dy = (section.yOffset + 8.0) - camY;
-                    double dz = (section.zOffset + 8.0) - camZ;
-                    double maxRange = DISTANCE + 24.0;
-                    if (Math.abs(dx) > maxRange || Math.abs(dz) > maxRange || Math.abs(dy) > SHADOW_Z_RANGE) {
+                    // Exact orthographic light-frustum AABB cull in camera-relative space.
+                    float dx = (float) ((section.xOffset + 8.0) - camX);
+                    float dy = (float) ((section.yOffset + 8.0) - camY);
+                    float dz = (float) ((section.zOffset + 8.0) - camZ);
+                    float cx = m00 * dx + m10 * dy + m20 * dz + m30;
+                    if (cx + ex < -1.0f || cx - ex > 1.0f) {
+                        continue;
+                    }
+                    float cy = m01 * dx + m11 * dy + m21 * dz + m31;
+                    if (cy + ey < -1.0f || cy - ey > 1.0f) {
+                        continue;
+                    }
+                    float cz = m02 * dx + m12 * dy + m22 * dz + m32;
+                    if (cz + ez < 0.0f || cz - ez > 1.0f) {
                         continue;
                     }
 
@@ -413,20 +432,19 @@ public class ShadowMap {
 
     private void beginDynamicRendering(VkCommandBuffer cmd, MemoryStack stack) {
         int currentLayout = this.depthImage.getCurrentLayout();
-        if (currentLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-            long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                    : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            long srcAccess = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
 
-            this.depthImage.transitionLayout2(
-                    stack, cmd,
-                    srcStage, srcAccess,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                    currentLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-            );
-        }
+        // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED with srcAccess=0
+        // to allow hardware fast-clear / ZCull metadata discard.
+        this.depthImage.transitionLayout2(
+                stack, cmd,
+                srcStage, 0L,
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        );
 
         VkRenderingAttachmentInfo depthAttachment = VkRenderingAttachmentInfo.calloc(stack);
         depthAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
@@ -495,8 +513,13 @@ public class ShadowMap {
         try {
             VRenderSystem.setTextureSize(texView.getWidth(0), texView.getHeight(0));
 
-            IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
+            var quadsIndexBuffer = Renderer.getDrawer().getQuadsIndexBuffer();
+            IndexBuffer indexBuffer = quadsIndexBuffer.getIndexBuffer();
             Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
+            int maxAutoIndexCount = (int) (indexBuffer.getBufferSize() / indexBuffer.indexType.size);
+
+            IndirectBuffer indirectBuffer = getIndirectBuffer(Renderer.getCurrentFrame());
+            indirectBuffer.reset();
 
             UBO sectionData = this.shadowPipeline.getUBO(2);
             sectionData.setUseGlobalBuffer(false);
@@ -535,9 +558,10 @@ public class ShadowMap {
                             currentTimeMs, fadeTimeMs, fadeTimeInv
                     );
                     renderer.uploadAndBindUBOs(this.shadowPipeline);
-                    drawBuffers.buildShadowBatchesDirect(queue, renderType);
+                    drawBuffers.buildShadowBatchesIndirect(indirectBuffer, queue, renderType, maxAutoIndexCount);
                 }
             }
+            indirectBuffer.submitUploads();
 
             VRenderSystem.setModelOffset(0.0f, 0.0f, 0.0f);
             renderer.pushConstants(this.shadowPipeline);
@@ -563,19 +587,16 @@ public class ShadowMap {
 
     private void beginColoredDynamicRendering(VkCommandBuffer cmd, MemoryStack stack) {
         int currentLayout = this.coloredShadowImage.getCurrentLayout();
-        if (currentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                    : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            long srcAccess = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-            this.coloredShadowImage.transitionLayout2(
-                    stack, cmd,
-                    srcStage, srcAccess,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    currentLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-            );
-        }
+        long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+        this.coloredShadowImage.transitionLayout2(
+                stack, cmd,
+                srcStage, 0L,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        );
 
         VkRenderingAttachmentInfo.Buffer colorAttachment = VkRenderingAttachmentInfo.calloc(1, stack);
         colorAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
@@ -700,7 +721,33 @@ public class ShadowMap {
         );
     }
 
+    private IndirectBuffer getIndirectBuffer(int frameIndex) {
+        int framesNum = Renderer.getFramesNum();
+        if (this.indirectBuffers == null || this.indirectBuffers.length != framesNum) {
+            if (this.indirectBuffers != null) {
+                for (IndirectBuffer buf : this.indirectBuffers) {
+                    if (buf != null) {
+                        buf.scheduleFree();
+                    }
+                }
+            }
+            this.indirectBuffers = new IndirectBuffer[framesNum];
+            for (int i = 0; i < framesNum; i++) {
+                this.indirectBuffers[i] = new IndirectBuffer(262144, MemoryTypes.HOST_MEM);
+            }
+        }
+        return this.indirectBuffers[frameIndex];
+    }
+
     public void cleanUp() {
+        if (this.indirectBuffers != null) {
+            for (IndirectBuffer buf : this.indirectBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.indirectBuffers = null;
+        }
         if (this.shadowPipeline != null) {
             this.shadowPipeline.cleanUp();
             this.shadowPipeline = null;

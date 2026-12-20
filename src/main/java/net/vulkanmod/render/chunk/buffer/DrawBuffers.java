@@ -482,6 +482,88 @@ public class DrawBuffers {
         }
     }
 
+    /** Draws all non-empty quad facings of sections in {@code queue} without camera backface culling via a single indirect draw per ChunkArea. */
+    public void buildShadowBatchesIndirect(IndirectBuffer indirectBuffer, StaticQueue<RenderSection> queue,
+                                           TerrainRenderType terrainRenderType, int maxAutoIndexCount) {
+        if (this.getAreaBuffer(terrainRenderType) == null || queue.size() == 0) {
+            return;
+        }
+
+        long drawParamsBasePtr = this.drawParamsPtr + (terrainRenderType.ordinal() * DrawParametersBuffer.SECTIONS * DrawParametersBuffer.FACINGS) * DrawParametersBuffer.STRIDE;
+        final long facingsStride = DrawParametersBuffer.FACINGS * DrawParametersBuffer.STRIDE;
+
+        long ptr = cmdBufferPtr;
+        int drawCount = 0;
+
+        for (var iterator = queue.iterator(); iterator.hasNext(); ) {
+            final RenderSection section = iterator.next();
+            long drawParamsBasePtr2 = drawParamsBasePtr + (section.inAreaIndex * facingsStride);
+
+            int indexCount = 0;
+            int firstIndex = 0;
+            int vertexOffset = 0;
+            int baseInstance = 0;
+
+            for (int i = 0; i < QuadFacing.COUNT; i++) {
+                long drawParamsPtr = drawParamsBasePtr2 + (long) i * DrawParametersBuffer.STRIDE;
+                final int indexCount_i = DrawParametersBuffer.getIndexCount(drawParamsPtr);
+                if (indexCount_i <= 0) {
+                    continue;
+                }
+
+                final int firstIndex_i = DrawParametersBuffer.getFirstIndex(drawParamsPtr);
+                final int vertexOffset_i = DrawParametersBuffer.getVertexOffset(drawParamsPtr);
+                final int baseInstance_i = DrawParametersBuffer.getBaseInstance(drawParamsPtr);
+
+                if (indexCount == 0) {
+                    indexCount = indexCount_i;
+                    firstIndex = firstIndex_i;
+                    vertexOffset = vertexOffset_i;
+                    baseInstance = baseInstance_i;
+                } else if (firstIndex == 0 && firstIndex_i == 0 && baseInstance_i == baseInstance
+                        && vertexOffset_i == vertexOffset + (indexCount * 2) / 3
+                        && indexCount + indexCount_i <= maxAutoIndexCount) {
+                    indexCount += indexCount_i;
+                } else if (vertexOffset_i == vertexOffset && baseInstance_i == baseInstance
+                        && firstIndex_i == firstIndex + indexCount) {
+                    indexCount += indexCount_i;
+                } else {
+                    MemoryUtil.memPutInt(ptr, indexCount);
+                    MemoryUtil.memPutInt(ptr + 4, 1);
+                    MemoryUtil.memPutInt(ptr + 8, firstIndex);
+                    MemoryUtil.memPutInt(ptr + 12, vertexOffset);
+                    MemoryUtil.memPutInt(ptr + 16, baseInstance);
+                    ptr += CMD_STRIDE;
+                    drawCount++;
+
+                    indexCount = indexCount_i;
+                    firstIndex = firstIndex_i;
+                    vertexOffset = vertexOffset_i;
+                    baseInstance = baseInstance_i;
+                }
+            }
+
+            if (indexCount > 0) {
+                MemoryUtil.memPutInt(ptr, indexCount);
+                MemoryUtil.memPutInt(ptr + 4, 1);
+                MemoryUtil.memPutInt(ptr + 8, firstIndex);
+                MemoryUtil.memPutInt(ptr + 12, vertexOffset);
+                MemoryUtil.memPutInt(ptr + 16, baseInstance);
+                ptr += CMD_STRIDE;
+                drawCount++;
+            }
+        }
+
+        if (drawCount == 0) {
+            return;
+        }
+
+        ByteBuffer byteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, drawCount * CMD_STRIDE);
+        indirectBuffer.recordCopyCmd(byteBuffer.position(0));
+
+        vkCmdDrawIndexedIndirect(Renderer.getCommandBuffer(), indirectBuffer.getId(), indirectBuffer.getOffset(), drawCount, CMD_STRIDE);
+    }
+
     /** Draws all non-empty quad facings of sections in {@code queue} without camera backface culling (for shadow maps). */
     public void buildShadowBatchesDirect(StaticQueue<RenderSection> queue, TerrainRenderType terrainRenderType) {
         if (this.getAreaBuffer(terrainRenderType) == null || queue.size() == 0) {
