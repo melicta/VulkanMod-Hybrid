@@ -110,6 +110,14 @@ public class DrawBuffers {
             areaBuffer.freeSegment(oldOffset);
             segment = areaBuffer.allocateSegment(size);
             doUpload = true;
+            if (buffer.autoIndices) {
+                Renderer.getDrawer().getQuadsIndexBuffer().checkCapacity(size / vertexSize);
+            }
+        } else if (oldOffset != -1) {
+            areaBuffer = this.getAreaBuffer(renderType);
+            if (areaBuffer != null) {
+                areaBuffer.freeSegment(oldOffset);
+            }
         }
 
         int baseInstance = section.inAreaIndex;
@@ -363,7 +371,7 @@ public class DrawBuffers {
             return;
         }
 
-        ByteBuffer byteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, queue.size() * QuadFacing.COUNT * CMD_STRIDE);
+        ByteBuffer byteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, drawCount * CMD_STRIDE);
         indirectBuffer.recordCopyCmd(byteBuffer.position(0));
 
         vkCmdDrawIndexedIndirect(Renderer.getCommandBuffer(), indirectBuffer.getId(), indirectBuffer.getOffset(), drawCount, CMD_STRIDE);
@@ -586,6 +594,9 @@ public class DrawBuffers {
         this.releaseBuffers();
 
         DrawParametersBuffer.freeBuffer(this.drawParamsPtr);
+        if (this.sectionDataBuffer != null) {
+            this.sectionDataBuffer.scheduleFree();
+        }
     }
 
     public boolean isAllocated() {
