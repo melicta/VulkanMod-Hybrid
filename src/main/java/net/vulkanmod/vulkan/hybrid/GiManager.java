@@ -115,7 +115,7 @@ public class GiManager {
     private void createScreenTargets() {
         this.giDiffuseHalf = VulkanImage.builder(this.giWidth, this.giHeight)
                 .setName("Hybrid GiDiffuseHalf")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
@@ -123,7 +123,7 @@ public class GiManager {
 
         this.giPrefilteredHalf = VulkanImage.builder(this.giWidth, this.giHeight)
                 .setName("Hybrid GiPrefilteredHalf")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
