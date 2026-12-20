@@ -13,63 +13,95 @@ layout (binding = 3) uniform sampler2D inGiDiffuseHalf;
 
 layout (binding = 4, rgba16f) uniform writeonly image2D outGiPrefilteredHalf;
 
+const float SPATIAL_W[9] = float[9](
+    1.0,
+    0.77880078, // exp(-1 * 0.25)
+    0.60653066, // exp(-2 * 0.25)
+    0.47236655, // unused
+    0.36787944, // exp(-4 * 0.25)
+    0.28650480, // exp(-5 * 0.25)
+    0.22313016, // unused
+    0.17377394, // unused
+    0.13533528  // exp(-8 * 0.25)
+);
+
+// 12x12 shared-memory tile for 8x8 workgroup + 2px apron (reduces 75 texelFetch/px -> ~6.75)
+shared vec4 sNormDepth[144]; // xyz = normalized normal, w = linDepth (negative for sky/OOB)
+shared vec3 sRad[144];
+
 void main() {
-    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
     ivec2 giSize = params.renderAndGiSize.zw;
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 2;
+    int localIdx = int(gl_LocalInvocationIndex);
+
+    for (int idx = localIdx; idx < 144; idx += 64) {
+        int ty = idx / 12;
+        int tx = idx - ty * 12;
+        ivec2 p = tileOrigin + ivec2(tx, ty);
+        if (p.x < 0 || p.y < 0 || p.x >= giSize.x || p.y >= giSize.y) {
+            sNormDepth[idx] = vec4(0.0, 0.0, 0.0, -1.0);
+            sRad[idx] = vec3(0.0);
+        } else {
+            ivec2 fullPx = clamp(p * 2, ivec2(0), renderSize - 1);
+            float d = texelFetch(gDepth, fullPx, 0).r;
+            if (d >= 0.999999) {
+                sNormDepth[idx] = vec4(0.0, 0.0, 0.0, -1.0);
+                sRad[idx] = vec3(0.0);
+            } else {
+                vec3 nRaw = texelFetch(gNormalMat, fullPx, 0).rgb;
+                float nLen2 = dot(nRaw, nRaw);
+                vec3 n = (nLen2 > 1e-6) ? (nRaw * inversesqrt(nLen2)) : vec3(0.0, 1.0, 0.0);
+                sNormDepth[idx] = vec4(n, max(1.0 - d, 1e-5));
+                sRad[idx] = texelFetch(inGiDiffuseHalf, p, 0).rgb;
+            }
+        }
+    }
+    barrier();
+
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
     if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
         return;
     }
 
-    ivec2 renderSize = params.renderAndGiSize.xy;
-    ivec2 centerFullPx = clamp(giPx * 2, ivec2(0), renderSize - 1);
-
-    float centerDepth = texelFetch(gDepth, centerFullPx, 0).r;
-    if (centerDepth >= 0.999999) {
+    int cx = int(gl_LocalInvocationID.x) + 2;
+    int cy = int(gl_LocalInvocationID.y) + 2;
+    int cIdx = cy * 12 + cx;
+    vec4 centerND = sNormDepth[cIdx];
+    float linCenter = centerND.w;
+    if (linCenter < 0.0) {
         imageStore(outGiPrefilteredHalf, giPx, vec4(0.0));
         return;
     }
 
-    vec4 centerNm = texelFetch(gNormalMat, centerFullPx, 0);
-    vec3 centerN = length(centerNm.rgb) > 0.001 ? normalize(centerNm.rgb) : vec3(0.0, 1.0, 0.0);
-    uint centerMatId = uint(floor(centerNm.a + 0.001));
-
-    float linCenter = max(1.0 - centerDepth, 1e-5);
-    vec3 centerRad = texelFetch(inGiDiffuseHalf, giPx, 0).rgb;
-    vec3 sumRad = centerRad;
+    vec3 centerN = centerND.xyz;
+    vec3 sumRad = sRad[cIdx];
     float sumW = 1.0;
+    float invDepthScale = -1.44269504 / (linCenter * 0.12);
 
-    // 5x5 edge-aware bilateral prefilter at half-res (averages ~50 stratified rays before SVGF temporal)
+    // 5x5 edge-aware bilateral prefilter from shared memory
     for (int dy = -2; dy <= 2; ++dy) {
+        int rowBase = (cy + dy) * 12 + cx;
+        int dy2 = dy * dy;
         for (int dx = -2; dx <= 2; ++dx) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            ivec2 nbGi = giPx + ivec2(dx, dy);
-            if (nbGi.x < 0 || nbGi.y < 0 || nbGi.x >= giSize.x || nbGi.y >= giSize.y) {
+            int nbIdx = rowBase + dx;
+            vec4 nbND = sNormDepth[nbIdx];
+            if (nbND.w < 0.0) {
                 continue;
             }
 
-            ivec2 nbFullPx = clamp(nbGi * 2, ivec2(0), renderSize - 1);
-            float nbDepth = texelFetch(gDepth, nbFullPx, 0).r;
-            if (nbDepth >= 0.999999) {
-                continue;
-            }
+            float nd = max(dot(centerN, nbND.xyz), 0.0);
+            float nd2 = nd * nd;
+            float nd4 = nd2 * nd2;
+            float nd8 = nd4 * nd4;
+            float wNorm = nd8 * nd8;
+            float wDepth = exp2(abs(nbND.w - linCenter) * invDepthScale);
+            float w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
-            vec4 nbNm = texelFetch(gNormalMat, nbFullPx, 0);
-            vec3 nbN = length(nbNm.rgb) > 0.001 ? normalize(nbNm.rgb) : vec3(0.0);
-            uint nbMatId = uint(floor(nbNm.a + 0.001));
-            if ((centerMatId == 3u) != (nbMatId == 3u)) {
-                continue;
-            }
-
-            float wNorm = pow(max(dot(centerN, nbN), 0.0), 16.0);
-            float linNb = max(1.0 - nbDepth, 1e-5);
-            float wDepth = exp(-abs(linNb - linCenter) / (linCenter * 0.12));
-            float wSpatial = exp(-float(dx * dx + dy * dy) * 0.25);
-            float w = wSpatial * wNorm * wDepth;
-
-            vec3 nbRad = texelFetch(inGiDiffuseHalf, nbGi, 0).rgb;
-            sumRad += nbRad * w;
+            sumRad += sRad[nbIdx] * w;
             sumW += w;
         }
     }

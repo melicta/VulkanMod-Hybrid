@@ -148,6 +148,14 @@ vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
     return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
 }
 
+vec3 safeInvDir(vec3 d) {
+    return 1.0 / vec3(
+        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
+        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
+        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
+    );
+}
+
 vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     vec3 delta = lightPosWin - startWin;
     float totalDist = length(delta);
@@ -159,14 +167,16 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     ivec3 targetVoxel = ivec3(floor(lightPosWin));
 
     vec3 p = startWin + rayDir * 0.04;
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
-    for (int iter = 0; iter < 18; ++iter) {
+    for (int iter = 0; iter < 12; ++iter) {
         if (t >= targetDist) {
             break;
         }
@@ -178,7 +188,10 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
             return transmittance;
         }
         ivec3 bCoord = vCoord >> 2;
-        uint brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
         if ((brickMask & 1u) == 0u) {
             vec3 tMax = ((vec3(bCoord) + dirStep) * 4.0 - p) * invDir;
             float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
@@ -348,20 +361,22 @@ vec3 traceDiffuseRay(
         }
     }
 
-    // 2. 64-step Hierarchical Voxel DDA (voxelSupermask + voxelOccupancy + IRC)
+    // 2. 48-step Hierarchical Voxel DDA (cached supermask brick + voxelOccupancy + IRC)
     // Start immediately from 0.06 (NOT lastSstT=1.45) so adjacent walls 0.1..1.45m away are never skipped!
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
     ivec3 startVoxel = ivec3(floor(camRelPos - N * 0.02 + params.voxelCamOffset.xyz));
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     vec3 p = rayOrigin + params.voxelCamOffset.xyz + rayDir * 0.06;
     vec3 hitNormal = -rayDir;
     bool exitedBox = false;
     vec3 rayTint = vec3(1.0);
 
-    for (int iter = 0; iter < 64; ++iter) {
+    for (int iter = 0; iter < 48; ++iter) {
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
             exitedBox = true;
             break;
@@ -369,8 +384,10 @@ vec3 traceDiffuseRay(
 
         ivec3 vCoord = ivec3(floor(p));
         ivec3 bCoord = vCoord >> 2;
-        ivec3 brickTex = (bCoord + brickOriginMod) & 31;
-        uint brickMask = texelFetch(voxelSupermask, brickTex, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
 
         if ((brickMask & 1u) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
@@ -411,12 +428,17 @@ vec3 traceDiffuseRay(
                     vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
                     vec3 hitCamRel = hitP - params.voxelCamOffset.xyz;
 
-                    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                    float ndotl = (vType == 2u)
-                        ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
-                        : max(dot(surfN, sunDir), 0.0);
-                    float vis = (ndotl > 0.0) ? evalSunShadowFast(hitCamRel, surfN, skyLight) : 0.0;
-                    vec3 directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                    vec3 directSun = vec3(0.0);
+                    if (params.sunColorAndIntensity.w > 0.001) {
+                        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                        float ndotl = (vType == 2u)
+                            ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                            : max(dot(surfN, sunDir), 0.0);
+                        if (ndotl > 0.0) {
+                            float vis = evalSunShadowFast(hitCamRel, surfN, skyLight);
+                            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                        }
+                    }
 
                     vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, hitCamRel, rng);
 
@@ -471,19 +493,15 @@ void main() {
     vec3 camRelPos = reconstructCamRelPos(fullUV, depth);
 
     uint rng = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ uint(frameCounter) * 14293u ^ 0x9e3779b9u);
-    int phase = frameCounter & 31;
+    int phase = frameCounter & 63;
     float spatialHash1 = fract(52.9829189 * fract(dot(vec2(giPx), vec2(0.06711056, 0.00583715))));
     float spatialHash2 = fract(37.719 * fract(dot(vec2(giPx), vec2(0.09371, 0.02113))));
-    float u1_0 = fract(spatialHash1 + fract(float(phase) * 0.7548776662) * 0.5);
-    float u2_0 = fract(spatialHash2 + fract(float(phase) * 0.5698402910));
-    float u1_1 = fract(u1_0 + 0.5);
-    float u2_1 = fract(u2_0 + 0.3819660113);
+    float u1 = fract(spatialHash1 + fract(float(phase) * 0.7548776662));
+    float u2 = fract(spatialHash2 + fract(float(phase) * 0.5698402910));
 
-    // 2 stratified QMC cosine hemisphere rays per half-res GI pixel (32-frame R2 + spatial blue-noise cycle)
-    vec3 r0 = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1_0, u2_0, nextRand(rng), rng);
-    vec3 r1 = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1_1, u2_1, nextRand(rng), rng);
-
-    vec3 avgRad = 0.5 * (r0 + r1);
+    // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (64-frame R2 + blue-noise,
+    // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
+    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1, u2, nextRand(rng), rng);
     float maxComp = max(avgRad.r, max(avgRad.g, avgRad.b));
     avgRad = avgRad / (1.0 + maxComp * 0.08);
     imageStore(outGiDiffuseHalf, giPx, vec4(min(avgRad, vec3(10.0)), 1.0));
