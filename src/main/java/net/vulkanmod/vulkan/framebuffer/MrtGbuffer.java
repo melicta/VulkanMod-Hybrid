@@ -1,11 +1,16 @@
 package net.vulkanmod.vulkan.framebuffer;
 
 import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRDynamicRendering;
+import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
 import org.lwjgl.vulkan.VkFormatProperties;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
 import org.lwjgl.vulkan.VkRenderingInfo;
@@ -54,10 +59,14 @@ public class MrtGbuffer {
     }
 
     private void createAttachments() {
-        this.gAlbedo = createColorAttachment("G-Buffer Albedo", ALBEDO_FORMAT);
-        this.gNormalMat = createColorAttachment("G-Buffer NormalMat", NORMAL_MAT_FORMAT);
-        this.gMotion = createColorAttachment("G-Buffer Motion", MOTION_FORMAT);
-        this.gEmissive = createColorAttachment("G-Buffer Emissive", EMISSIVE_FORMAT);
+        // Omit STORAGE_BIT on gAlbedo/gNormalMat/gEmissive (only sampled via COMBINED_IMAGE_SAMPLER)
+        // so the GPU can enable lossless framebuffer color compression (DCC).
+        // Keep STORAGE_BIT on gMotion only when a native upscaler (FSR3/DLSS) may access it in GENERAL.
+        boolean motionNeedsStorage = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE;
+        this.gAlbedo = createColorAttachment("G-Buffer Albedo", ALBEDO_FORMAT, false);
+        this.gNormalMat = createColorAttachment("G-Buffer NormalMat", NORMAL_MAT_FORMAT, false);
+        this.gMotion = createColorAttachment("G-Buffer Motion", MOTION_FORMAT, motionNeedsStorage);
+        this.gEmissive = createColorAttachment("G-Buffer Emissive", EMISSIVE_FORMAT, false);
 
         this.gDepth = VulkanImage.builder(this.width, this.height)
                 .setName("G-Buffer Depth")
@@ -73,13 +82,13 @@ public class MrtGbuffer {
         this.framebufferProxy = Framebuffer.builder(this.gAlbedo, this.gDepth).build();
     }
 
-    private VulkanImage createColorAttachment(String name, int format) {
+    private VulkanImage createColorAttachment(String name, int format, boolean allowStorage) {
         int usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                 | VK_IMAGE_USAGE_SAMPLED_BIT
                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                 | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-        if (supportsStorageImage(format)) {
+        if (allowStorage && supportsStorageImage(format)) {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
 
@@ -101,11 +110,7 @@ public class MrtGbuffer {
     }
 
     public void beginDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, boolean clear) {
-        transitionAttachmentForRendering(stack, cmd, this.gAlbedo, false);
-        transitionAttachmentForRendering(stack, cmd, this.gNormalMat, false);
-        transitionAttachmentForRendering(stack, cmd, this.gMotion, false);
-        transitionAttachmentForRendering(stack, cmd, this.gEmissive, false);
-        transitionAttachmentForRendering(stack, cmd, this.gDepth, true);
+        transitionAllForRendering(stack, cmd, clear);
 
         int loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 
@@ -249,61 +254,138 @@ public class MrtGbuffer {
     }
 
     public void transitionToShaderRead(MemoryStack stack, VkCommandBuffer cmd) {
-        transitionAttachmentToShaderRead(stack, cmd, this.gAlbedo, false);
-        transitionAttachmentToShaderRead(stack, cmd, this.gNormalMat, false);
-        transitionAttachmentToShaderRead(stack, cmd, this.gMotion, false);
-        transitionAttachmentToShaderRead(stack, cmd, this.gEmissive, false);
-        transitionAttachmentToShaderRead(stack, cmd, this.gDepth, true);
+        VulkanImage[] images = new VulkanImage[] {
+                this.gAlbedo, this.gNormalMat, this.gMotion, this.gEmissive, this.gDepth
+        };
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(5, stack);
+        int count = 0;
+
+        for (int i = 0; i < images.length; i++) {
+            VulkanImage image = images[i];
+            if (image == null) {
+                continue;
+            }
+            int current = image.getCurrentLayout();
+            if (current == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                continue;
+            }
+            boolean isDepth = (i == 4);
+            long srcStage = isDepth
+                    ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
+                    : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+            long srcAccess = isDepth
+                    ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR)
+                    : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+            if (current == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (current == VK_IMAGE_LAYOUT_GENERAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            }
+
+            fillBarrier(barriers.get(count++), image, srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    current, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            image.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+            dependencyInfo.sType(KHRSynchronization2.VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dependencyInfo.pImageMemoryBarriers(barriers);
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+        }
     }
 
-    private static void transitionAttachmentToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage image, boolean isDepth) {
-        if (image == null) {
-            return;
-        }
-        int current = image.getCurrentLayout();
-        if (current == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
+    private void transitionAllForRendering(MemoryStack stack, VkCommandBuffer cmd, boolean clear) {
+        VulkanImage[] images = new VulkanImage[] {
+                this.gAlbedo, this.gNormalMat, this.gMotion, this.gEmissive, this.gDepth
+        };
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(5, stack);
+        int count = 0;
+
+        for (int i = 0; i < images.length; i++) {
+            VulkanImage image = images[i];
+            if (image == null) {
+                continue;
+            }
+            boolean isDepth = (i == 4);
+            int targetLayout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            int current = image.getCurrentLayout();
+            if (!clear && current == targetLayout) {
+                continue;
+            }
+
+            long srcStage;
+            long srcAccess;
+            int oldLayout = clear ? VK_IMAGE_LAYOUT_UNDEFINED : current;
+            if (current == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (clear) {
+                // LOAD_OP_CLEAR discards prior contents: execution dependency only, enabling fast-clear / DCC reset.
+                srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                        | (isDepth
+                            ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
+                            : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR);
+                srcAccess = 0L;
+            } else {
+                srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                        | (isDepth
+                            ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
+                            : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR);
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR
+                        | VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+                        | (isDepth
+                            ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
+                            : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+            }
+
+            long dstStage = isDepth
+                    ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
+                    : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+            long dstAccess = isDepth
+                    ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR)
+                    : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+
+            fillBarrier(barriers.get(count++), image, srcStage, srcAccess, dstStage, dstAccess, oldLayout, targetLayout);
+            image.setCurrentLayout(targetLayout);
         }
 
-        long srcStage = isDepth
-                ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
-                : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
-        long srcAccess = isDepth
-                ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR)
-                : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
-        if (current == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (current == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+            dependencyInfo.sType(KHRSynchronization2.VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dependencyInfo.pImageMemoryBarriers(barriers);
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
         }
-
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                current, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
-    private static void transitionAttachmentForRendering(MemoryStack stack, VkCommandBuffer cmd, VulkanImage image, boolean isDepth) {
-        int targetLayout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        int current = image.getCurrentLayout();
-        if (current == targetLayout) {
-            return;
-        }
-
-        long srcStage = current == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
-        long srcAccess = current == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : (VK_ACCESS_2_MEMORY_READ_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR);
-        long dstStage = isDepth
-                ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
-                : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
-        long dstAccess = isDepth
-                ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR)
-                : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
-
-        image.transitionLayout2(stack, cmd, srcStage, srcAccess, dstStage, dstAccess, current, targetLayout);
+    private static void fillBarrier(VkImageMemoryBarrier2 barrier, VulkanImage image,
+                                    long srcStage, long srcAccess,
+                                    long dstStage, long dstAccess,
+                                    int oldLayout, int newLayout) {
+        barrier.sType(KHRSynchronization2.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(dstStage);
+        barrier.dstAccessMask(dstAccess);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(newLayout);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(image.getId());
+        barrier.subresourceRange().aspectMask(image.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
     }
 }
