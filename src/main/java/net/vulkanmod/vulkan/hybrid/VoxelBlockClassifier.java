@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.vulkanmod.render.chunk.build.RenderRegion;
 
@@ -150,7 +151,7 @@ public final class VoxelBlockClassifier {
             }
             if (!isLava) {
                 VoxelShape shape = state.getShape(region, pos);
-                if (!shape.isEmpty()) {
+                if (!shape.isEmpty() && shape != Shapes.block()) {
                     AABB box = shape.bounds();
                     int minX = clampNibble((int) Math.floor(box.minX * 16.0 + 1e-4));
                     int minY = clampNibble((int) Math.floor(box.minY * 16.0 + 1e-4));
@@ -176,6 +177,10 @@ public final class VoxelBlockClassifier {
             }
         } else if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid) {
             return 0;
+        } else if (!hasFluid && state.isSolidRender()) {
+            // Fast path for ~95% of opaque full cubes (stone, deepslate, dirt, planks, ores):
+            // skips tag checks, ItemBlockRenderTypes HashMap lookup, collision shape, and AABB allocation.
+            type = HybridConfig.VOXEL_TYPE_SOLID;
         } else if (state.is(BlockTags.LEAVES)) {
             type = HybridConfig.VOXEL_TYPE_LEAVES;
         } else if (state.getBlock() instanceof StainedGlassBlock
@@ -190,7 +195,7 @@ public final class VoxelBlockClassifier {
         } else {
             type = HybridConfig.VOXEL_TYPE_SOLID;
             VoxelShape shape = state.getShape(region, pos);
-            if (!shape.isEmpty()) {
+            if (!shape.isEmpty() && shape != Shapes.block()) {
                 AABB box = shape.bounds();
                 int minX = clampNibble((int) Math.floor(box.minX * 16.0 + 1e-4));
                 int minY = clampNibble((int) Math.floor(box.minY * 16.0 + 1e-4));

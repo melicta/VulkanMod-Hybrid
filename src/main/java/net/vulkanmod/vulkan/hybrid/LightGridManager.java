@@ -38,8 +38,17 @@ public class LightGridManager {
     private static final int GRID_XZ = HybridConfig.LIGHT_GRID_XZ;
     private static final int GRID_Y = HybridConfig.LIGHT_GRID_Y;
     private static final int CELL_SIZE = HybridConfig.LIGHT_GRID_CELL_SIZE;
+    private static final int ORIGIN_SNAP_CELLS = 4; // 8-block snap -> 4x fewer rebuilds while walking
+    private static final int ORIGIN_SNAP_BLOCKS = CELL_SIZE * ORIGIN_SNAP_CELLS;
     private static final int CELL_INTS = HybridConfig.LIGHT_GRID_CELL_INTS;
     private static final int MAX_LIGHTS = HybridConfig.MAX_EMISSIVE_LIGHTS;
+
+    private static final float[] SRGB_TO_LINEAR_LUT = new float[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            SRGB_TO_LINEAR_LUT[i] = (float) Math.pow(i / 255.0, 2.2);
+        }
+    }
 
     // 32 bytes per EmissiveLight: vec4 posAndRadius, vec4 colorAndPower
     private static final int LIGHT_STRUCT_BYTES = 8 * Float.BYTES;
@@ -124,9 +133,9 @@ public class LightGridManager {
         int camBlockY = Mth.floor(camY);
         int camBlockZ = Mth.floor(camZ);
 
-        int originCellX = Math.floorDiv(camBlockX - 64, CELL_SIZE);
-        int originCellY = Math.floorDiv(camBlockY - 32, CELL_SIZE);
-        int originCellZ = Math.floorDiv(camBlockZ - 64, CELL_SIZE);
+        int originCellX = Math.floorDiv(camBlockX - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+        int originCellY = Math.floorDiv(camBlockY - 32, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+        int originCellZ = Math.floorDiv(camBlockZ - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
 
         int originBlockX = originCellX * CELL_SIZE;
         int originBlockY = originCellY * CELL_SIZE;
@@ -240,17 +249,15 @@ public class LightGridManager {
         if (this.frameLightSig[frameIndex] == this.lastSignature) {
             return;
         }
-        StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
-        long lightsPtr = lightsBuf.getDataPtr();
-        int floatCount = this.activeLightCount * 8;
-        for (int i = 0; i < floatCount; i++) {
-            MemoryUtil.memPutFloat(lightsPtr + (long) i * Float.BYTES, this.cachedLightData[i]);
-        }
-        StorageBuffer fogBuf = this.emissiveFogBuffers[frameIndex];
-        long fogPtr = fogBuf.getDataPtr();
-        int fogFloatCount = this.activeLightCount * 4;
-        for (int i = 0; i < fogFloatCount; i++) {
-            MemoryUtil.memPutFloat(fogPtr + (long) i * Float.BYTES, this.cachedFogData[i]);
+        if (this.activeLightCount > 0) {
+            StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
+            int floatCount = this.activeLightCount * 8;
+            MemoryUtil.memFloatBuffer(lightsBuf.getDataPtr(), floatCount)
+                    .put(this.cachedLightData, 0, floatCount);
+            StorageBuffer fogBuf = this.emissiveFogBuffers[frameIndex];
+            int fogFloatCount = this.activeLightCount * 4;
+            MemoryUtil.memFloatBuffer(fogBuf.getDataPtr(), fogFloatCount)
+                    .put(this.cachedFogData, 0, fogFloatCount);
         }
         this.frameLightSig[frameIndex] = this.lastSignature;
     }
@@ -313,9 +320,9 @@ public class LightGridManager {
                         float relZ = (section.zOffset + lz - originBlockZ) + offZ;
                         float radius = Math.min(48.0f, 10.0f + emission * 2.5f);
 
-                        float r = (float) Math.pow(((rgb24 >> 16) & 0xFF) / 255.0, 2.2);
-                        float g = (float) Math.pow(((rgb24 >> 8) & 0xFF) / 255.0, 2.2);
-                        float b = (float) Math.pow((rgb24 & 0xFF) / 255.0, 2.2);
+                        float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
+                        float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
+                        float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
 
                         int baseIdx = count * 8;
                         this.cachedLightData[baseIdx] = relX;
