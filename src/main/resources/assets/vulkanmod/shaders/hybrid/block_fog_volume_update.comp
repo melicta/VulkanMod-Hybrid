@@ -17,8 +17,11 @@
 //
 // The cell value is the scattered radiance of up to 4 dominant LightGrid emitters,
 // using the same attenuation as the surface lighting (color * power*0.25/(d^2+0.65))
-// with a smooth 16-block scatter window and a voxel-space visibility/transmittance
-// ray (leaves attenuate softly, colored glass tints, opaque/partial blocks block).
+// scaled by each block's per-emitter fog strength (EmissiveFogBuf, parallel to the
+// unchanged EmissiveLightsBuf) with a smooth per-emitter scatter window (radius from
+// the block's fog profile) and a voxel-space visibility/transmittance ray (leaves
+// attenuate softly, colored glass tints, opaque/partial blocks block). Emitters with
+// zero fog strength or radius contribute nothing here while still lighting surfaces.
 // Every cell is evaluated (no inside-solid zeroing: the visibility trace handles walls
 // and emitters and the march terminates at scene depth), and the result is smoothly
 // compressed toward MAX_CELL_LUMINANCE with tanh (no flat clipping plateau).
@@ -67,12 +70,16 @@ layout (binding = 5) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 6, rgba16f) uniform image3D blockFogVolume;
 layout (binding = 7, r32ui) uniform uimage3D blockFogMeta;
 
+// Per-light block-fog profile: x = strength relative to calibration, y = scatter radius
+// in blocks, zw unused. Zero strength or radius means no volumetric contribution.
+layout (binding = 8, std430) readonly buffer EmissiveFogBuf {
+    vec4 fog[];
+};
+
 const ivec3 VOLUME_DIM = ivec3(128, 64, 128);
 const ivec3 VOLUME_MASK = ivec3(127, 63, 127);
 const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
 
-const float SCATTER_RADIUS = 16.0;
-const float SCATTER_RADIUS_SQ = SCATTER_RADIUS * SCATTER_RADIUS;
 const float EMA_ALPHA = 0.25;
 const float MAX_CELL_LUMINANCE = 6.0;
 const int MAX_CANDIDATES = 4;
@@ -104,8 +111,11 @@ uint cellHash(ivec3 cell) {
     return hashUint(h);
 }
 
-float scatterWindow(float distSq) {
-    float r2 = distSq / SCATTER_RADIUS_SQ;
+float scatterWindow(float distSq, float radius) {
+    if (radius <= 0.0) {
+        return 0.0;
+    }
+    float r2 = distSq / (radius * radius);
     if (r2 >= 1.0) {
         return 0.0;
     }
@@ -244,14 +254,21 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (int(lightIdx) >= totalLights) {
             continue;
         }
+        vec4 fogData = fog[lightIdx];
+        float strength = fogData.x;
+        float radius = fogData.y;
+        if (strength <= 0.0 || radius <= 0.0) {
+            continue;
+        }
         EmissiveLight l = lights[lightIdx];
         vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
         vec3 toL = lPosCamRel - centerRel;
         float distSq = dot(toL, toL);
-        if (distSq >= SCATTER_RADIUS_SQ) {
+        if (distSq >= radius * radius) {
             continue;
         }
-        float score = (l.colorAndPower.w / (distSq + 0.65)) * scatterWindow(distSq);
+        float window = scatterWindow(distSq, radius);
+        float score = (l.colorAndPower.w * strength / (distSq + 0.65)) * window;
         if (score <= bestScore[3]) {
             continue;
         }
@@ -274,11 +291,18 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (bestScore[k] <= 0.0) {
             continue;
         }
-        EmissiveLight l = lights[bestIdx[k]];
+        uint lightIdx = bestIdx[k];
+        vec4 fogData = fog[lightIdx];
+        float strength = fogData.x;
+        float radius = fogData.y;
+        if (strength <= 0.0 || radius <= 0.0) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
         vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
         vec3 toL = lPosCamRel - centerRel;
         float distSq = dot(toL, toL);
-        float window = scatterWindow(distSq);
+        float window = scatterWindow(distSq, radius);
         if (window <= 0.0) {
             continue;
         }
@@ -286,8 +310,9 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) {
             continue;
         }
-        // Same falloff as the surface block lighting (direct_lighting.comp).
-        float atten = (l.colorAndPower.w * 0.25) / (distSq + 0.65) * window;
+        // Same falloff as the surface block lighting (direct_lighting.comp), scaled by the
+        // block's per-emitter fog strength.
+        float atten = (l.colorAndPower.w * 0.25 * strength) / (distSq + 0.65) * window;
         accum += l.colorAndPower.rgb * (atten * vis);
     }
     return accum;

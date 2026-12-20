@@ -27,9 +27,12 @@ import static org.lwjgl.vulkan.VK10.*;
  *         index is {@code worldCell & (extent - 1)}, so the volume is anchored to world cells and
  *         never reprojects with the camera. Each frame exactly {@code 1/16} of the world cells
  *         (selected by a hash of the world cell) is re-evaluated: the 4 dominant
- *         {@code LightGrid} emitters are scored deterministically, attenuated with the same
- *         {@code power * 0.25 / (d^2 + 0.65)} falloff as surface lighting, windowed smoothly to
- *         {@code 16} blocks and tested with a voxel visibility/transmittance ray. A per-texel
+ *         {@code LightGrid} emitters (by per-block fog strength and scatter radius) are scored
+ *         deterministically, attenuated with the same {@code power * 0.25 / (d^2 + 0.65)} falloff
+ *         as surface lighting, scaled by the block's fog strength, windowed smoothly to that
+ *         block's per-emitter radius and tested with a voxel visibility/transmittance ray.
+ *         Per-block fog profiles live in {@code EmissiveFogBuf} (parallel to the unchanged
+ *         {@code EmissiveLightsBuf}), so surface lighting/GI are unaffected. A per-texel
  *         {@code R32_UINT} metadata word (24-bit world-cell id + 8-bit frame stamp) makes cells
  *         that changed identity (camera movement, teleport) or missed a cycle replace their
  *         history instead of blending it.</li>
@@ -69,6 +72,7 @@ public class BlockFogManager {
     private ImageDescriptor uVoxelAlbedoDesc;
     private ImageDescriptor uVolumeDesc;
     private ImageDescriptor uMetaDesc;
+    private StorageBufferDescriptor uEmissiveFogDesc;
 
     private ComputePipeline marchPipeline;
     private StorageBufferDescriptor mParamsDesc;
@@ -137,6 +141,7 @@ public class BlockFogManager {
         this.uVoxelAlbedoDesc = new ImageDescriptor(5, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.uVolumeDesc = new ImageDescriptor(6, "image3D", "blockFogVolume", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.uMetaDesc = new ImageDescriptor(7, "uimage3D", "blockFogMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.uEmissiveFogDesc = new StorageBufferDescriptor(8, "EmissiveFogBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.updatePipeline = ComputePipeline.builder("block_fog_volume_update")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_volume_update.comp")
@@ -148,6 +153,7 @@ public class BlockFogManager {
                 .addImageDescriptor(this.uVoxelAlbedoDesc)
                 .addImageDescriptor(this.uVolumeDesc)
                 .addImageDescriptor(this.uMetaDesc)
+                .addStorageBuffer(this.uEmissiveFogDesc)
                 .build();
 
         this.mParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -272,6 +278,7 @@ public class BlockFogManager {
             this.uVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.uVolumeDesc.setImage(this.volume);
             this.uMetaDesc.setImage(this.meta);
+            this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
 
             this.updatePipeline.dispatch(cmd, frameIndex,
                     EXTENT_X / LOCAL_X, EXTENT_Y / LOCAL_Y, EXTENT_Z / LOCAL_Z);

@@ -7,6 +7,7 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.AbstractCandleBlock;
 import net.minecraft.world.level.block.BeaconBeamBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -29,10 +30,47 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class VoxelBlockClassifier {
 
+    private record FogProfile(float strength, float radius) {
+    }
+
+    private static final FogProfile LAVA_FOG = new FogProfile(1.00f, 18.0f);
+    private static final FogProfile CANDLE_FOG = new FogProfile(0.15f, 8.0f);
+    private static final IdentityHashMap<Block, FogProfile> FOG_PROFILES = new IdentityHashMap<>();
     private static final IdentityHashMap<Block, Integer> EMISSIVE_COLOR_OVERRIDES = new IdentityHashMap<>();
     private static final ConcurrentHashMap<BlockState, Integer> STATIC_COLOR_CACHE = new ConcurrentHashMap<>(512);
 
     static {
+        // Block-fog profiles: strength relative to the field calibration and scatter radius in blocks.
+        // Emissive blocks absent from this table contribute nothing to the block-fog volume (they
+        // still light surfaces/GI normally). Lava is handled separately via isLava (covers flowing
+        // lava) and all candle blocks via AbstractCandleBlock.
+        FOG_PROFILES.put(Blocks.BEACON, new FogProfile(1.25f, 24.0f));
+        FOG_PROFILES.put(Blocks.GLOWSTONE, new FogProfile(0.90f, 16.0f));
+        FOG_PROFILES.put(Blocks.SEA_LANTERN, new FogProfile(0.85f, 16.0f));
+        FOG_PROFILES.put(Blocks.SHROOMLIGHT, new FogProfile(0.85f, 15.0f));
+        FOG_PROFILES.put(Blocks.OCHRE_FROGLIGHT, new FogProfile(0.80f, 15.0f));
+        FOG_PROFILES.put(Blocks.VERDANT_FROGLIGHT, new FogProfile(0.80f, 15.0f));
+        FOG_PROFILES.put(Blocks.PEARLESCENT_FROGLIGHT, new FogProfile(0.80f, 15.0f));
+        FOG_PROFILES.put(Blocks.CAMPFIRE, new FogProfile(0.80f, 13.0f));
+        FOG_PROFILES.put(Blocks.SOUL_CAMPFIRE, new FogProfile(0.65f, 12.0f));
+        FOG_PROFILES.put(Blocks.NETHER_PORTAL, new FogProfile(0.55f, 14.0f));
+        FOG_PROFILES.put(Blocks.RESPAWN_ANCHOR, new FogProfile(0.75f, 14.0f));
+        FOG_PROFILES.put(Blocks.END_PORTAL, new FogProfile(0.55f, 13.0f));
+        FOG_PROFILES.put(Blocks.END_GATEWAY, new FogProfile(0.50f, 12.0f));
+        FOG_PROFILES.put(Blocks.JACK_O_LANTERN, new FogProfile(0.45f, 11.0f));
+        FOG_PROFILES.put(Blocks.END_ROD, new FogProfile(0.40f, 11.0f));
+        FOG_PROFILES.put(Blocks.CRYING_OBSIDIAN, new FogProfile(0.30f, 10.0f));
+        FOG_PROFILES.put(Blocks.MAGMA_BLOCK, new FogProfile(0.20f, 9.0f));
+        FOG_PROFILES.put(Blocks.TORCH, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.WALL_TORCH, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.SOUL_TORCH, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.SOUL_WALL_TORCH, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.LANTERN, new FogProfile(0.25f, 11.0f));
+        FOG_PROFILES.put(Blocks.SOUL_LANTERN, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.REDSTONE_LAMP, new FogProfile(0.20f, 11.0f));
+        FOG_PROFILES.put(Blocks.REDSTONE_TORCH, new FogProfile(0.10f, 6.0f));
+        FOG_PROFILES.put(Blocks.REDSTONE_WALL_TORCH, new FogProfile(0.10f, 6.0f));
+
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.LAVA, 0xFF5A10);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.GLOWSTONE, 0xFFD478);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.SEA_LANTERN, 0xB8F0E8);
@@ -84,9 +122,16 @@ public final class VoxelBlockClassifier {
     }
 
     public static int classifyAndPack(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos, int[] outExtra) {
-        if (outExtra != null && outExtra.length >= 2) {
-            outExtra[0] = VoxelSectionData.FULL_AABB;
-            outExtra[1] = 0;
+        if (outExtra != null) {
+            if (outExtra.length >= 1) {
+                outExtra[0] = VoxelSectionData.FULL_AABB;
+            }
+            if (outExtra.length >= 2) {
+                outExtra[1] = 0;
+            }
+            if (outExtra.length >= 3) {
+                outExtra[2] = 0;
+            }
         }
 
         boolean hasFluid = !fluidState.isEmpty();
@@ -100,6 +145,9 @@ public final class VoxelBlockClassifier {
         int type;
         if (emission > 0) {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
+            if (outExtra != null && outExtra.length >= 3) {
+                outExtra[2] = resolveFogParams(state, isLava);
+            }
             if (!isLava) {
                 VoxelShape shape = state.getShape(region, pos);
                 if (!shape.isEmpty()) {
@@ -162,6 +210,18 @@ public final class VoxelBlockClassifier {
 
         int rgb24 = resolveRgb24(state, fluidState, region, pos, type);
         return VoxelSectionData.packVoxel(type, emission, rgb24);
+    }
+
+    private static int resolveFogParams(BlockState state, boolean isLava) {
+        if (isLava) {
+            return VoxelSectionData.packFogParams(LAVA_FOG.strength(), LAVA_FOG.radius());
+        }
+        Block block = state.getBlock();
+        FogProfile profile = FOG_PROFILES.get(block);
+        if (profile == null && block instanceof AbstractCandleBlock) {
+            profile = CANDLE_FOG;
+        }
+        return profile != null ? VoxelSectionData.packFogParams(profile.strength(), profile.radius()) : 0;
     }
 
     private static int resolveRgb24(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos, int type) {

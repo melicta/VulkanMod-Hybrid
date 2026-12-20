@@ -105,7 +105,7 @@ public class BuildTask extends ChunkTask {
         final boolean collectVoxels = HybridConfig.ENABLED;
         final int[] voxelData = collectVoxels ? new int[VoxelSectionData.VOXELS_PER_SECTION] : null;
         int[] aabbData = null;
-        final int[] voxelExtra = collectVoxels ? new int[2] : null;
+        final int[] voxelExtra = collectVoxels ? new int[3] : null;
         int[] emissiveBuf = null;
         int emissiveIntCount = 0;
         boolean voxelNonEmpty = false;
@@ -151,13 +151,14 @@ public class BuildTask extends ChunkTask {
                                 voxelHasColoredGlass = true;
                             } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
                                 if (emissiveBuf == null) {
-                                    emissiveBuf = new int[32];
-                                } else if (emissiveIntCount + 2 > emissiveBuf.length) {
+                                    emissiveBuf = new int[48];
+                                } else if (emissiveIntCount + 3 > emissiveBuf.length) {
                                     emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
                                 }
                                 int emission = (packedVoxel >>> 24) & 0xF;
                                 emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
                                 emissiveBuf[emissiveIntCount++] = packedVoxel & 0x00FFFFFF;
+                                emissiveBuf[emissiveIntCount++] = voxelExtra[2];
                             }
                         }
                     }

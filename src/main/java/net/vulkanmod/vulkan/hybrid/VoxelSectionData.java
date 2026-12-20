@@ -27,9 +27,10 @@ public final class VoxelSectionData {
     public final int[] aabbData;
 
     /**
-     * Compact emissive block pairs (2 ints per emissive block):
-     * {@code [2*i+0] = lx | (ly << 4) | (lz << 8) | (emission << 12) | (subX << 16) | (subY << 20) | (subZ << 24) | (hasSub << 28)},
-     * {@code [2*i+1] = rgb24}.
+     * Compact emissive block triples (3 ints per emissive block):
+     * {@code [3*i+0] = lx | (ly << 4) | (lz << 8) | (emission << 12) | (subX << 16) | (subY << 20) | (subZ << 24) | (hasSub << 28)},
+     * {@code [3*i+1] = rgb24},
+     * {@code [3*i+2] = fogParams (low 8 bits quantized strength 0..1.5, next 8 bits radius in half-blocks)}.
      */
     public final int[] packedEmissives;
 
@@ -71,11 +72,30 @@ public final class VoxelSectionData {
     }
 
     public int emissiveCount() {
-        return this.packedEmissives.length >> 1;
+        return this.packedEmissives.length / 3;
     }
 
     public static int packVoxel(int type, int emission, int rgb24) {
         return ((type & 0xF) << 28) | ((emission & 0xF) << 24) | (rgb24 & 0x00FFFFFF);
+    }
+
+    /**
+     * Packs per-block block-fog strength (clamped to {@code 0..1.5}) and scatter radius
+     * (blocks, quantized in half-blocks) into one int. Zero means "no volumetric contribution".
+     */
+    public static int packFogParams(float strength, float radius) {
+        float clampedStrength = Math.max(0.0f, Math.min(1.5f, strength));
+        int quantizedStrength = Math.round(clampedStrength * (255.0f / 1.5f));
+        int quantizedRadius = Math.max(0, Math.min(255, Math.round(radius * 2.0f)));
+        return (quantizedStrength & 0xFF) | ((quantizedRadius & 0xFF) << 8);
+    }
+
+    public static float unpackFogStrength(int fogParams) {
+        return (fogParams & 0xFF) * (1.5f / 255.0f);
+    }
+
+    public static float unpackFogRadius(int fogParams) {
+        return ((fogParams >> 8) & 0xFF) * 0.5f;
     }
 
     public static int packAabb24(int minX, int minY, int minZ, int maxXm1, int maxYm1, int maxZm1) {

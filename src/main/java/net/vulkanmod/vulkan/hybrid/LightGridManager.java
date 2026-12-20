@@ -27,6 +27,11 @@ import static org.lwjgl.vulkan.VK10.*;
  * Gathers active {@code EmissiveBlock}s around the camera into {@code EmissiveLights}
  * and builds the toroidal {@code 64x32x64} (2x2x2-block cell) {@code LightGrid} SSBO via
  * {@code light_grid_build.comp}.
+ *
+ * <p>In parallel it fills a per-frame host-mapped {@code EmissiveFogBuf} holding
+ * {@code vec4(strength, radius, 0, 0)} per light index (from each emissive block's fog
+ * profile) for {@code block_fog_volume_update.comp}. Surface lighting/GI keep reading the
+ * unmodified {@code EmissiveLightsBuf}.</p>
  */
 public class LightGridManager {
 
@@ -42,6 +47,7 @@ public class LightGridManager {
     private StorageBuffer lightGridBuffer;
     private StorageBuffer[] paramsBuffers;
     private StorageBuffer[] emissiveLightBuffers;
+    private StorageBuffer[] emissiveFogBuffers;
 
     private ComputePipeline buildPipeline;
     private StorageBufferDescriptor paramsDesc;
@@ -53,6 +59,8 @@ public class LightGridManager {
     private int gridOriginCellZ;
     private int activeLightCount = 0;
     private final float[] cachedLightData = new float[MAX_LIGHTS * 8];
+    // 16 bytes per light: vec4(fogStrength, fogRadius, 0, 0) parallel to emissiveLightBuffers.
+    private final float[] cachedFogData = new float[MAX_LIGHTS * 4];
     private long[] frameLightSig = new long[0];
 
     private long lastSignature = Long.MIN_VALUE;
@@ -79,12 +87,15 @@ public class LightGridManager {
     private void allocatePerFrameBuffers(int framesNum) {
         this.paramsBuffers = new StorageBuffer[framesNum];
         this.emissiveLightBuffers = new StorageBuffer[framesNum];
+        this.emissiveFogBuffers = new StorageBuffer[framesNum];
         this.frameLightSig = new long[framesNum];
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
         long lightsBytes = (long) MAX_LIGHTS * LIGHT_STRUCT_BYTES;
+        long fogBytes = (long) MAX_LIGHTS * 4L * Float.BYTES;
         for (int i = 0; i < framesNum; i++) {
             this.paramsBuffers[i] = new StorageBuffer("Hybrid LightGridParams_" + i, 4L * Integer.BYTES, MemoryTypes.HOST_MEM);
             this.emissiveLightBuffers[i] = new StorageBuffer("Hybrid EmissiveLights_" + i, lightsBytes, MemoryTypes.HOST_MEM);
+            this.emissiveFogBuffers[i] = new StorageBuffer("Hybrid EmissiveFog_" + i, fogBytes, MemoryTypes.HOST_MEM);
         }
     }
 
@@ -220,7 +231,10 @@ public class LightGridManager {
     }
 
     private void syncPerFrameLightsBuffer(int frameIndex) {
-        if (this.emissiveLightBuffers == null || frameIndex < 0 || frameIndex >= this.emissiveLightBuffers.length) {
+        if (this.emissiveLightBuffers == null || this.emissiveFogBuffers == null
+                || frameIndex < 0
+                || frameIndex >= this.emissiveLightBuffers.length
+                || frameIndex >= this.emissiveFogBuffers.length) {
             return;
         }
         if (this.frameLightSig[frameIndex] == this.lastSignature) {
@@ -231,6 +245,12 @@ public class LightGridManager {
         int floatCount = this.activeLightCount * 8;
         for (int i = 0; i < floatCount; i++) {
             MemoryUtil.memPutFloat(lightsPtr + (long) i * Float.BYTES, this.cachedLightData[i]);
+        }
+        StorageBuffer fogBuf = this.emissiveFogBuffers[frameIndex];
+        long fogPtr = fogBuf.getDataPtr();
+        int fogFloatCount = this.activeLightCount * 4;
+        for (int i = 0; i < fogFloatCount; i++) {
+            MemoryUtil.memPutFloat(fogPtr + (long) i * Float.BYTES, this.cachedFogData[i]);
         }
         this.frameLightSig[frameIndex] = this.lastSignature;
     }
@@ -270,8 +290,10 @@ public class LightGridManager {
                     int[] packed = vox.packedEmissives;
                     int emissiveCount = vox.emissiveCount();
                     for (int i = 0; i < emissiveCount && count < MAX_LIGHTS; i++) {
-                        int meta = packed[i * 2];
-                        int rgb24 = packed[i * 2 + 1];
+                        int packedBase = i * 3;
+                        int meta = packed[packedBase];
+                        int rgb24 = packed[packedBase + 1];
+                        int fogParams = packed[packedBase + 2];
 
                         int lx = meta & 0xF;
                         int ly = (meta >> 4) & 0xF;
@@ -304,6 +326,12 @@ public class LightGridManager {
                         this.cachedLightData[baseIdx + 5] = g;
                         this.cachedLightData[baseIdx + 6] = b;
                         this.cachedLightData[baseIdx + 7] = (float) emission;
+
+                        int fogBaseIdx = count * 4;
+                        this.cachedFogData[fogBaseIdx] = VoxelSectionData.unpackFogStrength(fogParams);
+                        this.cachedFogData[fogBaseIdx + 1] = VoxelSectionData.unpackFogRadius(fogParams);
+                        this.cachedFogData[fogBaseIdx + 2] = 0.0f;
+                        this.cachedFogData[fogBaseIdx + 3] = 0.0f;
                         count++;
                     }
                 }
@@ -329,6 +357,14 @@ public class LightGridManager {
             }
             this.emissiveLightBuffers = null;
         }
+        if (this.emissiveFogBuffers != null) {
+            for (StorageBuffer buf : this.emissiveFogBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.emissiveFogBuffers = null;
+        }
     }
 
     public void cleanUp() {
@@ -349,6 +385,10 @@ public class LightGridManager {
 
     public StorageBuffer getActiveEmissiveLightsBuffer(int frameIndex) {
         return this.emissiveLightBuffers != null ? this.emissiveLightBuffers[frameIndex] : null;
+    }
+
+    public StorageBuffer getActiveEmissiveFogBuffer(int frameIndex) {
+        return this.emissiveFogBuffers != null ? this.emissiveFogBuffers[frameIndex] : null;
     }
 
     public int getActiveLightCount() {
