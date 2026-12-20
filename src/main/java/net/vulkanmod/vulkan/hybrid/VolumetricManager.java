@@ -94,7 +94,6 @@ public class VolumetricManager {
     private ImageDescriptor mEmissiveDesc;
     private ImageDescriptor mSunDesc;
     private ImageDescriptor mDenoisedDesc;
-    private ImageDescriptor mSpecularDesc;
     private ImageDescriptor mCloudDesc;
     private ImageDescriptor mFroxelAccumDesc;
     private ImageDescriptor mBlockFogDesc;
@@ -221,7 +220,6 @@ public class VolumetricManager {
         this.mEmissiveDesc = new ImageDescriptor(4, "sampler2D", "gEmissive", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mSunDesc = new ImageDescriptor(5, "sampler2D", "sunIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mDenoisedDesc = new ImageDescriptor(6, "sampler2D", "denoisedIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.mSpecularDesc = new ImageDescriptor(7, "sampler2D", "specularIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mCloudDesc = new ImageDescriptor(8, "sampler2D", "cloudHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mFroxelAccumDesc = new ImageDescriptor(9, "sampler3D", "froxelAccum", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mBlockFogDesc = new ImageDescriptor(11, "sampler2D", "blockFogHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -236,7 +234,6 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mEmissiveDesc)
                 .addImageDescriptor(this.mSunDesc)
                 .addImageDescriptor(this.mDenoisedDesc)
-                .addImageDescriptor(this.mSpecularDesc)
                 .addImageDescriptor(this.mCloudDesc)
                 .addImageDescriptor(this.mFroxelAccumDesc)
                 .addImageDescriptor(this.mBlockFogDesc)
@@ -373,7 +370,6 @@ public class VolumetricManager {
             this.mEmissiveDesc.setImage(gbuffer.getEmissive());
             this.mSunDesc.setImage(directLight.getSunIrradiance());
             this.mDenoisedDesc.setImage(svgf.getDenoisedIrradiance());
-            this.mSpecularDesc.setImage(giManager.getSpecularIrradiance());
             this.mCloudDesc.setImage(outCloud);
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
             this.mBlockFogDesc.setImage(this.blockFog != null ? this.blockFog.getHalfFog() : this.hdrColor);

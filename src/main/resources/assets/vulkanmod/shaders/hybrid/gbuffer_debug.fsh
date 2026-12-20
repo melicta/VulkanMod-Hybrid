@@ -25,7 +25,6 @@ layout (binding = 9, std430) readonly buffer LightGridBuf {
 
 layout (binding = 10) uniform sampler2D GDepth;
 layout (binding = 11) uniform sampler2D GDenoisedLight;
-layout (binding = 12) uniform sampler2D GSpecularLight;
 layout (binding = 13) uniform sampler2D GGiHalf;
 layout (binding = 14) uniform sampler2D GSunLight;
 layout (binding = 15) uniform sampler2D GHdrColor;

@@ -207,11 +207,10 @@ public class HybridWorldRenderer {
                 .addImageDescriptor(8, "usampler3D", "VoxelSupermask", 7)
                 .addImageDescriptor(10, "sampler2D", "GDepth", 8)
                 .addImageDescriptor(11, "sampler2D", "GDenoisedLight", 9)
-                .addImageDescriptor(12, "sampler2D", "GSpecularLight", 10)
-                .addImageDescriptor(13, "sampler2D", "GGiHalf", 11)
-                .addImageDescriptor(14, "sampler2D", "GSunLight", 12)
-                .addImageDescriptor(15, "sampler2D", "GHdrColor", 13)
-                .addImageDescriptor(16, "sampler2D", "GLdrDisplay", 14)
+                .addImageDescriptor(13, "sampler2D", "GGiHalf", 10)
+                .addImageDescriptor(14, "sampler2D", "GSunLight", 11)
+                .addImageDescriptor(15, "sampler2D", "GHdrColor", 12)
+                .addImageDescriptor(16, "sampler2D", "GLdrDisplay", 13)
                 .build();
 
         this.debugLightGridDesc = new StorageBufferDescriptor(9, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -592,11 +591,10 @@ public class HybridWorldRenderer {
         VTextureSelector.bindTexture(7, this.voxelWorldManager.getVoxelSupermask());
         VTextureSelector.bindTexture(8, this.mrtGbuffer.getDepth());
         VTextureSelector.bindTexture(9, this.svgfDenoiserManager.getDenoisedIrradiance());
-        VTextureSelector.bindTexture(10, this.giManager.getSpecularIrradiance());
-        VTextureSelector.bindTexture(11, this.giManager.getGiPrefilteredHalf());
-        VTextureSelector.bindTexture(12, this.directLightManager.getSunIrradiance());
-        VTextureSelector.bindTexture(13, this.volumetricManager.getHdrColor());
-        VTextureSelector.bindTexture(14, this.upscalerManager.getLdrDisplay());
+        VTextureSelector.bindTexture(10, this.giManager.getGiPrefilteredHalf());
+        VTextureSelector.bindTexture(11, this.directLightManager.getSunIrradiance());
+        VTextureSelector.bindTexture(12, this.volumetricManager.getHdrColor());
+        VTextureSelector.bindTexture(13, this.upscalerManager.getLdrDisplay());
         this.debugLightGridDesc.setBuffer(this.lightGridManager.getLightGridBuffer());
 
         renderer.uploadAndBindUBOs(this.debugCompositePipeline);

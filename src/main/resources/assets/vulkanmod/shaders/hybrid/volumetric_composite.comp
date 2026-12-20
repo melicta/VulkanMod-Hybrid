@@ -29,7 +29,6 @@ layout (binding = 3) uniform sampler2D gNormalMat;
 layout (binding = 4) uniform sampler2D gEmissive;
 layout (binding = 5) uniform sampler2D sunIrradiance;
 layout (binding = 6) uniform sampler2D denoisedIrradiance;
-layout (binding = 7) uniform sampler2D specularIrradiance;
 layout (binding = 8) uniform sampler2D cloudHalf;
 layout (binding = 9) uniform sampler3D froxelAccum;
 layout (binding = 11) uniform sampler2D blockFogHalf;
@@ -164,9 +163,8 @@ void main() {
         } else {
             vec3 sun = texelFetch(sunIrradiance, px, 0).rgb;
             vec3 denoised = texelFetch(denoisedIrradiance, px, 0).rgb;
-            vec3 specular = texelFetch(specularIrradiance, px, 0).rgb;
             vec3 emissive = texelFetch(gEmissive, px, 0).rgb;
-            hdr = albedoLinear * (sun + denoised + vec3(0.005)) + specular + emissive;
+            hdr = albedoLinear * (sun + denoised + vec3(0.005)) + emissive;
         }
 
         vec3 camRelPos = reconstructCamRelPos(uv, depth);

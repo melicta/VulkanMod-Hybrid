@@ -43,7 +43,6 @@ public class GiManager {
     private final VulkanImage[] ircVolume = new VulkanImage[2];
     private VulkanImage giDiffuseHalf;
     private VulkanImage giPrefilteredHalf;
-    private VulkanImage specularIrradiance;
 
     private StorageBuffer[] paramsBuffers;
     private StorageBuffer[] prefilterParamsBuffers;
@@ -81,20 +80,6 @@ public class GiManager {
     private ImageDescriptor pNormalDesc;
     private ImageDescriptor pInGiDesc;
     private ImageDescriptor pOutGiPrefDesc;
-
-    private ComputePipeline specularPipeline;
-    private StorageBufferDescriptor sParamsDesc;
-    private ImageDescriptor sDepthDesc;
-    private ImageDescriptor sNormalDesc;
-    private ImageDescriptor sAlbedoDesc;
-    private ImageDescriptor sEmissiveDesc;
-    private ImageDescriptor sDirectDesc;
-    private ImageDescriptor sShadowDesc;
-    private ImageDescriptor sVoxelOccDesc;
-    private ImageDescriptor sVoxelAlbedoDesc;
-    private ImageDescriptor sVoxelMaskDesc;
-    private ImageDescriptor sIrcDesc;
-    private ImageDescriptor sOutSpecDesc;
 
     private int ircPing = 0;
     private int frameCounter = 0;
@@ -143,14 +128,6 @@ public class GiManager {
 
         this.giPrefilteredHalf = VulkanImage.builder(this.giWidth, this.giHeight)
                 .setName("Hybrid GiPrefilteredHalf")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
-
-        this.specularIrradiance = VulkanImage.builder(this.renderWidth, this.renderHeight)
-                .setName("Hybrid SpecularIrradiance")
                 .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(true)
@@ -238,35 +215,6 @@ public class GiManager {
                 .addImageDescriptor(this.pInGiDesc)
                 .addImageDescriptor(this.pOutGiPrefDesc)
                 .build();
-
-        this.sParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.sDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sAlbedoDesc = new ImageDescriptor(3, "sampler2D", "gAlbedo", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sEmissiveDesc = new ImageDescriptor(4, "sampler2D", "gEmissive", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sDirectDesc = new ImageDescriptor(5, "sampler2D", "directIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sShadowDesc = new ImageDescriptor(6, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sVoxelOccDesc = new ImageDescriptor(7, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sVoxelAlbedoDesc = new ImageDescriptor(8, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sVoxelMaskDesc = new ImageDescriptor(9, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sIrcDesc = new ImageDescriptor(10, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.sOutSpecDesc = new ImageDescriptor(11, "image2D", "outSpecularIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-
-        this.specularPipeline = ComputePipeline.builder("specular_hybrid")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/specular_hybrid.comp")
-                .addStorageBuffer(this.sParamsDesc)
-                .addImageDescriptor(this.sDepthDesc)
-                .addImageDescriptor(this.sNormalDesc)
-                .addImageDescriptor(this.sAlbedoDesc)
-                .addImageDescriptor(this.sEmissiveDesc)
-                .addImageDescriptor(this.sDirectDesc)
-                .addImageDescriptor(this.sShadowDesc)
-                .addImageDescriptor(this.sVoxelOccDesc)
-                .addImageDescriptor(this.sVoxelAlbedoDesc)
-                .addImageDescriptor(this.sVoxelMaskDesc)
-                .addImageDescriptor(this.sIrcDesc)
-                .addImageDescriptor(this.sOutSpecDesc)
-                .build();
     }
 
     public void resize(int newRenderWidth, int newRenderHeight) {
@@ -289,9 +237,6 @@ public class GiManager {
         }
         if (this.prefilterPipeline != null) {
             this.prefilterPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.specularPipeline != null) {
-            this.specularPipeline.recreateDescriptorSets(newFramesNum);
         }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
@@ -345,12 +290,11 @@ public class GiManager {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
 
-            // 2. Half-res Diffuse GI + Full-res Hybrid Specular
+            // 2. Half-res Diffuse GI + Bilateral Prefilter
             GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
-            Renderer.pushDebugSection("Hybrid_DiffuseGI_Specular");
+            Renderer.pushDebugSection("Hybrid_DiffuseGI");
 
             transitionToComputeWrite(cmd, stack, this.giDiffuseHalf);
-            transitionToComputeWrite(cmd, stack, this.specularIrradiance);
 
             this.gParamsDesc.setBuffer(paramsBuf);
             this.gLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -392,25 +336,7 @@ public class GiManager {
             this.pOutGiPrefDesc.setImage(this.giPrefilteredHalf);
             this.prefilterPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
-            this.sParamsDesc.setBuffer(paramsBuf);
-            this.sDepthDesc.setImage(gbuffer.getDepth());
-            this.sNormalDesc.setImage(gbuffer.getNormalMat());
-            this.sAlbedoDesc.setImage(gbuffer.getAlbedo());
-            this.sEmissiveDesc.setImage(gbuffer.getEmissive());
-            this.sDirectDesc.setImage(directIrradiance);
-            this.sShadowDesc.setImage(shadowMap.getDepthImage());
-            this.sVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
-            this.sVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
-            this.sVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.sIrcDesc.setImage(outIrc);
-            this.sOutSpecDesc.setImage(this.specularIrradiance);
-
-            int fullGx = (this.renderWidth + 7) / 8;
-            int fullGy = (this.renderHeight + 7) / 8;
-            this.specularPipeline.dispatch(cmd, frameIndex, fullGx, fullGy, 1);
-
             transitionComputeWriteToShaderRead(cmd, stack, this.giPrefilteredHalf);
-            transitionComputeWriteToShaderRead(cmd, stack, this.specularIrradiance);
 
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
@@ -561,10 +487,6 @@ public class GiManager {
             this.giPrefilteredHalf.free();
             this.giPrefilteredHalf = null;
         }
-        if (this.specularIrradiance != null) {
-            this.specularIrradiance.free();
-            this.specularIrradiance = null;
-        }
     }
 
     private void freeParamsBuffers() {
@@ -599,10 +521,6 @@ public class GiManager {
             this.prefilterPipeline.cleanUp();
             this.prefilterPipeline = null;
         }
-        if (this.specularPipeline != null) {
-            this.specularPipeline.cleanUp();
-            this.specularPipeline = null;
-        }
         freeParamsBuffers();
         freeScreenTargets();
         for (int i = 0; i < 2; i++) {
@@ -619,10 +537,6 @@ public class GiManager {
 
     public VulkanImage getGiPrefilteredHalf() {
         return this.giPrefilteredHalf;
-    }
-
-    public VulkanImage getSpecularIrradiance() {
-        return this.specularIrradiance;
     }
 
     public VulkanImage getIrcReadImage() {
