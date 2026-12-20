@@ -34,9 +34,8 @@ layout (binding = 3) uniform usampler3D voxelOccupancy;
 layout (binding = 4) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 5) uniform usampler3D voxelSupermask;
 layout (binding = 6) uniform sampler2D shadowMap;
-layout (binding = 7) uniform sampler3D inIrc;
 
-layout (binding = 8, rgba16f) uniform writeonly image3D outIrc;
+layout (binding = 8, rgba16f) uniform image3D ioIrc;
 
 uint hashUint(uint x) {
     x ^= x >> 16u;
@@ -115,12 +114,17 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
 }
 
 vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
-    // Solid voxels store vec4(0.0) in inIrc and air voxels store vec4(rad, 1.0),
-    // so hardware trilinear filtering + alpha normalization discards solid corners in 1 fetch.
-    vec3 clamped = clamp(sampleWin, vec3(0.5), vec3(127.5));
-    vec3 ircUV = (clamped + vec3(originMod)) / 128.0;
-    vec4 ircVal = texture(inIrc, ircUV);
-    return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
+    ivec3 c = clamp(ivec3(floor(sampleWin)), ivec3(0), ivec3(127));
+    vec4 ircVal = imageLoad(ioIrc, (c + originMod) & 127);
+    return (ircVal.a > 0.5) ? ircVal.rgb : vec3(0.0);
+}
+
+vec3 safeInvDir(vec3 d) {
+    return 1.0 / vec3(
+        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
+        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
+        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
+    );
 }
 
 vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
@@ -134,14 +138,16 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     ivec3 targetVoxel = ivec3(floor(lightPosWin));
 
     vec3 p = startWin + rayDir * 0.04;
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
-    for (int iter = 0; iter < 18; ++iter) {
+    for (int iter = 0; iter < 10; ++iter) {
         if (t >= targetDist) {
             break;
         }
@@ -153,7 +159,10 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
             return transmittance;
         }
         ivec3 bCoord = vCoord >> 2;
-        uint brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
         if ((brickMask & 1u) == 0u) {
             vec3 tMax = ((vec3(bCoord) + dirStep) * 4.0 - p) * invDir;
             float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
@@ -266,10 +275,12 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
 }
 
 vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     vec3 p = startWin + rayDir * 0.55;
     vec3 hitNormal = -rayDir;
@@ -282,8 +293,10 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
 
         ivec3 vCoord = ivec3(floor(p));
         ivec3 bCoord = vCoord >> 2;
-        ivec3 brickTex = (bCoord + brickOriginMod) & 31;
-        uint brickMask = texelFetch(voxelSupermask, brickTex, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
 
         if ((brickMask & 1u) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
@@ -324,12 +337,17 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                     vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
                     vec3 camRelPos = hitP - params.voxelCamOffset.xyz;
 
-                    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                    float ndotl = (vType == 2u)
-                        ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
-                        : max(dot(surfN, sunDir), 0.0);
-                    float vis = (ndotl > 0.0) ? evalSunShadowFast(camRelPos, surfN) : 0.0;
-                    vec3 directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                    vec3 directSun = vec3(0.0);
+                    if (params.sunColorAndIntensity.w > 0.001) {
+                        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                        float ndotl = (vType == 2u)
+                            ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                            : max(dot(surfN, sunDir), 0.0);
+                        if (ndotl > 0.0) {
+                            float vis = evalSunShadowFast(camRelPos, surfN);
+                            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                        }
+                    }
 
                     vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, camRelPos, rng);
 
@@ -361,7 +379,18 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
 }
 
 void main() {
-    ivec3 vCoord = ivec3(gl_GlobalInvocationID.xyz);
+    int frameCounter = params.voxelOriginMod.w;
+    bool fullSweep = (params.lightGridOriginCell.w == 0) || any(notEqual(params.originSecDelta.xyz, ivec3(0)));
+
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 vCoord;
+    if (fullSweep) {
+        vCoord = gid;
+    } else {
+        // Compact 1/4 checkerboard dispatch (128x128x32 = 524,288 threads, 100% warp occupancy)
+        int zOff = (-(gid.x + gid.y + frameCounter)) & 3;
+        vCoord = ivec3(gid.x, gid.y, gid.z * 4 + zOff);
+    }
     if (any(greaterThanEqual(vCoord, ivec3(128)))) {
         return;
     }
@@ -369,12 +398,21 @@ void main() {
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 texCoord = (vCoord + originMod) & 127;
 
-    ivec3 oldWinCoord = vCoord + params.originSecDelta.xyz * 16;
-    bool inPrevWindow = (params.lightGridOriginCell.w != 0)
-            && all(greaterThanEqual(oldWinCoord, ivec3(0)))
-            && all(lessThan(oldWinCoord, ivec3(128)));
-
-    vec4 prevVal = inPrevWindow ? texelFetch(inIrc, texCoord, 0) : vec4(0.0);
+    if (fullSweep) {
+        ivec3 oldWinCoord = vCoord + params.originSecDelta.xyz * 16;
+        bool inPrevWindow = (params.lightGridOriginCell.w != 0)
+                && all(greaterThanEqual(oldWinCoord, ivec3(0)))
+                && all(lessThan(oldWinCoord, ivec3(128)));
+        if (!inPrevWindow) {
+            // Clear newly-wrapped slab immediately without tracing 262K rays in one frame;
+            // voxels with alpha < 0.5 initialize smoothly at alpha=1.0 over the next 4 frames.
+            imageStore(ioIrc, texCoord, vec4(0.0));
+            return;
+        }
+        if (((vCoord.x + vCoord.y + vCoord.z + frameCounter) & 3) != 0) {
+            return;
+        }
+    }
 
     // Skip empty high-sky bricks that have no occupied 4x4x4 neighborhood
     ivec3 bCoord = vCoord >> 2;
@@ -400,7 +438,6 @@ void main() {
         }
 
         if (!nearOccupied) {
-            imageStore(outIrc, texCoord, prevVal);
             return;
         }
     }
@@ -409,26 +446,19 @@ void main() {
     uint centerType = (centerOcc >> 28u) & 0xFu;
     if (centerOcc != 0u && centerType != 3u && centerType != 5u && centerType != 6u && centerType != 7u) {
         // Keep solid wall voxels strictly vec4(0.0) immediately so neighboring room lights NEVER bleed across a 1-block wall.
-        imageStore(outIrc, texCoord, vec4(0.0));
+        imageStore(ioIrc, texCoord, vec4(0.0));
         return;
     }
 
-    int frameCounter = params.voxelOriginMod.w;
+    vec4 prevVal = imageLoad(ioIrc, texCoord);
     bool needsInit = (prevVal.a < 0.5);
-    bool strideMatch = (((vCoord.x + vCoord.y + vCoord.z + frameCounter) & 3) == 0);
-    if (!needsInit && !strideMatch) {
-        imageStore(outIrc, texCoord, prevVal);
-        return;
-    }
 
     uint rng = hashUint(uint(vCoord.x) * 73856093u ^ uint(vCoord.y) * 19349663u ^ uint(vCoord.z) * 83492791u ^ uint(frameCounter) * 2654435761u);
     vec3 startWin = vec3(vCoord) + 0.5;
 
-    vec3 r0 = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng);
-    vec3 r1 = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng);
-    vec3 rad = min(0.5 * (r0 + r1), vec3(16.0));
+    vec3 rad = min(traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng), vec3(16.0));
 
-    float alpha = needsInit ? 1.0 : 0.05;
+    float alpha = needsInit ? 1.0 : 0.06;
     vec3 blended = mix(prevVal.rgb, rad, alpha);
-    imageStore(outIrc, texCoord, vec4(blended, 1.0));
+    imageStore(ioIrc, texCoord, vec4(blended, 1.0));
 }

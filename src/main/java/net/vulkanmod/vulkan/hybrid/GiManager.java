@@ -40,7 +40,7 @@ public class GiManager {
     private int giWidth;
     private int giHeight;
 
-    private final VulkanImage[] ircVolume = new VulkanImage[2];
+    private VulkanImage ircVolume;
     private VulkanImage giDiffuseHalf;
     private VulkanImage giPrefilteredHalf;
 
@@ -55,8 +55,7 @@ public class GiManager {
     private ImageDescriptor iVoxelAlbedoDesc;
     private ImageDescriptor iVoxelMaskDesc;
     private ImageDescriptor iShadowDesc;
-    private ImageDescriptor iInIrcDesc;
-    private ImageDescriptor iOutIrcDesc;
+    private ImageDescriptor iIoIrcDesc;
 
     private ComputePipeline diffusePipeline;
     private StorageBufferDescriptor gParamsDesc;
@@ -81,7 +80,6 @@ public class GiManager {
     private ImageDescriptor pInGiDesc;
     private ImageDescriptor pOutGiPrefDesc;
 
-    private int ircPing = 0;
     private int frameCounter = 0;
     private boolean hasIrcHistory = false;
     private int prevOriginSecX = 0;
@@ -104,16 +102,13 @@ public class GiManager {
     }
 
     private void createIrcVolumes() {
-        for (int i = 0; i < 2; i++) {
-            this.ircVolume[i] = VulkanImage.builder(IRC_DIM, IRC_DIM, IRC_DIM)
-                    .setName("Hybrid IrcVolume_" + i)
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(false)
-                    .createVulkanImage();
-        }
-        this.ircPing = 0;
+        this.ircVolume = VulkanImage.builder(IRC_DIM, IRC_DIM, IRC_DIM)
+                .setName("Hybrid IrcVolume")
+                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(true)
+                .setClamp(false)
+                .createVulkanImage();
         this.hasIrcHistory = false;
     }
 
@@ -152,8 +147,7 @@ public class GiManager {
         this.iVoxelAlbedoDesc = new ImageDescriptor(4, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iShadowDesc = new ImageDescriptor(6, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.iInIrcDesc = new ImageDescriptor(7, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.iOutIrcDesc = new ImageDescriptor(8, "image3D", "outIrc", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.iIoIrcDesc = new ImageDescriptor(8, "image3D", "ioIrc", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.ircPipeline = ComputePipeline.builder("irc_update")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/irc_update.comp")
@@ -164,8 +158,7 @@ public class GiManager {
                 .addImageDescriptor(this.iVoxelAlbedoDesc)
                 .addImageDescriptor(this.iVoxelMaskDesc)
                 .addImageDescriptor(this.iShadowDesc)
-                .addImageDescriptor(this.iInIrcDesc)
-                .addImageDescriptor(this.iOutIrcDesc)
+                .addImageDescriptor(this.iIoIrcDesc)
                 .build();
 
         this.gParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -261,17 +254,17 @@ public class GiManager {
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
         writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec);
 
-        int prevPing = 1 - this.ircPing;
-        VulkanImage inIrc = this.ircVolume[prevPing];
-        VulkanImage outIrc = this.ircVolume[this.ircPing];
+        int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
+        int dSecY = this.hasIrcHistory ? (voxelWorld.getOriginSecY() - this.prevOriginSecY) : 0;
+        int dSecZ = this.hasIrcHistory ? (voxelWorld.getOriginSecZ() - this.prevOriginSecZ) : 0;
+        boolean fullSweep = !this.hasIrcHistory || dSecX != 0 || dSecY != 0 || dSecZ != 0;
 
         try (MemoryStack stack = stackPush()) {
-            // 1. Update toroidal 128^3 3D Irradiance Cache (1/4 checkerboard cells per frame)
+            // 1. In-place toroidal 128^3 3D Irradiance Cache update (compact 1/4 dispatch in steady state)
             GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
             Renderer.pushDebugSection("Hybrid_IrcUpdate");
 
-            transitionToComputeRead(cmd, stack, inIrc);
-            transitionToComputeWrite(cmd, stack, outIrc);
+            transitionToComputeReadWrite(cmd, stack, this.ircVolume);
 
             this.iParamsDesc.setBuffer(paramsBuf);
             this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -280,12 +273,12 @@ public class GiManager {
             this.iVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
             this.iShadowDesc.setImage(shadowMap.getDepthImage());
-            this.iInIrcDesc.setImage(inIrc);
-            this.iOutIrcDesc.setImage(outIrc);
+            this.iIoIrcDesc.setImage(this.ircVolume);
 
-            this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, IRC_DIM / 4);
+            int ircGz = fullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
+            this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
 
-            transitionComputeWriteToShaderRead(cmd, stack, outIrc);
+            transitionComputeWriteToShaderRead(cmd, stack, this.ircVolume);
 
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
@@ -308,7 +301,7 @@ public class GiManager {
             this.gVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.gVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.gIrcDesc.setImage(outIrc);
+            this.gIrcDesc.setImage(this.ircVolume);
             this.gOutGiDesc.setImage(this.giDiffuseHalf);
 
             int giGx = (this.giWidth + 7) / 8;
@@ -345,7 +338,6 @@ public class GiManager {
         this.prevOriginSecX = voxelWorld.getOriginSecX();
         this.prevOriginSecY = voxelWorld.getOriginSecY();
         this.prevOriginSecZ = voxelWorld.getOriginSecZ();
-        this.ircPing = prevPing;
         this.hasIrcHistory = true;
         this.frameCounter++;
     }
@@ -427,22 +419,26 @@ public class GiManager {
         MemoryUtil.memPutInt(ptr + 332L, HybridConfig.SHADOW_RESOLUTION);
     }
 
-    private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+    private static void transitionToComputeReadWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
         int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
+        long srcStage;
+        long srcAccess;
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            srcAccess = 0L;
+        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+        } else {
+            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
         }
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? 0L
-                : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
         image.transitionLayout2(
                 stack, cmd,
                 srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                oldLayout, VK_IMAGE_LAYOUT_GENERAL
         );
     }
 
@@ -523,11 +519,9 @@ public class GiManager {
         }
         freeParamsBuffers();
         freeScreenTargets();
-        for (int i = 0; i < 2; i++) {
-            if (this.ircVolume[i] != null) {
-                this.ircVolume[i].free();
-                this.ircVolume[i] = null;
-            }
+        if (this.ircVolume != null) {
+            this.ircVolume.free();
+            this.ircVolume = null;
         }
     }
 
@@ -540,7 +534,7 @@ public class GiManager {
     }
 
     public VulkanImage getIrcReadImage() {
-        return this.ircVolume[1 - this.ircPing];
+        return this.ircVolume;
     }
 
     public int getGiWidth() {
