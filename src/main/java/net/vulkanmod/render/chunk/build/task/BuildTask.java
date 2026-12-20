@@ -103,7 +103,7 @@ public class BuildTask extends ChunkTask {
         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
 
         final boolean collectVoxels = HybridConfig.ENABLED;
-        final int[] voxelData = collectVoxels ? new int[VoxelSectionData.VOXELS_PER_SECTION] : null;
+        int[] voxelData = null;
         int[] aabbData = null;
         final int[] voxelExtra = collectVoxels ? new int[3] : null;
         int[] emissiveBuf = null;
@@ -135,16 +135,19 @@ public class BuildTask extends ChunkTask {
 
                     if (collectVoxels) {
                         int packedVoxel = VoxelBlockClassifier.classifyAndPack(blockState, fluidState, this.region, blockPos, voxelExtra);
-                        int vIdx = (y << 8) | (z << 4) | x;
-                        voxelData[vIdx] = packedVoxel;
-                        if (voxelExtra[0] != VoxelSectionData.FULL_AABB) {
-                            if (aabbData == null) {
-                                aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
-                                java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
-                            }
-                            aabbData[vIdx] = voxelExtra[0];
-                        }
                         if (packedVoxel != 0) {
+                            int vIdx = (y << 8) | (z << 4) | x;
+                            if (voxelData == null) {
+                                voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                            }
+                            voxelData[vIdx] = packedVoxel;
+                            if (voxelExtra[0] != VoxelSectionData.FULL_AABB) {
+                                if (aabbData == null) {
+                                    aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                                    java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                                }
+                                aabbData[vIdx] = voxelExtra[0];
+                            }
                             voxelNonEmpty = true;
                             int vtype = packedVoxel >>> 28;
                             if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
@@ -172,8 +175,9 @@ public class BuildTask extends ChunkTask {
         }
 
         if (collectVoxels) {
-            compileResult.voxelSectionData = new VoxelSectionData(
-                    voxelData, aabbData, emissiveBuf, emissiveIntCount, voxelNonEmpty, voxelHasColoredGlass);
+            compileResult.voxelSectionData = voxelNonEmpty
+                    ? new VoxelSectionData(voxelData, aabbData, emissiveBuf, emissiveIntCount, true, voxelHasColoredGlass)
+                    : VoxelSectionData.EMPTY;
         }
 
         TerrainBuilder trasnlucentTerrainBuilder = bufferBuilders.builder(TerrainRenderType.TRANSLUCENT);
@@ -186,10 +190,11 @@ public class BuildTask extends ChunkTask {
         for (TerrainRenderType renderType : TerrainRenderType.VALUES) {
             TerrainBuilder builder = bufferBuilders.builder(renderType);
 
-            TerrainBuilder.DrawState drawState = builder.endDrawing();
-
-            UploadBuffer uploadBuffer = new UploadBuffer(builder, drawState);
-            compileResult.renderedLayers.put(renderType, uploadBuffer);
+            if (!builder.isEmpty()) {
+                TerrainBuilder.DrawState drawState = builder.endDrawing();
+                UploadBuffer uploadBuffer = new UploadBuffer(builder, drawState);
+                compileResult.renderedLayers.put(renderType, uploadBuffer);
+            }
 
             builder.clear();
         }

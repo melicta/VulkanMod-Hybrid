@@ -111,6 +111,15 @@ public class TerrainBuilder {
         this.quadSorter.setupQuadSortingPoints(bufferPtr, vertexCount, this.format);
     }
 
+    public boolean isEmpty() {
+        for (TerrainBufferBuilder bufferBuilder : this.bufferBuilders) {
+            if (bufferBuilder.getVertices() > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public DrawState endDrawing() {
         for (TerrainBufferBuilder bufferBuilder : this.bufferBuilders) {
             bufferBuilder.end();

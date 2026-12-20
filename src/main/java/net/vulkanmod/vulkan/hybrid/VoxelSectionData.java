@@ -14,6 +14,9 @@ public final class VoxelSectionData {
     public static final int VOXELS_PER_SECTION = 16 * 16 * 16;
     public static final int FULL_AABB = 0x00FFF000;
 
+    /** Shared zero-allocation singleton for empty air sections (revision = 1L, distinct from 0L/-1L). */
+    public static final VoxelSectionData EMPTY = new VoxelSectionData(null, null, null, 0, false, false);
+
     /**
      * Packed 16x16x16 voxels indexed as {@code (y << 8) | (z << 4) | x}.
      * Format: {@code (type << 28) | ((emission & 0xF) << 24) | (rgb24 & 0x00FFFFFF)}.
