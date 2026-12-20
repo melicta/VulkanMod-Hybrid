@@ -39,6 +39,8 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
     private static final float MAX_FLUID_HEIGHT = 0.8888889F;
 
     private final BlockPos.MutableBlockPos mBlockPos = new BlockPos.MutableBlockPos();
+    private final BlockPos.MutableBlockPos mBlockPosUp = new BlockPos.MutableBlockPos();
+    private final float[] weightedHeight = new float[2];
 
     private final ModelQuad modelQuad = new ModelQuad();
 
@@ -77,8 +79,6 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
     }
 
     private boolean isFaceOccludedByState(BlockGetter blockGetter, float h, Direction direction, BlockPos blockPos, BlockState blockState) {
-        mBlockPos.set(blockPos).offset(Direction.DOWN.getUnitVec3i());
-
         if (blockState.canOcclude()) {
             VoxelShape occlusionShape = blockState.getOcclusionShape();
 
@@ -167,14 +167,14 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
             seHeight = 1.0F;
             swHeight = 1.0F;
         } else {
-            float s = this.getHeight(region, fluid, mBlockPos.set(blockPos).offset(Direction.NORTH.getUnitVec3i()), northState);
-            float t = this.getHeight(region, fluid, mBlockPos.set(blockPos).offset(Direction.SOUTH.getUnitVec3i()), southState);
-            float u = this.getHeight(region, fluid, mBlockPos.set(blockPos).offset(Direction.EAST.getUnitVec3i()), eastState);
-            float v = this.getHeight(region, fluid, mBlockPos.set(blockPos).offset(Direction.WEST.getUnitVec3i()), westState);
-            neHeight = this.calculateAverageHeight(region, fluid, height, s, u, mBlockPos.set(blockPos).offset(Direction.NORTH.getUnitVec3i()).offset(Direction.EAST.getUnitVec3i()));
-            nwHeight = this.calculateAverageHeight(region, fluid, height, s, v, mBlockPos.set(blockPos).offset(Direction.NORTH.getUnitVec3i()).offset(Direction.WEST.getUnitVec3i()));
-            seHeight = this.calculateAverageHeight(region, fluid, height, t, u, mBlockPos.set(blockPos).offset(Direction.SOUTH.getUnitVec3i()).offset(Direction.EAST.getUnitVec3i()));
-            swHeight = this.calculateAverageHeight(region, fluid, height, t, v, mBlockPos.set(blockPos).offset(Direction.SOUTH.getUnitVec3i()).offset(Direction.WEST.getUnitVec3i()));
+            float s = this.getHeight(region, fluid, mBlockPos.set(posX, posY, posZ - 1), northState);
+            float t = this.getHeight(region, fluid, mBlockPos.set(posX, posY, posZ + 1), southState);
+            float u = this.getHeight(region, fluid, mBlockPos.set(posX + 1, posY, posZ), eastState);
+            float v = this.getHeight(region, fluid, mBlockPos.set(posX - 1, posY, posZ), westState);
+            neHeight = this.calculateAverageHeight(region, fluid, height, s, u, mBlockPos.set(posX + 1, posY, posZ - 1));
+            nwHeight = this.calculateAverageHeight(region, fluid, height, s, v, mBlockPos.set(posX - 1, posY, posZ - 1));
+            seHeight = this.calculateAverageHeight(region, fluid, height, t, u, mBlockPos.set(posX + 1, posY, posZ + 1));
+            swHeight = this.calculateAverageHeight(region, fluid, height, t, v, mBlockPos.set(posX - 1, posY, posZ + 1));
         }
 
         float x0 = (posX & 15);
@@ -234,7 +234,8 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
 
             putQuad(modelQuad, bufferBuilder, x0, y0, z0, false);
 
-            if (fluidState.shouldRenderBackwardUpFace(region, blockPos.above())) {
+            mBlockPosUp.set(posX, posY + 1, posZ);
+            if (fluidState.shouldRenderBackwardUpFace(region, mBlockPosUp)) {
                 putQuad(modelQuad, bufferBuilder, x0, y0, z0, true);
             }
 
@@ -375,7 +376,9 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
 
     private float calculateAverageHeight(BlockAndTintGetter blockAndTintGetter, Fluid fluid, float f, float g, float h, BlockPos blockPos) {
         if (!(h >= 1.0F) && !(g >= 1.0F)) {
-            float[] fs = new float[2];
+            float[] fs = this.weightedHeight;
+            fs[0] = 0.0F;
+            fs[1] = 0.0F;
             if (h > 0.0F || g > 0.0F) {
                 float i = this.getHeight(blockAndTintGetter, fluid, blockPos);
                 if (i >= 1.0F) {
@@ -413,7 +416,8 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
     private float getHeight(BlockAndTintGetter blockAndTintGetter, Fluid fluid, BlockPos blockPos, BlockState adjBlockState) {
         FluidState adjFluidState = adjBlockState.getFluidState();
         if (fluid.isSame(adjFluidState.getType())) {
-            BlockState blockState2 = blockAndTintGetter.getBlockState(blockPos.offset(Direction.UP.getUnitVec3i()));
+            mBlockPosUp.set(blockPos.getX(), blockPos.getY() + 1, blockPos.getZ());
+            BlockState blockState2 = blockAndTintGetter.getBlockState(mBlockPosUp);
             return fluid.isSame(blockState2.getFluidState().getType()) ? 1.0F : adjFluidState.getOwnHeight();
         } else {
             return !adjBlockState.isSolid() ? 0.0F : -1.0f;
