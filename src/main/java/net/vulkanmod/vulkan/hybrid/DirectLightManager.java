@@ -102,10 +102,10 @@ public class DirectLightManager {
         this.normalHistory[1] = createComputeTarget("Hybrid NormalHistory_1", VK_FORMAT_R16G16B16A16_SFLOAT);
         this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R32G32B32A32_SFLOAT);
         this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R16G16B16A16_SFLOAT);
         this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R32G32B32A32_SFLOAT);
+        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R16G16B16A16_SFLOAT);
         this.currPing = 0;
         this.lastPrevPing = 1;
         this.lastCurrPing = 0;

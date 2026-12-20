@@ -37,7 +37,7 @@ layout (binding = 8) uniform sampler2D resStatePrev;
 layout (binding = 9) uniform sampler2D resStatsPrev;
 
 layout (binding = 10, rgba32f) uniform writeonly image2D outResStateTmp;
-layout (binding = 11, rgba32f) uniform writeonly image2D outResStatsTmp;
+layout (binding = 11, rgba16f) uniform writeonly image2D outResStatsTmp;
 
 uint hashUint(uint x) {
     x ^= x >> 16u;
@@ -92,7 +92,8 @@ void main() {
 
     vec2 uv = (vec2(px) + 0.5) / vec2(size);
     float depth = texelFetch(gDepth, px, 0).r;
-    if (depth >= 0.999999) {
+    int totalLights = int(params.cameraDeltaAndLightCnt.w + 0.5);
+    if (depth >= 0.999999 || totalLights <= 0) {
         imageStore(outResStateTmp, px, vec4(0.0));
         imageStore(outResStatsTmp, px, vec4(0.0));
         return;
@@ -120,7 +121,6 @@ void main() {
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
     uint cellBase = cellFlat * 16u;
     uint cellLightCount = min(cells[cellBase], 15u);
-    int totalLights = int(params.cameraDeltaAndLightCnt.w);
 
     uint rng = hashUint(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ uint(params.voxelOriginMod.w) * 26699u ^ 0x9e3779b9u);
 

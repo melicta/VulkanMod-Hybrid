@@ -25,19 +25,12 @@ layout (binding = 7) uniform sampler2D resStatsTmp;
 
 layout (binding = 8, rgba16f) uniform writeonly image2D outBlockIrradiance;
 layout (binding = 9, rgba32f) uniform writeonly image2D outResStateCurr;
-layout (binding = 10, rgba32f) uniform writeonly image2D outResStatsCurr;
+layout (binding = 10, rgba16f) uniform writeonly image2D outResStatsCurr;
 layout (binding = 11, r32f) uniform writeonly image2D outPrevDistHistory;
 layout (binding = 12, rgba16f) uniform writeonly image2D outPrevNormalHistory;
 layout (binding = 13, rgba16f) uniform writeonly image2D outSunIrradiance;
 layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
-
-const vec2 PCF_BOX_4[4] = vec2[](
-    vec2(-0.5, -0.5),
-    vec2( 0.5, -0.5),
-    vec2(-0.5,  0.5),
-    vec2( 0.5,  0.5)
-);
 
 const ivec2 SPATIAL_OFFSETS[2] = ivec2[](
     ivec2(-5,  3),
@@ -106,11 +99,10 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
 
     int res = max(params.renderSize.z, 1);
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float centerMapZ = texelFetch(shadowMap, clamp(ivec2(baseUV * float(res)), ivec2(0), ivec2(res - 1)), 0).r;
     float bias = max(0.00045 * (1.0 - ndotl), 0.00012);
     float refZ = ndc.z - bias;
 
-    // Smooth 7x7 Tent PCF over 4096x4096 NEAREST depth texels (2x2 texels per 16x16 leaf pixel):
+    // Smooth deterministic 5x5 Tent PCF over 4096x4096 NEAREST depth texels (25 taps vs 50):
     // preserves crisp dappled leaf gaps with anti-aliased penumbra and zero 1-texel vibration.
     vec2 texPos = baseUV * float(res) - 0.5;
     ivec2 baseTex = ivec2(floor(texPos));
@@ -118,13 +110,17 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, o
 
     float visSum = 0.0;
     float wSum = 0.0;
-    for (int dy = -3; dy <= 3; ++dy) {
-        float wy = max(0.0, 3.0 - abs(float(dy) - f.y));
+    float centerMapZ = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        float wy = max(0.0, 2.2 - abs(float(dy) - f.y));
         int ty = clamp(baseTex.y + dy, 0, res - 1);
-        for (int dx = -3; dx <= 3; ++dx) {
-            float wx = max(0.0, 3.0 - abs(float(dx) - f.x));
+        for (int dx = -2; dx <= 2; ++dx) {
+            float wx = max(0.0, 2.2 - abs(float(dx) - f.x));
             int tx = clamp(baseTex.x + dx, 0, res - 1);
             float mapZ = texelFetch(shadowMap, ivec2(tx, ty), 0).r;
+            if (dx == 0 && dy == 0) {
+                centerMapZ = mapZ;
+            }
             float cmp = (refZ <= mapZ) ? 1.0 : 0.0;
             float w = wx * wy;
             visSum += cmp * w;
@@ -170,6 +166,14 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
     return true;
 }
 
+vec3 safeInvDir(vec3 d) {
+    return 1.0 / vec3(
+        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
+        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
+        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
+    );
+}
+
 vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
@@ -182,11 +186,13 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
 
     vec3 p = startCamRel + N * 0.08 + rayDir * 0.03 + params.voxelCamOffset.xyz;
-    vec3 invDir = 1.0 / mix(rayDir, vec3(1e-6), lessThan(abs(rayDir), vec3(1e-6)));
+    vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
 
     ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
@@ -204,8 +210,10 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
             return transmittance;
         }
         ivec3 bCoord = vCoord >> 2;
-        ivec3 brickTex = (bCoord + brickOriginMod) & 31;
-        uint brickMask = texelFetch(voxelSupermask, brickTex, 0).r;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
 
         if ((brickMask & 1u) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
@@ -368,20 +376,27 @@ void main() {
         }
     }
 
-    // 3. Directional Sun/Moon ShadowMap deterministic 4x4 Tent PCF + LEAVES/FOLIAGE translucency
+    // 3. Directional Sun/Moon ShadowMap deterministic 5x5 Tent PCF + LEAVES/FOLIAGE translucency
+    // Evaluate sunTerm BEFORE sampling ShadowMap so backfaces, deep caves, and night skip PCF completely.
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    vec3 sunColorTint;
-    float sunVis = sampleShadowTent4x4(camRelPos, N, sunDir, skyLight, sunColorTint);
     float sunNdotL = max(dot(N, sunDir), 0.0);
     float sunTerm = sunNdotL;
 
     if (matId == 2u || matId == 5u) {
-        vec3 V = normalize(-camRelPos);
-        float backlit = pow(max(dot(V, -sunDir), 0.0), 4.0) * 0.28;
+        vec3 V = -camRelPos / max(camDist, 1e-4);
+        float backDot = max(dot(V, -sunDir), 0.0);
+        float backDot2 = backDot * backDot;
+        float backlit = (backDot2 * backDot2) * 0.28;
         sunTerm = max(sunNdotL, backlit * (1.0 - sunNdotL));
     }
 
-    vec3 sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
+    float sunVis = 0.0;
+    vec3 sunIrradiance = vec3(0.0);
+    if (sunTerm > 0.0 && params.sunColorAndIntensity.w > 0.001) {
+        vec3 sunColorTint;
+        sunVis = sampleShadowTent4x4(camRelPos, N, sunDir, skyLight, sunColorTint);
+        sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
+    }
 
     imageStore(outBlockIrradiance, px, vec4(blockIrradiance, blockVis));
     imageStore(outSunIrradiance, px, vec4(sunIrradiance, sunVis));
