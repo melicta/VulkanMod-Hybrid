@@ -256,7 +256,9 @@ public class GpuPassProfiler {
             this.lastWallNs = nowNs;
 
             this.completedFrames = nextFrameNumber;
-            updateSummaries();
+            if (this.completedFrames == 1 || (this.completedFrames % 15) == 0 || (this.completedFrames % LOG_INTERVAL) == 0) {
+                updateSummaries();
+            }
 
             if ((this.completedFrames % LOG_INTERVAL) == 0 && !this.cachedSummary.isEmpty()) {
                 Initializer.LOGGER.info("[GpuPassProfiler] (60f avg) {}", this.cachedSummary);

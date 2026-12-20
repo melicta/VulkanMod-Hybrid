@@ -72,6 +72,7 @@ public class PipelineState {
     int depthState_i;
     int colorMask_i;
     int logicOp_i;
+    private final int cachedHashCode;
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass) {
@@ -88,6 +89,15 @@ public class PipelineState {
         this.depthState_i = depthState;
         this.colorMask_i = colorMask;
         this.logicOp_i = logicOp;
+
+        int h = blendState;
+        h = 31 * h + depthState;
+        h = 31 * h + logicOp;
+        h = 31 * h + assemblyRasterState;
+        h = 31 * h + colorMask;
+        h = 31 * h + (renderPass != null ? renderPass.hashCode() : 0);
+        h = 31 * h + targetSignature;
+        this.cachedHashCode = h;
     }
 
     private boolean checkEquals(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
@@ -114,7 +124,7 @@ public class PipelineState {
 
     @Override
     public int hashCode() {
-        return Objects.hash(blendState_i, depthState_i, logicOp_i, assemblyRasterState, colorMask_i, renderPass, targetSignature);
+        return this.cachedHashCode;
     }
 
     public static BlendInfo defaultBlendInfo() {
@@ -300,7 +310,7 @@ public class PipelineState {
 
         public static final int TOPOLOGY_OFFSET = 3;
         public static final int TOPOLOGY_BITS = 4;
-        public static final int TOPOLOGY_MASK = 0b11111;
+        public static final int TOPOLOGY_MASK = 0b1111;
 
         public static final int CULL_MODE_OFFSET = TOPOLOGY_OFFSET + TOPOLOGY_BITS;
         public static final int CULL_MODE_BITS = 2;
@@ -331,7 +341,7 @@ public class PipelineState {
         }
 
         public static int decodeFrontFace(int state) {
-            return (state >>> FRONT_FACE_MASK) & FRONT_FACE_OFFSET;
+            return (state >>> FRONT_FACE_OFFSET) & FRONT_FACE_MASK;
         }
 
         public static int encodeTopology(int topology) {

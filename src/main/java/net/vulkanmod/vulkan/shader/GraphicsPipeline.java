@@ -62,7 +62,13 @@ public class GraphicsPipeline extends Pipeline {
     }
 
     public long getHandle(PipelineState state) {
-        return graphicsPipelines.computeIfAbsent(state, this::createGraphicsPipeline);
+        long handle = graphicsPipelines.getLong(state);
+        if (handle != 0L) {
+            return handle;
+        }
+        handle = createGraphicsPipeline(state);
+        graphicsPipelines.put(state, handle);
+        return handle;
     }
 
     private long createGraphicsPipeline(PipelineState state) {
