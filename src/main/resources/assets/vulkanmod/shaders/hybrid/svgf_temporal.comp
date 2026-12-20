@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -22,29 +23,30 @@ layout (binding = 11, rgba16f) uniform writeonly image2D outHistoryCurr;
 layout (binding = 12, rg16f) uniform writeonly image2D outMomentsCurr;
 layout (binding = 13, rgba16f) uniform writeonly image2D outAtrousInit;
 
-float luminance(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+float16_t luminance16(f16vec3 c) {
+    return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
 }
 
-vec3 jointBilateralUpsampleGi(vec2 uv, float centerDist, vec3 centerN, ivec2 renderSize, ivec2 giSize) {
+f16vec3 jointBilateralUpsampleGi(vec2 uv, float centerDist, f16vec3 centerN, ivec2 renderSize, ivec2 giSize) {
     vec2 giCoord = uv * vec2(giSize) - 0.5;
     ivec2 baseGi = ivec2(floor(giCoord));
-    vec2 f = giCoord - vec2(baseGi);
+    f16vec2 f = f16vec2(giCoord - vec2(baseGi));
 
-    vec3 sumGi = vec3(0.0);
-    float sumW = 0.0;
-    vec3 fallbackGi = vec3(0.0);
+    f16vec3 sumGi = f16vec3(0.0hf);
+    float16_t sumW = 0.0hf;
+    f16vec3 fallbackGi = f16vec3(0.0hf);
     float bestDistDiff = 1e9;
     float invPhiDist = -1.44269504 / max(0.06 * centerDist, 0.03);
 
     for (int dy = 0; dy <= 1; ++dy) {
+        float16_t fy = (dy == 0) ? (1.0hf - f.y) : f.y;
         for (int dx = 0; dx <= 1; ++dx) {
             ivec2 gPx = clamp(baseGi + ivec2(dx, dy), ivec2(0), giSize - 1);
             ivec2 fullSamplePx = clamp(gPx * 2, ivec2(0), renderSize - 1);
 
-            vec3 giSample = texelFetch(giDiffuseHalf, gPx, 0).rgb;
+            f16vec3 giSample = f16vec3(texelFetch(giDiffuseHalf, gPx, 0).rgb);
             float sDist = texelFetch(currDistHistory, fullSamplePx, 0).r;
-            vec3 sN = texelFetch(gNormalMat, fullSamplePx, 0).rgb;
+            f16vec3 sN = f16vec3(texelFetch(gNormalMat, fullSamplePx, 0).rgb);
 
             float distDiff = abs(centerDist - sDist);
             if (distDiff < bestDistDiff) {
@@ -52,21 +54,21 @@ vec3 jointBilateralUpsampleGi(vec2 uv, float centerDist, vec3 centerN, ivec2 ren
                 fallbackGi = giSample;
             }
 
-            float bilinearW = (dx == 0 ? (1.0 - f.x) : f.x) * (dy == 0 ? (1.0 - f.y) : f.y);
-            float wDist = exp2(distDiff * invPhiDist);
-            float nd = max(dot(centerN, sN), 0.0);
-            float nd2 = nd * nd;
-            float nd4 = nd2 * nd2;
-            float nd8 = nd4 * nd4;
-            float wNorm = nd8 * nd8;
-            float w = max(bilinearW, 0.05) * wDist * wNorm;
+            float16_t bilinearW = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
+            float16_t wDist = float16_t(exp2(distDiff * invPhiDist));
+            float16_t nd = max(dot(centerN, sN), 0.0hf);
+            float16_t nd2 = nd * nd;
+            float16_t nd4 = nd2 * nd2;
+            float16_t nd8 = nd4 * nd4;
+            float16_t wNorm = nd8 * nd8;
+            float16_t w = max(bilinearW, 0.05hf) * wDist * wNorm;
 
             sumGi += giSample * w;
             sumW += w;
         }
     }
 
-    return (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
+    return (sumW > 1e-4hf) ? (sumGi / sumW) : fallbackGi;
 }
 
 void main() {
@@ -86,18 +88,19 @@ void main() {
 
     ivec2 giSize = params.renderAndGiSize.zw;
     vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
-    vec3 nRaw = texelFetch(gNormalMat, px, 0).rgb;
-    float nLen2 = dot(nRaw, nRaw);
-    vec3 N = (nLen2 > 1e-6) ? (nRaw * inversesqrt(nLen2)) : vec3(0.0, 1.0, 0.0);
+    f16vec3 nRaw = f16vec3(texelFetch(gNormalMat, px, 0).rgb);
+    float16_t nLen2 = dot(nRaw, nRaw);
+    f16vec3 N = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
-    vec3 direct = texelFetch(directIrradiance, px, 0).rgb;
-    vec3 gi = jointBilateralUpsampleGi(uv, currDist, N, renderSize, giSize);
-    vec3 currIrrad = direct + gi;
-    float currLum = luminance(currIrrad);
+    f16vec3 direct = f16vec3(texelFetch(directIrradiance, px, 0).rgb);
+    f16vec3 gi = jointBilateralUpsampleGi(uv, currDist, N, renderSize, giSize);
+    f16vec3 currIrrad = direct + gi;
+    float currLum = float(luminance16(currIrrad));
 
-    // 5-tap stride-2 cross statistical variance clamp (covers half-res GI neighbors with half the fetches)
-    vec3 sumM1 = currIrrad;
-    vec3 sumM2 = currIrrad * currIrrad;
+    // 5-tap stride-2 cross statistical variance clamp (FP32 second moments avoid overflow)
+    vec3 currF = vec3(currIrrad);
+    vec3 sumM1 = currF;
+    vec3 sumM2 = currF * currF;
     float lumM1 = currLum;
     float lumM2 = currLum * currLum;
     float sampleCount = 1.0;
@@ -108,10 +111,12 @@ void main() {
         if (texelFetch(currDistHistory, np, 0).r > 1e8) {
             continue;
         }
-        vec3 nIrrad = texelFetch(directIrradiance, np, 0).rgb + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb;
+        f16vec3 nIrrad16 = f16vec3(texelFetch(directIrradiance, np, 0).rgb)
+                + f16vec3(texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb);
+        vec3 nIrrad = vec3(nIrrad16);
         sumM1 += nIrrad;
         sumM2 += nIrrad * nIrrad;
-        float nLum = luminance(nIrrad);
+        float nLum = float(luminance16(nIrrad16));
         lumM1 += nLum;
         lumM2 += nLum * nLum;
         sampleCount += 1.0;
@@ -119,12 +124,12 @@ void main() {
     float invCount = 1.0 / sampleCount;
     vec3 meanIrrad = sumM1 * invCount;
     vec3 stdIrrad = sqrt(max(vec3(0.0), sumM2 * invCount - meanIrrad * meanIrrad));
-    vec3 clampLow = max(vec3(0.0), meanIrrad - stdIrrad * 3.2 - vec3(0.05));
-    vec3 clampHigh = meanIrrad + stdIrrad * 3.2 + vec3(0.05);
+    f16vec3 clampLow = f16vec3(max(vec3(0.0), meanIrrad - stdIrrad * 3.2 - vec3(0.05)));
+    f16vec3 clampHigh = f16vec3(meanIrrad + stdIrrad * 3.2 + vec3(0.05));
     float meanLum = lumM1 * invCount;
     float spatialLumVar = max(0.0, lumM2 * invCount - meanLum * meanLum);
 
-    vec3 accumIrrad = currIrrad;
+    f16vec3 accumIrrad = currIrrad;
     float historyLen = 1.0;
     float m1 = currLum;
     float m2 = currLum * currLum;
@@ -135,15 +140,16 @@ void main() {
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
             vec2 prevPos = prevUV * vec2(renderSize) - 0.5;
             ivec2 prevBase = ivec2(floor(prevPos));
-            vec2 pf = prevPos - vec2(prevBase);
+            f16vec2 pf = f16vec2(prevPos - vec2(prevBase));
 
-            vec3 prevIrradSum = vec3(0.0);
+            f16vec3 prevIrradSum = f16vec3(0.0hf);
             vec2 prevMomSum = vec2(0.0);
             float prevLenSum = 0.0;
-            float validWeightSum = 0.0;
+            float16_t validWeightSum = 0.0hf;
             float distTol = max(currDist, 1.0) * 0.10;
 
             for (int dy = 0; dy <= 1; ++dy) {
+                float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
                 for (int dx = 0; dx <= 1; ++dx) {
                     ivec2 pp = prevBase + ivec2(dx, dy);
                     if (pp.x < 0 || pp.y < 0 || pp.x >= renderSize.x || pp.y >= renderSize.y) {
@@ -153,31 +159,33 @@ void main() {
                     if (prevDist > 1e8 || abs(currDist - prevDist) > distTol) {
                         continue;
                     }
-                    vec3 prevN = texelFetch(prevNormalHistory, pp, 0).rgb;
-                    if (dot(N, prevN) < 0.85) {
+                    f16vec3 prevN = f16vec3(texelFetch(prevNormalHistory, pp, 0).rgb);
+                    if (dot(N, prevN) < 0.85hf) {
                         continue;
                     }
 
-                    float bw = (dx == 0 ? (1.0 - pf.x) : pf.x) * (dy == 0 ? (1.0 - pf.y) : pf.y);
+                    float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
+                    float bwf = float(bw);
                     vec4 hPrev = texelFetch(svgfHistoryPrev, pp, 0);
                     vec2 mPrev = texelFetch(svgfMomentsPrev, pp, 0).rg;
-                    prevIrradSum += hPrev.rgb * bw;
-                    prevLenSum += hPrev.a * bw;
-                    prevMomSum += mPrev * bw;
+                    prevIrradSum += f16vec3(hPrev.rgb) * bw;
+                    prevLenSum += hPrev.a * bwf;
+                    prevMomSum += mPrev * bwf;
                     validWeightSum += bw;
                 }
             }
 
-            if (validWeightSum > 0.01) {
-                float invValid = 1.0 / validWeightSum;
-                vec3 prevIrrad = clamp(prevIrradSum * invValid, clampLow, clampHigh);
+            if (validWeightSum > 0.01hf) {
+                float16_t invValid16 = 1.0hf / validWeightSum;
+                float invValid = float(invValid16);
+                f16vec3 prevIrrad = clamp(prevIrradSum * invValid16, clampLow, clampHigh);
                 vec2 prevMoments = prevMomSum * invValid;
                 float prevLen = prevLenSum * invValid;
 
                 historyLen = min(prevLen + 1.0, 64.0);
                 float motionPx = length(motion) * float(max(renderSize.x, renderSize.y));
                 float minAlpha = (motionPx < 0.25 && historyLen >= 8.0) ? 0.015 : 0.06;
-                float alpha = max(1.0 / historyLen, minAlpha);
+                float16_t alpha = float16_t(max(1.0 / historyLen, minAlpha));
                 float alphaMom = max(1.0 / historyLen, 0.04);
 
                 accumIrrad = mix(prevIrrad, currIrrad, alpha);
@@ -192,7 +200,7 @@ void main() {
         variance = max(variance, spatialLumVar);
     }
 
-    imageStore(outHistoryCurr, px, vec4(accumIrrad, historyLen));
+    imageStore(outHistoryCurr, px, vec4(vec3(accumIrrad), historyLen));
     imageStore(outMomentsCurr, px, vec4(m1, m2, 0.0, 0.0));
-    imageStore(outAtrousInit, px, vec4(accumIrrad, variance));
+    imageStore(outAtrousInit, px, vec4(vec3(accumIrrad), variance));
 }
