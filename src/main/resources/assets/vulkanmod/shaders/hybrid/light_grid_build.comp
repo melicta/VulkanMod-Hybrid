@@ -26,9 +26,13 @@ const uint MAX_CELL_LIGHTS = 15u;
 
 shared vec4 sPosRadius[64];
 shared float sPower[64];
+shared uint sLightId[64];
+shared uint sHitCount;
 
 void main() {
-    ivec3 toroidalCell = ivec3(gl_GlobalInvocationID.xyz);
+    // Dispatch directly in contiguous relative-cell space so every 4x4x4 workgroup
+    // covers a guaranteed non-wrapping 8x8x8 block AABB for fast workgroup pre-culling.
+    ivec3 relCell = ivec3(gl_GlobalInvocationID.xyz);
     int lightCount = gridOriginCellAndCount.w;
 
     ivec3 originWrapped = ivec3(
@@ -36,34 +40,47 @@ void main() {
         gridOriginCellAndCount.y & 31,
         gridOriginCellAndCount.z & 63
     );
-    ivec3 relCell = ivec3(
-        (toroidalCell.x - originWrapped.x) & 63,
-        (toroidalCell.y - originWrapped.y) & 31,
-        (toroidalCell.z - originWrapped.z) & 63
+    ivec3 toroidalCell = ivec3(
+        (relCell.x + originWrapped.x) & 63,
+        (relCell.y + originWrapped.y) & 31,
+        (relCell.z + originWrapped.z) & 63
     );
 
+    vec3 wgMin = vec3(gl_WorkGroupID.xyz * 8u);
+    vec3 wgMax = wgMin + vec3(8.0);
     vec3 cellMin = vec3(relCell * 2);
     vec3 cellMax = cellMin + vec3(2.0);
 
     uint bestIdx[15];
     float bestScore[15];
     uint count = 0u;
-    for (uint k = 0u; k < MAX_CELL_LIGHTS; ++k) {
-        bestIdx[k] = 0u;
-        bestScore[k] = -1.0;
-    }
+    uint minSlot = 0u;
+    float minScore = 1e30;
 
     int localIdx = int(gl_LocalInvocationIndex);
     for (int base = 0; base < lightCount; base += 64) {
-        int idx = base + localIdx;
-        if (idx < lightCount) {
-            sPosRadius[localIdx] = lights[idx].posAndRadius;
-            sPower[localIdx] = lights[idx].colorAndPower.w;
+        if (localIdx == 0) {
+            sHitCount = 0u;
         }
         barrier();
 
-        int batchSize = min(64, lightCount - base);
-        for (int j = 0; j < batchSize; ++j) {
+        int idx = base + localIdx;
+        if (idx < lightCount) {
+            vec4 pr = lights[idx].posAndRadius;
+            vec3 closestWg = clamp(pr.xyz, wgMin, wgMax);
+            vec3 diffWg = pr.xyz - closestWg;
+            float r = pr.w;
+            if (dot(diffWg, diffWg) <= r * r) {
+                uint slot = atomicAdd(sHitCount, 1u);
+                sPosRadius[slot] = pr;
+                sPower[slot] = lights[idx].colorAndPower.w;
+                sLightId[slot] = uint(idx);
+            }
+        }
+        barrier();
+
+        uint hits = sHitCount;
+        for (uint j = 0u; j < hits; ++j) {
             vec4 pr = sPosRadius[j];
             vec3 closest = clamp(pr.xyz, cellMin, cellMax);
             vec3 diff = pr.xyz - closest;
@@ -71,23 +88,24 @@ void main() {
             float r = pr.w;
             if (dist2 <= r * r) {
                 float score = sPower[j] / (dist2 + 0.5);
-                uint lightId = uint(base + j);
                 if (count < MAX_CELL_LIGHTS) {
-                    bestIdx[count] = lightId;
+                    bestIdx[count] = sLightId[j];
                     bestScore[count] = score;
+                    if (score < minScore) {
+                        minScore = score;
+                        minSlot = count;
+                    }
                     count++;
-                } else {
-                    uint minSlot = 0u;
-                    float minScore = bestScore[0];
+                } else if (score > minScore) {
+                    bestIdx[minSlot] = sLightId[j];
+                    bestScore[minSlot] = score;
+                    minSlot = 0u;
+                    minScore = bestScore[0];
                     for (uint k = 1u; k < MAX_CELL_LIGHTS; ++k) {
                         if (bestScore[k] < minScore) {
                             minScore = bestScore[k];
                             minSlot = k;
                         }
-                    }
-                    if (score > minScore) {
-                        bestIdx[minSlot] = lightId;
-                        bestScore[minSlot] = score;
                     }
                 }
             }
