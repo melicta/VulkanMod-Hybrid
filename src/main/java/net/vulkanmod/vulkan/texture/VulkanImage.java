@@ -466,6 +466,17 @@ public class VulkanImage {
 
         vkDestroyImageView(Vulkan.getVkDevice(), this.mainImageView, null);
 
+        if (!this.imageViews.isEmpty()) {
+            var it = this.imageViews.values().iterator();
+            while (it.hasNext()) {
+                long view = it.nextLong();
+                if (view != VK_NULL_HANDLE) {
+                    vkDestroyImageView(Vulkan.getVkDevice(), view, null);
+                }
+            }
+            this.imageViews.clear();
+        }
+
         if (this.levelImageViews != null)
             Arrays.stream(this.levelImageViews).forEach(
                     imageView -> {

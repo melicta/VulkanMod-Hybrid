@@ -103,23 +103,7 @@ public class QuadSorter {
 
         SortUtil.mergeSort(sortingPointsIndices, distances);
 
-        long ptr = bufferBuilder.getPtr();
-
-        final int size = indexType.bytes;
-        final int stride = 4; // 4 vertices in a quad
-        for (int i = 0; i < sortingPointsIndices.length; ++i) {
-            final int quadIndex = sortingPointsIndices[i];
-            final int baseVertex = quadIndex * stride;
-
-            MemoryUtil.memPutInt(ptr + (size * 0L), baseVertex + 0);
-            MemoryUtil.memPutInt(ptr + (size * 1L), baseVertex + 1);
-            MemoryUtil.memPutInt(ptr + (size * 2L), baseVertex + 2);
-            MemoryUtil.memPutInt(ptr + (size * 3L), baseVertex + 2);
-            MemoryUtil.memPutInt(ptr + (size * 4L), baseVertex + 3);
-            MemoryUtil.memPutInt(ptr + (size * 5L), baseVertex + 0);
-
-            ptr += size * 6L;
-        }
+        writeSortedIndices(bufferBuilder.getPtr(), sortingPointsIndices, indexType);
     }
 
     public void putSortedQuadIndices(TerrainBuilder bufferBuilder, VertexFormat.IndexType indexType) {
@@ -135,22 +119,33 @@ public class QuadSorter {
 
         SortUtil.mergeSort(sortingPoints, distances);
 
-        long ptr = bufferBuilder.indexBufferPtr;
+        writeSortedIndices(bufferBuilder.indexBufferPtr, sortingPoints, indexType);
+    }
 
-        final int size = indexType.bytes;
+    private static void writeSortedIndices(long ptr, int[] sortedQuadIndices, VertexFormat.IndexType indexType) {
         final int stride = 4; // 4 vertices in a quad
-        for (int i = 0; i < sortingPoints.length; ++i) {
-            final int quadIndex = sortingPoints[i];
-            final int baseVertex = quadIndex * stride;
-
-            MemoryUtil.memPutInt(ptr + (size * 0L), baseVertex + 0);
-            MemoryUtil.memPutInt(ptr + (size * 1L), baseVertex + 1);
-            MemoryUtil.memPutInt(ptr + (size * 2L), baseVertex + 2);
-            MemoryUtil.memPutInt(ptr + (size * 3L), baseVertex + 2);
-            MemoryUtil.memPutInt(ptr + (size * 4L), baseVertex + 3);
-            MemoryUtil.memPutInt(ptr + (size * 5L), baseVertex + 0);
-
-            ptr += size * 6L;
+        if (indexType == VertexFormat.IndexType.SHORT) {
+            for (int i = 0; i < sortedQuadIndices.length; ++i) {
+                final int baseVertex = sortedQuadIndices[i] * stride;
+                MemoryUtil.memPutShort(ptr + 0L, (short) (baseVertex + 0));
+                MemoryUtil.memPutShort(ptr + 2L, (short) (baseVertex + 1));
+                MemoryUtil.memPutShort(ptr + 4L, (short) (baseVertex + 2));
+                MemoryUtil.memPutShort(ptr + 6L, (short) (baseVertex + 2));
+                MemoryUtil.memPutShort(ptr + 8L, (short) (baseVertex + 3));
+                MemoryUtil.memPutShort(ptr + 10L, (short) (baseVertex + 0));
+                ptr += 12L;
+            }
+        } else {
+            for (int i = 0; i < sortedQuadIndices.length; ++i) {
+                final int baseVertex = sortedQuadIndices[i] * stride;
+                MemoryUtil.memPutInt(ptr + 0L, baseVertex + 0);
+                MemoryUtil.memPutInt(ptr + 4L, baseVertex + 1);
+                MemoryUtil.memPutInt(ptr + 8L, baseVertex + 2);
+                MemoryUtil.memPutInt(ptr + 12L, baseVertex + 2);
+                MemoryUtil.memPutInt(ptr + 16L, baseVertex + 3);
+                MemoryUtil.memPutInt(ptr + 20L, baseVertex + 0);
+                ptr += 24L;
+            }
         }
     }
 
