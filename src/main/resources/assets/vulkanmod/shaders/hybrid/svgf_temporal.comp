@@ -95,30 +95,26 @@ void main() {
     vec3 currIrrad = direct + gi;
     float currLum = luminance(currIrrad);
 
-    // 5x5 stride-2 statistical variance clamp (covers 3x3 half-res GI texels to avoid 2x2 flicker)
+    // 5-tap stride-2 cross statistical variance clamp (covers half-res GI neighbors with half the fetches)
     vec3 sumM1 = currIrrad;
     vec3 sumM2 = currIrrad * currIrrad;
     float lumM1 = currLum;
     float lumM2 = currLum * currLum;
     float sampleCount = 1.0;
 
-    for (int dy = -2; dy <= 2; dy += 2) {
-        for (int dx = -2; dx <= 2; dx += 2) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            ivec2 np = clamp(px + ivec2(dx, dy), ivec2(0), renderSize - 1);
-            if (texelFetch(currDistHistory, np, 0).r > 1e8) {
-                continue;
-            }
-            vec3 nIrrad = texelFetch(directIrradiance, np, 0).rgb + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb;
-            sumM1 += nIrrad;
-            sumM2 += nIrrad * nIrrad;
-            float nLum = luminance(nIrrad);
-            lumM1 += nLum;
-            lumM2 += nLum * nLum;
-            sampleCount += 1.0;
+    const ivec2 CLAMP_OFFSETS[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), renderSize - 1);
+        if (texelFetch(currDistHistory, np, 0).r > 1e8) {
+            continue;
         }
+        vec3 nIrrad = texelFetch(directIrradiance, np, 0).rgb + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb;
+        sumM1 += nIrrad;
+        sumM2 += nIrrad * nIrrad;
+        float nLum = luminance(nIrrad);
+        lumM1 += nLum;
+        lumM2 += nLum * nLum;
+        sampleCount += 1.0;
     }
     float invCount = 1.0 / sampleCount;
     vec3 meanIrrad = sumM1 * invCount;
