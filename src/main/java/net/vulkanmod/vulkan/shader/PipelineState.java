@@ -2,17 +2,23 @@ package net.vulkanmod.vulkan.shader;
 
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.framebuffer.Framebuffer;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.framebuffer.RenderPass;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL33;
 
-import java.util.Objects;
+import java.util.Arrays;
 
 import static org.lwjgl.vulkan.VK10.*;
 
 public class PipelineState {
     private static final int DEFAULT_DEPTH_OP = 515;
 //    private static final int DEFAULT_DEPTH_OP = 518;
+    private static final int MRT_COLOR_FORMAT_HASH = Arrays.hashCode(MrtGbuffer.getDefaultColorFormats());
 
     public static PipelineState.BlendInfo blendInfo = PipelineState.defaultBlendInfo();
 
@@ -29,10 +35,33 @@ public class PipelineState {
         Renderer renderer = Renderer.getInstance();
         int targetSignature = renderer != null ? renderer.getActiveTargetSignature() : 0;
 
-        if (currentState.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass, targetSignature))
+        int colorFormat = 0;
+        int depthFormat = 0;
+        boolean useFormatKey = Vulkan.DYNAMIC_RENDERING && (HybridConfig.ENABLED || renderPass == null);
+        if (useFormatKey) {
+            if (targetSignature == 1) {
+                colorFormat = MRT_COLOR_FORMAT_HASH;
+                depthFormat = MrtGbuffer.DEPTH_FORMAT;
+            } else if (targetSignature == 2) {
+                colorFormat = 0;
+                depthFormat = ShadowMap.DEPTH_FORMAT;
+            } else {
+                Framebuffer fb = renderPass != null
+                        ? renderPass.getFramebuffer()
+                        : (renderer != null && renderer.getMainPass() != null ? renderer.getMainPass().getMainFramebuffer() : null);
+                if (fb != null) {
+                    colorFormat = fb.getFormat();
+                    depthFormat = fb.getDepthFormat();
+                }
+            }
+        }
+
+        if (currentState.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
+                                     renderPass, targetSignature, useFormatKey, colorFormat, depthFormat))
             return currentState;
         else
-            return currentState = new PipelineState(assemblyRasterState, blendState, depthState, logicOp, currentColorMask, renderPass, targetSignature);
+            return currentState = new PipelineState(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
+                                                    renderPass, targetSignature, useFormatKey, colorFormat, depthFormat);
     }
 
     public static int getBlendState() {
@@ -66,6 +95,9 @@ public class PipelineState {
 
     final RenderPass renderPass;
     final int targetSignature;
+    final boolean useFormatKey;
+    final int colorFormat;
+    final int depthFormat;
 
     int assemblyRasterState;
     int blendState_i;
@@ -81,8 +113,19 @@ public class PipelineState {
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass, int targetSignature) {
+        this(assemblyRasterState, blendState, depthState, logicOp, colorMask, renderPass, targetSignature,
+             Vulkan.DYNAMIC_RENDERING && (HybridConfig.ENABLED || renderPass == null),
+             extractColorFormat(renderPass, targetSignature),
+             extractDepthFormat(renderPass, targetSignature));
+    }
+
+    public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
+                         RenderPass renderPass, int targetSignature, boolean useFormatKey, int colorFormat, int depthFormat) {
         this.renderPass = renderPass;
         this.targetSignature = targetSignature;
+        this.useFormatKey = useFormatKey;
+        this.colorFormat = colorFormat;
+        this.depthFormat = depthFormat;
 
         this.assemblyRasterState = assemblyRasterState;
         this.blendState_i = blendState;
@@ -95,17 +138,58 @@ public class PipelineState {
         h = 31 * h + logicOp;
         h = 31 * h + assemblyRasterState;
         h = 31 * h + colorMask;
-        h = 31 * h + (renderPass != null ? renderPass.hashCode() : 0);
-        h = 31 * h + targetSignature;
+        if (useFormatKey) {
+            h = 31 * h + targetSignature;
+            h = 31 * h + colorFormat;
+            h = 31 * h + depthFormat;
+            h = 31 * h + 1;
+        } else {
+            h = 31 * h + (renderPass != null ? renderPass.hashCode() : 0);
+            h = 31 * h + targetSignature;
+        }
         this.cachedHashCode = h;
     }
 
+    private static int extractColorFormat(RenderPass renderPass, int targetSignature) {
+        if (targetSignature == 1) {
+            return MRT_COLOR_FORMAT_HASH;
+        }
+        if (targetSignature == 2) {
+            return 0;
+        }
+        if (renderPass != null && renderPass.getFramebuffer() != null) {
+            return renderPass.getFramebuffer().getFormat();
+        }
+        return 0;
+    }
+
+    private static int extractDepthFormat(RenderPass renderPass, int targetSignature) {
+        if (targetSignature == 1) {
+            return MrtGbuffer.DEPTH_FORMAT;
+        }
+        if (targetSignature == 2) {
+            return ShadowMap.DEPTH_FORMAT;
+        }
+        if (renderPass != null && renderPass.getFramebuffer() != null) {
+            return renderPass.getFramebuffer().getDepthFormat();
+        }
+        return 0;
+    }
+
     private boolean checkEquals(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
-                                RenderPass renderPass, int targetSignature) {
-        return (blendState == this.blendState_i) && (depthState == this.depthState_i)
-               && renderPass == this.renderPass && this.targetSignature == targetSignature && logicOp == this.logicOp_i
-               && (assemblyRasterState == this.assemblyRasterState)
-               && colorMask == this.colorMask_i;
+                                RenderPass renderPass, int targetSignature,
+                                boolean useFormatKey, int colorFormat, int depthFormat) {
+        if (blendState != this.blendState_i || depthState != this.depthState_i
+                || this.targetSignature != targetSignature || logicOp != this.logicOp_i
+                || assemblyRasterState != this.assemblyRasterState
+                || colorMask != this.colorMask_i
+                || this.useFormatKey != useFormatKey) {
+            return false;
+        }
+        if (useFormatKey) {
+            return this.colorFormat == colorFormat && this.depthFormat == depthFormat;
+        }
+        return renderPass == this.renderPass;
     }
 
     @Override
@@ -116,10 +200,17 @@ public class PipelineState {
             return false;
 
         PipelineState that = (PipelineState) o;
-        return (blendState_i == that.blendState_i) && (depthState_i == that.depthState_i)
-               && this.renderPass == that.renderPass && this.targetSignature == that.targetSignature && logicOp_i == that.logicOp_i
-               && this.assemblyRasterState == that.assemblyRasterState
-               && this.colorMask_i == that.colorMask_i;
+        if (blendState_i != that.blendState_i || depthState_i != that.depthState_i
+                || this.targetSignature != that.targetSignature || logicOp_i != that.logicOp_i
+                || this.assemblyRasterState != that.assemblyRasterState
+                || this.colorMask_i != that.colorMask_i
+                || this.useFormatKey != that.useFormatKey) {
+            return false;
+        }
+        if (this.useFormatKey) {
+            return this.colorFormat == that.colorFormat && this.depthFormat == that.depthFormat;
+        }
+        return this.renderPass == that.renderPass;
     }
 
     @Override

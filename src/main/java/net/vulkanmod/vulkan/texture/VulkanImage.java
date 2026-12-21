@@ -699,32 +699,41 @@ public class VulkanImage {
         if (this.id == 0L)
             return;
 
-        MemoryManager.freeImage(this.id, this.allocation);
+        VkDevice device = Vulkan.getVkDevice();
 
-        vkDestroyImageView(Vulkan.getVkDevice(), this.mainImageView, null);
+        if (this.mainImageView != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, this.mainImageView, null);
+            this.mainImageView = VK_NULL_HANDLE;
+        }
 
         if (!this.imageViews.isEmpty()) {
             var it = this.imageViews.values().iterator();
             while (it.hasNext()) {
                 long view = it.nextLong();
                 if (view != VK_NULL_HANDLE) {
-                    vkDestroyImageView(Vulkan.getVkDevice(), view, null);
+                    vkDestroyImageView(device, view, null);
                 }
             }
             this.imageViews.clear();
         }
 
-        if (this.levelImageViews != null)
-            Arrays.stream(this.levelImageViews).forEach(
-                    imageView -> {
-                        if (imageView != 0L) {
-                            vkDestroyImageView(Vulkan.getVkDevice(), imageView, null);
-                        }
-                    });
+        if (this.levelImageViews != null) {
+            for (int i = 0; i < this.levelImageViews.length; i++) {
+                long imageView = this.levelImageViews[i];
+                if (imageView != VK_NULL_HANDLE) {
+                    vkDestroyImageView(device, imageView, null);
+                    this.levelImageViews[i] = VK_NULL_HANDLE;
+                }
+            }
+        }
 
-        IMAGES.remove(this.id);
-
+        long imageId = this.id;
+        long alloc = this.allocation;
         this.id = 0L;
+        this.allocation = 0L;
+
+        IMAGES.remove(imageId);
+        MemoryManager.freeImage(imageId, alloc);
     }
 
     public int getCurrentLayout() {
@@ -898,13 +907,14 @@ public class VulkanImage {
             return switch (format) {
                 case VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
                      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
-                     VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
+                     VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32,
                      VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
                      VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
                      VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
                 case VK_FORMAT_R16_SFLOAT, VK_FORMAT_D16_UNORM -> 2;
                 case VK_FORMAT_R8_UNORM -> 1;
-                case VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT -> 8;
+                case VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT,
+                     VK_FORMAT_D32_SFLOAT_S8_UINT -> 8;
                 case VK_FORMAT_R32G32B32A32_SFLOAT -> 16;
 
                 default -> throw new IllegalArgumentException(String.format("Unxepcted format: %s", format));

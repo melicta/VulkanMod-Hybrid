@@ -25,6 +25,8 @@ public class Device {
     public final VkPhysicalDeviceFeatures2 availableFeatures;
     public final VkPhysicalDeviceVulkan11Features availableFeatures11;
     public final VkPhysicalDeviceVulkan12Features availableFeatures12;
+    public final VkPhysicalDeviceSynchronization2FeaturesKHR availableSync2Features;
+    public final VkPhysicalDeviceDynamicRenderingFeaturesKHR availableDynamicRenderingFeatures;
 
     private final int vendorId;
     public final String vendorIdString;
@@ -69,11 +71,21 @@ public class Device {
 
         this.availableFeatures = VkPhysicalDeviceFeatures2.calloc().sType$Default();
 
-        this.availableFeatures11 = VkPhysicalDeviceVulkan11Features.malloc().sType$Default();
+        this.availableFeatures11 = VkPhysicalDeviceVulkan11Features.calloc().sType$Default();
         this.availableFeatures.pNext(this.availableFeatures11);
 
-        this.availableFeatures12 = VkPhysicalDeviceVulkan12Features.malloc().sType$Default();
+        this.availableFeatures12 = VkPhysicalDeviceVulkan12Features.calloc().sType$Default();
         this.availableFeatures.pNext(this.availableFeatures12);
+
+        this.availableSync2Features = VkPhysicalDeviceSynchronization2FeaturesKHR.calloc().sType$Default();
+        if (this.hasExtension(KHRSynchronization2.VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+            this.availableFeatures.pNext(this.availableSync2Features);
+        }
+
+        this.availableDynamicRenderingFeatures = VkPhysicalDeviceDynamicRenderingFeaturesKHR.calloc().sType$Default();
+        if (this.hasExtension(KHRDynamicRendering.VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+            this.availableFeatures.pNext(this.availableDynamicRenderingFeatures);
+        }
 
         vkGetPhysicalDeviceFeatures2(this.physicalDevice, this.availableFeatures);
 

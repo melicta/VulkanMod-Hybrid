@@ -74,14 +74,10 @@ public class SwapChain extends Framebuffer {
 
             VkSurfaceFormatKHR surfaceFormat = getFormat(surfaceProperties.formats);
             int presentMode = getPresentMode(surfaceProperties.presentModes);
-            VkExtent2D extent = getExtent(surfaceProperties.capabilities);
+            VkExtent2D extent = getExtent(surfaceProperties.capabilities, stack);
 
-            if (extent.width() == 0 && extent.height() == 0) {
-                if (this.swapChainId != VK_NULL_HANDLE) {
-                    this.swapChainImages.forEach(image -> vkDestroyImageView(device, image.getImageView(), null));
-                    vkDestroySwapchainKHR(device, this.swapChainId, null);
-                    this.swapChainId = VK_NULL_HANDLE;
-                }
+            if (extent.width() <= 0 || extent.height() <= 0) {
+                destroySwapChainResources(device);
 
                 this.width = 0;
                 this.height = 0;
@@ -142,10 +138,7 @@ public class SwapChain extends Framebuffer {
                 createInfo.pNext(fullScreenExclusiveInfo.address());
             }
 
-            if (this.swapChainId != VK_NULL_HANDLE) {
-                this.swapChainImages.forEach(image -> vkDestroyImageView(device, image.getImageView(), null));
-                vkDestroySwapchainKHR(device, this.swapChainId, null);
-            }
+            destroySwapChainResources(device);
 
             LongBuffer pSwapChain = stack.longs(VK_NULL_HANDLE);
 
@@ -222,6 +215,26 @@ public class SwapChain extends Framebuffer {
         return framebuffers[Renderer.getCurrentImage()];
     }
 
+    private void destroySwapChainResources(VkDevice device) {
+        if (this.swapChainImages != null) {
+            for (VulkanImage image : this.swapChainImages) {
+                if (image != null) {
+                    long view = image.getImageView();
+                    if (view != VK_NULL_HANDLE) {
+                        vkDestroyImageView(device, view, null);
+                    }
+                }
+            }
+            this.swapChainImages.clear();
+            this.swapChainImages = null;
+        }
+
+        if (this.swapChainId != VK_NULL_HANDLE) {
+            vkDestroySwapchainKHR(device, this.swapChainId, null);
+            this.swapChainId = VK_NULL_HANDLE;
+        }
+    }
+
     public void cleanUp() {
         VkDevice device = Vulkan.getVkDevice();
 
@@ -230,10 +243,17 @@ public class SwapChain extends Framebuffer {
             this.FBO_map.clear();
         }
 
-        vkDestroySwapchainKHR(device, this.swapChainId, null);
-        this.swapChainImages.forEach(image -> vkDestroyImageView(device, image.getImageView(), null));
+        destroySwapChainResources(device);
 
-        this.depthAttachment.free();
+        if (this.depthAttachment != null) {
+            this.depthAttachment.free();
+            this.depthAttachment = null;
+        }
+
+        this.hasImages = false;
+        this.acquired = false;
+        this.width = 0;
+        this.height = 0;
     }
 
     private VkSurfaceFormatKHR getFormat(VkSurfaceFormatKHR.Buffer availableFormats) {
@@ -285,19 +305,19 @@ public class SwapChain extends Framebuffer {
         };
     }
 
-    private static VkExtent2D getExtent(VkSurfaceCapabilitiesKHR capabilities) {
+    private static VkExtent2D getExtent(VkSurfaceCapabilitiesKHR capabilities, MemoryStack stack) {
 
         if (capabilities.currentExtent().width() != UINT32_MAX) {
             return capabilities.currentExtent();
         }
 
         // Fallback
-        IntBuffer width = stackGet().ints(0);
-        IntBuffer height = stackGet().ints(0);
+        IntBuffer width = stack.ints(0);
+        IntBuffer height = stack.ints(0);
 
         glfwGetFramebufferSize(window, width, height);
 
-        VkExtent2D actualExtent = VkExtent2D.malloc(MemoryStack.stackPush()).set(width.get(0), height.get(0));
+        VkExtent2D actualExtent = VkExtent2D.malloc(stack).set(width.get(0), height.get(0));
 
         VkExtent2D minExtent = capabilities.minImageExtent();
         VkExtent2D maxExtent = capabilities.maxImageExtent();
@@ -347,7 +367,7 @@ public class SwapChain extends Framebuffer {
     }
 
     public boolean hasImages() {
-        return this.hasImages;
+        return this.hasImages && this.swapChainImages != null && !this.swapChainImages.isEmpty();
     }
 
     public boolean isAcquired() {
@@ -367,6 +387,6 @@ public class SwapChain extends Framebuffer {
     }
 
     public int getImagesNum() {
-        return this.swapChainImages.size();
+        return this.swapChainImages != null ? this.swapChainImages.size() : 0;
     }
 }

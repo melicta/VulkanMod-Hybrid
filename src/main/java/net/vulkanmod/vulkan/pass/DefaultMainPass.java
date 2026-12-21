@@ -116,8 +116,19 @@ public class DefaultMainPass implements MainPass {
 
     @Override
     public void cleanUp() {
-        this.mainRenderPass.cleanUp();
-        this.auxRenderPass.cleanUp();
+        if (this.mainFramebuffer != null && this.mainFramebuffer != Renderer.getInstance().getSwapChain()) {
+            this.mainFramebuffer.cleanUp(true);
+        }
+        this.mainFramebuffer = null;
+
+        if (this.mainRenderPass != null) {
+            this.mainRenderPass.cleanUp();
+            this.mainRenderPass = null;
+        }
+        if (this.auxRenderPass != null) {
+            this.auxRenderPass.cleanUp();
+            this.auxRenderPass = null;
+        }
     }
 
     @Override

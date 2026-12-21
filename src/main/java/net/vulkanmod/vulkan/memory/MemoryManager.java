@@ -1,6 +1,7 @@
 package net.vulkanmod.vulkan.memory;
 
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.chunk.buffer.AreaBuffer;
@@ -37,6 +38,7 @@ public class MemoryManager {
 
     private static final Long2ReferenceOpenHashMap<Buffer> buffers = new Long2ReferenceOpenHashMap<>();
     private static final Long2ReferenceOpenHashMap<VulkanImage> images = new Long2ReferenceOpenHashMap<>();
+    private static final LongOpenHashSet mappedAllocations = new LongOpenHashSet();
 
     static int Frames;
 
@@ -139,14 +141,16 @@ public class MemoryManager {
             buffer.setAllocation(pAllocation.get(0));
             buffer.setBufferSize(size);
 
-            if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
-                deviceMemory += size;
-            }
-            else {
-                nativeMemory += size;
-            }
+            synchronized (MemoryManager.class) {
+                if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    deviceMemory += size;
+                }
+                else {
+                    nativeMemory += size;
+                }
 
-            buffers.putIfAbsent(buffer.getId(), buffer);
+                buffers.putIfAbsent(buffer.getId(), buffer);
+            }
         }
     }
 
@@ -193,7 +197,7 @@ public class MemoryManager {
         }
     }
 
-    public static void addImage(VulkanImage image) {
+    public static synchronized void addImage(VulkanImage image) {
         images.putIfAbsent(image.getId(), image);
 
         deviceMemory += image.size;
@@ -209,29 +213,36 @@ public class MemoryManager {
         }
     }
 
-    public PointerBuffer Map(long allocation) {
-        PointerBuffer data = MemoryUtil.memAllocPointer(1);
-
-        vmaMapMemory(ALLOCATOR, allocation, data);
-
-        return data;
-    }
-
     public long mapPointer(long allocation) {
         try (MemoryStack stack = stackPush()) {
             PointerBuffer data = stack.mallocPointer(1);
-            vmaMapMemory(ALLOCATOR, allocation, data);
+            int res = vmaMapMemory(ALLOCATOR, allocation, data);
+            if (res != VK_SUCCESS) {
+                throw new RuntimeException("Failed to map VMA allocation: " + VkResult.decode(res));
+            }
+            synchronized (MemoryManager.class) {
+                mappedAllocations.add(allocation);
+            }
             return data.get(0);
         }
     }
 
-    public static void freeBuffer(long buffer, long allocation) {
+    public static synchronized void freeBuffer(long buffer, long allocation) {
+        if (buffer == VK_NULL_HANDLE && allocation == VK_NULL_HANDLE) {
+            return;
+        }
+        if (allocation != VK_NULL_HANDLE && mappedAllocations.remove(allocation)) {
+            vmaUnmapMemory(ALLOCATOR, allocation);
+        }
         vmaDestroyBuffer(ALLOCATOR, buffer, allocation);
 
         buffers.remove(buffer);
     }
 
-    private static void freeBuffer(Buffer.BufferInfo bufferInfo) {
+    private static synchronized void freeBuffer(Buffer.BufferInfo bufferInfo) {
+        if (bufferInfo.allocation() != VK_NULL_HANDLE && mappedAllocations.remove(bufferInfo.allocation())) {
+            vmaUnmapMemory(ALLOCATOR, bufferInfo.allocation());
+        }
         vmaDestroyBuffer(ALLOCATOR, bufferInfo.id(), bufferInfo.allocation());
 
         if (bufferInfo.type() == MemoryType.Type.DEVICE_LOCAL) {
@@ -244,11 +255,16 @@ public class MemoryManager {
         buffers.remove(bufferInfo.id());
     }
 
-    public static void freeImage(long imageId, long allocation) {
+    public static synchronized void freeImage(long imageId, long allocation) {
+        if (imageId == VK_NULL_HANDLE && allocation == VK_NULL_HANDLE) {
+            return;
+        }
         vmaDestroyImage(ALLOCATOR, imageId, allocation);
 
         VulkanImage image = images.remove(imageId);
-        deviceMemory -= image.size;
+        if (image != null) {
+            deviceMemory -= image.size;
+        }
     }
 
     public synchronized void addToFreeable(Buffer buffer) {

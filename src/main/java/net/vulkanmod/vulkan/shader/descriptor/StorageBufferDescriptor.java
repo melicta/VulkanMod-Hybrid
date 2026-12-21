@@ -53,7 +53,8 @@ public class StorageBufferDescriptor implements Descriptor {
         this.buffer = buffer;
         this.bufferSupplier = null;
         this.offset = 0L;
-        this.range = buffer != null ? buffer.getBufferSize() : VK_WHOLE_SIZE;
+        // Do not cache buffer.getBufferSize() here; resolve dynamically so resizes never leave a stale range.
+        this.range = VK_WHOLE_SIZE;
     }
 
     public void setBuffer(Buffer buffer, long offset, long range) {
@@ -79,10 +80,14 @@ public class StorageBufferDescriptor implements Descriptor {
     }
 
     public long getEffectiveRange(Buffer resolvedBuffer) {
-        if (this.range > 0L) {
-            return this.range;
+        if (resolvedBuffer == null) {
+            return VK_WHOLE_SIZE;
         }
-        return resolvedBuffer != null ? resolvedBuffer.getBufferSize() - this.offset : VK_WHOLE_SIZE;
+        long maxRange = Math.max(0L, resolvedBuffer.getBufferSize() - this.offset);
+        if (this.range > 0L) {
+            return maxRange > 0L ? Math.min(this.range, maxRange) : VK_WHOLE_SIZE;
+        }
+        return maxRange > 0L ? maxRange : VK_WHOLE_SIZE;
     }
 
     @Override

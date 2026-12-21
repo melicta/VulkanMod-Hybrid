@@ -178,11 +178,11 @@ public abstract class DeviceManager {
 
             VkPhysicalDeviceVulkan12Features deviceVulkan12Features = VkPhysicalDeviceVulkan12Features.calloc(stack);
             deviceVulkan12Features.sType$Default();
-            deviceVulkan12Features.hostQueryReset(true);
+            deviceVulkan12Features.hostQueryReset(device.availableFeatures12.hostQueryReset());
 
             VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2Features = VkPhysicalDeviceSynchronization2FeaturesKHR.calloc(stack);
             synchronization2Features.sType$Default();
-            synchronization2Features.synchronization2(true);
+            synchronization2Features.synchronization2(device.availableSync2Features.synchronization2());
 
             VkPhysicalDeviceFeatures2 deviceFeatures = VkPhysicalDeviceFeatures2.calloc(stack);
             deviceFeatures.sType$Default();
@@ -228,14 +228,19 @@ public abstract class DeviceManager {
             createInfo.pEnabledFeatures(deviceFeatures.features());
             createInfo.pNext(deviceVulkan11Features);
             createInfo.pNext(deviceVulkan12Features);
-            createInfo.pNext(synchronization2Features);
+            if (device.hasExtension(KHRSynchronization2.VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)
+                    && device.availableSync2Features.synchronization2()) {
+                createInfo.pNext(synchronization2Features);
+            }
 
-            if (Vulkan.DYNAMIC_RENDERING) {
+            if (Vulkan.DYNAMIC_RENDERING
+                    && device.hasExtension(KHRDynamicRendering.VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+                    && device.availableDynamicRenderingFeatures.dynamicRendering()) {
                 VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeaturesKHR = VkPhysicalDeviceDynamicRenderingFeaturesKHR.calloc(stack);
                 dynamicRenderingFeaturesKHR.sType$Default();
                 dynamicRenderingFeaturesKHR.dynamicRendering(true);
 
-                deviceVulkan11Features.pNext(dynamicRenderingFeaturesKHR.address());
+                createInfo.pNext(dynamicRenderingFeaturesKHR);
             }
 
             HashSet<String> enabledExtensions = new HashSet<>(Vulkan.REQUIRED_DEVICE_EXTENSIONS);
@@ -335,6 +340,17 @@ public abstract class DeviceManager {
 
             VkPhysicalDeviceFeatures supportedFeatures = device.availableFeatures.features();
             boolean anisotropicFilterSupported = supportedFeatures.samplerAnisotropy();
+
+            if (!device.availableSync2Features.synchronization2()
+                    || (Vulkan.DYNAMIC_RENDERING && !device.availableDynamicRenderingFeatures.dynamicRendering())) {
+                Initializer.LOGGER.warn(
+                        "Skipping GPU '{}': missing required feature flags (synchronization2={}, dynamicRendering={})",
+                        device.deviceName,
+                        device.availableSync2Features.synchronization2(),
+                        device.availableDynamicRenderingFeatures.dynamicRendering()
+                );
+                return false;
+            }
 
             if (HybridConfig.ENABLED) {
                 boolean extendedFormats = supportedFeatures.shaderStorageImageExtendedFormats();

@@ -80,7 +80,7 @@ public class Renderer {
         return imageIndex;
     }
 
-    private final Set<Pipeline> usedPipelines = new ObjectOpenHashSet<>();
+    private Set<Pipeline>[] usedPipelines;
     private Pipeline boundPipeline;
     private long boundPipelineHandle;
 
@@ -107,7 +107,6 @@ public class Renderer {
 
     MainPass mainPass;
     private final GpuPassProfiler gpuPassProfiler = new GpuPassProfiler();
-    private final HybridStep1Test hybridStep1Test = HybridStep1Test.ENABLED ? new HybridStep1Test() : null;
     private final HybridWorldRenderer hybridWorldRenderer = HybridConfig.ENABLED ? new HybridWorldRenderer() : null;
 
     private int activeTargetSignature = 0;
@@ -121,6 +120,15 @@ public class Renderer {
     public Renderer() {
         device = Vulkan.getVkDevice();
         framesNum = Initializer.CONFIG.frameQueueSize;
+        initUsedPipelines(framesNum);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void initUsedPipelines(int frames) {
+        this.usedPipelines = new Set[frames];
+        for (int i = 0; i < frames; i++) {
+            this.usedPipelines[i] = new ObjectOpenHashSet<>();
+        }
     }
 
     public static void setLineWidth(float width) {
@@ -344,10 +352,6 @@ public class Renderer {
 
         Profiler p = Profiler.getMainProfiler();
         p.push("End_rendering");
-
-        if (hybridStep1Test != null) {
-            hybridStep1Test.run(currentCmdBuffer, currentFrame, swapChain);
-        }
 
         if (hybridWorldRenderer != null) {
             hybridWorldRenderer.finishTonemapHudProfile();
@@ -721,11 +725,20 @@ public class Renderer {
     }
 
     public void addUsedPipeline(Pipeline pipeline) {
-        usedPipelines.add(pipeline);
+        if (usedPipelines != null && currentFrame < usedPipelines.length) {
+            usedPipelines[currentFrame].add(pipeline);
+        }
     }
 
     public void removeUsedPipeline(Pipeline pipeline) {
-        usedPipelines.remove(pipeline);
+        if (usedPipelines == null) {
+            return;
+        }
+        for (Set<Pipeline> framePipelines : usedPipelines) {
+            if (framePipelines != null) {
+                framePipelines.remove(pipeline);
+            }
+        }
     }
 
     private void waitFences() {
@@ -735,11 +748,13 @@ public class Renderer {
     }
 
     private void resetDescriptors() {
-        for (Pipeline pipeline : usedPipelines) {
-            pipeline.resetDescriptorPool(currentFrame);
+        if (usedPipelines != null && currentFrame < usedPipelines.length) {
+            Set<Pipeline> framePipelines = usedPipelines[currentFrame];
+            for (Pipeline pipeline : framePipelines) {
+                pipeline.resetDescriptorPool(currentFrame);
+            }
+            framePipelines.clear();
         }
-
-        usedPipelines.clear();
         boundPipeline = null;
         boundPipelineHandle = 0;
     }
@@ -770,17 +785,34 @@ public class Renderer {
         mainCommandBuffers.forEach(commandBuffer -> vkResetCommandBuffer(commandBuffer, 0));
         recordingCmds = false;
 
-        swapChain.recreate();
-
-        //Semaphores need to be recreated in order to make them unsignaled
+        // Destroy sync objects BEFORE swapChain.recreate(), which changes swapChain.getImagesNum().
         destroySyncObjects();
 
+        swapChain.recreate();
+
         int newFramesNum = Initializer.CONFIG.frameQueueSize;
+
+        if (usedPipelines != null) {
+            for (int i = 0; i < usedPipelines.length; i++) {
+                Set<Pipeline> framePipelines = usedPipelines[i];
+                if (framePipelines != null) {
+                    if (framesNum == newFramesNum) {
+                        for (Pipeline pipeline : framePipelines) {
+                            pipeline.resetDescriptorPool(i);
+                        }
+                    }
+                    framePipelines.clear();
+                }
+            }
+        }
+        boundPipeline = null;
+        boundPipelineHandle = 0;
 
         if (framesNum != newFramesNum) {
             UploadManager.INSTANCE.submitUploads();
 
             framesNum = newFramesNum;
+            initUsedPipelines(framesNum);
             MemoryManager.getInstance().freeAllBuffers();
             MemoryManager.createInstance(newFramesNum);
             createStagingBuffers();
@@ -790,9 +822,6 @@ public class Renderer {
 
             drawer.createResources(framesNum);
             gpuPassProfiler.recreate(framesNum);
-            if (hybridStep1Test != null) {
-                hybridStep1Test.recreateForFrames();
-            }
             if (hybridWorldRenderer != null) {
                 hybridWorldRenderer.recreateForFrames(framesNum);
             }
@@ -800,7 +829,7 @@ public class Renderer {
 
         createSyncObjects();
         this.mainPass.onResize();
-        if (hybridWorldRenderer != null) {
+        if (hybridWorldRenderer != null && swapChain.hasImages()) {
             hybridWorldRenderer.onResize(swapChain.getWidth(), swapChain.getHeight());
         }
 
@@ -811,9 +840,10 @@ public class Renderer {
     }
 
     public void cleanUpResources() {
-        WorldRenderer.getInstance().cleanUp();
-        if (hybridStep1Test != null) {
-            hybridStep1Test.cleanUp();
+        Vulkan.waitIdle();
+
+        if (WorldRenderer.getInstance() != null) {
+            WorldRenderer.getInstance().cleanUp();
         }
         if (hybridWorldRenderer != null) {
             hybridWorldRenderer.cleanUp();
@@ -821,22 +851,81 @@ public class Renderer {
         gpuPassProfiler.cleanUp();
         destroySyncObjects();
 
-        drawer.cleanUpResources();
-        mainPass.cleanUp();
-        swapChain.cleanUp();
+        if (drawer != null) {
+            drawer.cleanUpResources();
+        }
+        if (this.mainPass != null) {
+            this.mainPass.cleanUp();
+        }
+        if (this.swapChain != null) {
+            this.swapChain.cleanUp();
+        }
 
         PipelineManager.destroyPipelines();
-        VTextureSelector.getWhiteTexture().free();
+        destroyRemainingPipelines();
+
+        if (usedPipelines != null) {
+            for (Set<Pipeline> framePipelines : usedPipelines) {
+                if (framePipelines != null) {
+                    framePipelines.clear();
+                }
+            }
+        }
+        boundPipeline = null;
+        boundPipelineHandle = 0;
+
+        VulkanImage whiteTexture = VTextureSelector.getWhiteTexture();
+        if (whiteTexture != null) {
+            whiteTexture.free();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void destroyRemainingPipelines() {
+        try {
+            java.lang.reflect.Field field = Pipeline.class.getDeclaredField("PIPELINES");
+            field.setAccessible(true);
+            List<Pipeline> pipelines = (List<Pipeline>) field.get(null);
+            if (pipelines != null && !pipelines.isEmpty()) {
+                List<Pipeline> snapshot = new ArrayList<>(pipelines);
+                Initializer.LOGGER.warn("Cleaning up {} remaining leaked pipeline(s) during shutdown", snapshot.size());
+                for (Pipeline pipeline : snapshot) {
+                    if (pipeline != null) {
+                        pipeline.cleanUp();
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            Initializer.LOGGER.error("Failed to flush remaining Pipeline.PIPELINES during shutdown", e);
+        }
     }
 
     private void destroySyncObjects() {
-        for (int i = 0; i < framesNum; ++i) {
-            vkDestroyFence(device, inFlightFences.get(i), null);
-            vkDestroySemaphore(device, imageAvailableSemaphores.get(i), null);
+        if (inFlightFences != null) {
+            for (long fence : inFlightFences) {
+                if (fence != VK_NULL_HANDLE) {
+                    vkDestroyFence(device, fence, null);
+                }
+            }
+            inFlightFences.clear();
         }
 
-        for (int i = 0; i < swapChain.getImagesNum(); ++i) {
-            vkDestroySemaphore(device, renderFinishedSemaphores.get(i), null);
+        if (imageAvailableSemaphores != null) {
+            for (long semaphore : imageAvailableSemaphores) {
+                if (semaphore != VK_NULL_HANDLE) {
+                    vkDestroySemaphore(device, semaphore, null);
+                }
+            }
+            imageAvailableSemaphores.clear();
+        }
+
+        if (renderFinishedSemaphores != null) {
+            for (long semaphore : renderFinishedSemaphores) {
+                if (semaphore != VK_NULL_HANDLE) {
+                    vkDestroySemaphore(device, semaphore, null);
+                }
+            }
+            renderFinishedSemaphores.clear();
         }
     }
 
