@@ -94,6 +94,18 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.dlssLibDir",
 		""
 	);
+	public static final boolean NGX_DEBUG_LOGGING = parseBooleanProperty(
+		"vulkanmod.hybrid.ngxDebugLogging",
+		false
+	);
+	public static final String DLSS_PLUGIN_PATH = System.getProperty(
+		"vulkanmod.hybrid.dlssPluginPath",
+		""
+	);
+	public static final String NATIVE_LIB_PATH = System.getProperty(
+		"vulkanmod.hybrid.nativeLibPath",
+		""
+	);
 	public static float SHARPNESS = parseFloatProperty(
 		"vulkanmod.hybrid.sharpness",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridSharpness : 0.2f,

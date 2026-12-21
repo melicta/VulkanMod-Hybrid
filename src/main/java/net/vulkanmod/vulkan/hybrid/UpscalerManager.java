@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
@@ -21,7 +22,12 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
@@ -29,7 +35,7 @@ import static org.lwjgl.vulkan.VK10.*;
 
 /**
  * Manages Step 7 temporal upscaling (FSR 3.1 primary, DLSS 3 optional via NGX,
- * bilinear fallback when disabled/unavailable) and native-resolution ACES tonemapping.
+ * bilinear fallback when disabled/unavailable) and native-resolution AgX tonemapping.
  */
 public class UpscalerManager {
 
@@ -281,7 +287,12 @@ public class UpscalerManager {
                 : NativeUpscaler.MODE_FSR3;
         int queueFamily = Queue.getQueueFamilies().graphicsFamily;
         long queueHandle = DeviceManager.getGraphicsQueue().vkQueue().address();
-        String appDir = Path.of("hybrid_ngx_cache").toAbsolutePath().toString();
+        String dlssPluginPath = requested == NativeUpscaler.MODE_DLSS
+                ? NativeUpscaler.resolveDlssPluginPath()
+                : "";
+        String appDir = (requested == NativeUpscaler.MODE_DLSS && !dlssPluginPath.isEmpty())
+                ? prepareNgxCacheDir()
+                : "";
 
         this.nativeHandle = NativeUpscaler.createContext(
                 requested,
@@ -296,7 +307,9 @@ public class UpscalerManager {
                 this.displayHeight,
                 appDir,
                 HybridConfig.DLSS_LIB_DIR,
-                HybridConfig.DLSS_PRESET
+                HybridConfig.DLSS_PRESET,
+                dlssPluginPath,
+                HybridConfig.NGX_DEBUG_LOGGING
         );
         if (this.nativeHandle != 0L) {
             this.activeMode = NativeUpscaler.getActiveMode(this.nativeHandle);
@@ -308,6 +321,29 @@ public class UpscalerManager {
         Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{})",
                 this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         this.forceReset = true;
+    }
+
+    private static String prepareNgxCacheDir() {
+        Path cacheDir = FabricLoader.getInstance()
+                .getGameDir()
+                .resolve("cache/vulkanmod/ngx")
+                .toAbsolutePath();
+        Set<PosixFilePermission> perms = PosixFilePermissions.fromString("rwx------");
+        try {
+            try {
+                Files.createDirectories(cacheDir, PosixFilePermissions.asFileAttribute(perms));
+            } catch (UnsupportedOperationException e) {
+                Files.createDirectories(cacheDir);
+            }
+            try {
+                Files.setPosixFilePermissions(cacheDir, perms);
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+            return cacheDir.toString();
+        } catch (IOException e) {
+            Initializer.LOGGER.warn("[UpscalerManager] Failed to create NGX cache dir {}: {}", cacheDir, e.getMessage());
+            return "";
+        }
     }
 
     private void destroyNativeContext() {
