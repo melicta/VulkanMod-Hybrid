@@ -74,6 +74,7 @@ public class LightGridManager {
     private long[] frameLightSig = new long[0];
 
     private final ArrayList<RenderSection> activeEmissiveSections = new ArrayList<>(128);
+    private double[] activeEmissiveDistSq = new double[256];
     private long lastSignature = Long.MIN_VALUE;
     private boolean builtOnce = false;
     private boolean clearedOnce = false;
@@ -119,6 +120,7 @@ public class LightGridManager {
 
     public void resetTracking() {
         this.builtOnce = false;
+        this.clearedOnce = false;
         this.lastSignature = Long.MIN_VALUE;
         this.activeLightCount = 0;
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
@@ -217,6 +219,9 @@ public class LightGridManager {
         this.lastSignature = sig;
         this.builtOnce = true;
 
+        // Sort emissive sections nearest-first so nearby torches/glowstone/fire/portals always win over distant lava oceans.
+        sortActiveEmissiveSections(camX, camY, camZ);
+
         // Two-pass gather: inner sections within 40 blocks first so nearby lights are never starved by distant lava.
         int count = 0;
         count = gatherPass(originBlockX, originBlockY, originBlockZ, camX, camY, camZ, true, count);
@@ -297,6 +302,36 @@ public class LightGridManager {
                     .put(this.cachedFogData, 0, fogFloatCount);
         }
         this.frameLightSig[frameIndex] = this.lastSignature;
+    }
+
+    private void sortActiveEmissiveSections(double camX, double camY, double camZ) {
+        int n = this.activeEmissiveSections.size();
+        if (n <= 1) {
+            return;
+        }
+        if (this.activeEmissiveDistSq.length < n) {
+            this.activeEmissiveDistSq = new double[Math.max(n, this.activeEmissiveDistSq.length * 2)];
+        }
+        double[] dists = this.activeEmissiveDistSq;
+        for (int i = 0; i < n; i++) {
+            RenderSection section = this.activeEmissiveSections.get(i);
+            double dx = (section.xOffset + 8.0) - camX;
+            double dy = (section.yOffset + 8.0) - camY;
+            double dz = (section.zOffset + 8.0) - camZ;
+            dists[i] = dx * dx + dy * dy + dz * dz;
+        }
+        for (int i = 1; i < n; i++) {
+            double keyDist = dists[i];
+            RenderSection keySec = this.activeEmissiveSections.get(i);
+            int j = i - 1;
+            while (j >= 0 && dists[j] > keyDist) {
+                dists[j + 1] = dists[j];
+                this.activeEmissiveSections.set(j + 1, this.activeEmissiveSections.get(j));
+                j--;
+            }
+            dists[j + 1] = keyDist;
+            this.activeEmissiveSections.set(j + 1, keySec);
+        }
     }
 
     private int gatherPass(

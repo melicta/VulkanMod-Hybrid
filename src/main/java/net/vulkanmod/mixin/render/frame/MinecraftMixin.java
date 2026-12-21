@@ -32,6 +32,11 @@ public class MinecraftMixin {
         // Remove framebuffer clear
 
         ImageUploadHelper.INSTANCE.submitCommands();
+
+        if (!Renderer.isRecording()) {
+            Renderer.getInstance().beginFrame();
+            Renderer.clearAttachments(GL11.GL_DEPTH_BUFFER_BIT | GL11.GL_COLOR_BUFFER_BIT);
+        }
     }
 
     @Inject(method = "disconnect(Lnet/minecraft/client/gui/screens/Screen;Z)V", at = @At(value = "RETURN"))

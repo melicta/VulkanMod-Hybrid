@@ -441,31 +441,33 @@ public class Renderer {
             // Semaphore waited command buffers will be reset right after waiting this command buffer's fence
             Synchronization.INSTANCE.scheduleCbReset();
 
-            if (swapChain.isAcquired()) {
-                VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack);
-                presentInfo.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+            try {
+                if (swapChain.isAcquired()) {
+                    VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack);
+                    presentInfo.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
 
-                presentInfo.pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
+                    presentInfo.pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
 
-                presentInfo.swapchainCount(1);
-                presentInfo.pSwapchains(stack.longs(swapChain.getId()));
+                    presentInfo.swapchainCount(1);
+                    presentInfo.pSwapchains(stack.longs(swapChain.getId()));
 
-                presentInfo.pImageIndices(stack.ints(imageIndex));
+                    presentInfo.pImageIndices(stack.ints(imageIndex));
 
-                vkResult = vkQueuePresentKHR(DeviceManager.getPresentQueue().vkQueue(), presentInfo);
+                    vkResult = vkQueuePresentKHR(DeviceManager.getPresentQueue().vkQueue(), presentInfo);
 
-                if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
-                    swapChainUpdate = true;
-                    return;
-                } else if (vkResult != VK_SUCCESS) {
-                    throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
+                    if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
+                        swapChainUpdate = true;
+                        return;
+                    } else if (vkResult != VK_SUCCESS) {
+                        throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
+                    }
                 }
+            } finally {
+                Vulkan.getStagingBuffers().endFrame(currentFrame);
+
+                currentFrame = (currentFrame + 1) % framesNum;
+                swapChain.setAcquired(false);
             }
-
-            Vulkan.getStagingBuffers().endFrame(currentFrame);
-
-            currentFrame = (currentFrame + 1) % framesNum;
-            swapChain.setAcquired(false);
         }
     }
 

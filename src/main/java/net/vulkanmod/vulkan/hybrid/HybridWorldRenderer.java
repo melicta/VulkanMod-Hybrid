@@ -507,6 +507,12 @@ public class HybridWorldRenderer {
 
     public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
         Renderer renderer = Renderer.getInstance();
+        if (!Renderer.isRecording()) {
+            renderer.beginFrame();
+            if (!Renderer.isRecording()) {
+                return;
+            }
+        }
         SwapChain swapChain = renderer.getSwapChain();
         if (swapChain == null || !swapChain.hasImages()
                 || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0
@@ -577,6 +583,10 @@ public class HybridWorldRenderer {
 
     public void endGbufferAndComposite() {
         Renderer renderer = Renderer.getInstance();
+        if (!Renderer.isRecording()) {
+            renderer.setHybridWorldPassActive(false);
+            return;
+        }
         if (!renderer.isHybridWorldPassActive()) {
             return;
         }

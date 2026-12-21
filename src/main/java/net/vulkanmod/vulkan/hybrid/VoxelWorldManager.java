@@ -81,6 +81,7 @@ public class VoxelWorldManager {
     private int prevOriginSecZ;
     private boolean hasPrevOrigin = false;
     private boolean initializedLayouts = false;
+    private boolean pendingVolumeClear = true;
 
     public void init(int framesNum) {
         this.voxelOccupancy = VulkanImage.builder(VOLUME_DIM, VOLUME_DIM, VOLUME_DIM)
@@ -141,6 +142,7 @@ public class VoxelWorldManager {
         }
 
         allocateStagingBuffers(framesNum);
+        this.pendingVolumeClear = true;
         resetTracking();
     }
 
@@ -166,6 +168,7 @@ public class VoxelWorldManager {
         Arrays.fill(this.slotWorldSecY, Integer.MIN_VALUE);
         Arrays.fill(this.slotWorldSecZ, Integer.MIN_VALUE);
         this.hasPrevOrigin = false;
+        this.pendingVolumeClear = true;
     }
 
     public void update(VkCommandBuffer cmd, int frameIndex, ClientLevel level, double camX, double camY, double camZ) {
@@ -173,7 +176,7 @@ public class VoxelWorldManager {
             return;
         }
 
-        if (!this.initializedLayouts) {
+        if (!this.initializedLayouts || this.pendingVolumeClear) {
             clearInitialVolumes(cmd);
         }
 
@@ -195,8 +198,8 @@ public class VoxelWorldManager {
                 && (Math.abs(this.originSecX - this.prevOriginSecX) >= 4
                 || Math.abs(this.originSecY - this.prevOriginSecY) >= 4
                 || Math.abs(this.originSecZ - this.prevOriginSecZ) >= 4)) {
-            clearInitialVolumes(cmd);
             resetTracking();
+            clearInitialVolumes(cmd);
         }
         this.prevOriginSecX = this.originSecX;
         this.prevOriginSecY = this.originSecY;
@@ -374,6 +377,7 @@ public class VoxelWorldManager {
             transitionTransferDstToShaderRead(cmd, stack, this.voxelAlbedoEmit);
             transitionTransferDstToShaderRead(cmd, stack, this.voxelSupermask);
             this.initializedLayouts = true;
+            this.pendingVolumeClear = false;
         }
     }
 
@@ -463,6 +467,7 @@ public class VoxelWorldManager {
         }
         this.hasPrevOrigin = false;
         this.initializedLayouts = false;
+        this.pendingVolumeClear = true;
     }
 
     public VulkanImage getVoxelOccupancy() {

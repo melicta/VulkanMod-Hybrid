@@ -331,6 +331,9 @@ public class ShadowMap {
     }
 
     public void render(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
+        if (!Renderer.isRecording()) {
+            return;
+        }
         if (this.depthImage == null || this.shadowPipeline == null) {
             return;
         }
