@@ -18,6 +18,7 @@ layout (binding = 0, std430) readonly buffer DirectLightParams {
     ivec4 voxelOriginMod;
     ivec4 lightGridOriginCell;
     ivec4 renderSize;
+    ivec4 prevLightGridOriginDelta;
 } params;
 
 layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
@@ -33,11 +34,38 @@ layout (binding = 4) uniform sampler2D gNormalMat;
 layout (binding = 5) uniform sampler2D gMotion;
 layout (binding = 6) uniform sampler2D prevDistHistory;
 layout (binding = 7) uniform sampler2D prevNormalHistory;
-layout (binding = 8) uniform sampler2D resStatePrev;
+layout (binding = 8) uniform usampler2D resStatePrev;
 layout (binding = 9) uniform usampler2D resStatsPrev;
 
-layout (binding = 10, rgba16f) uniform writeonly image2D outResStateTmp;
+layout (binding = 10, rgba16ui) uniform writeonly uimage2D outResStateTmp;
 layout (binding = 11, rg32ui) uniform writeonly uimage2D outResStatsTmp;
+
+uvec4 packResState(vec3 lightPosCamRel, float power) {
+    if (power <= 0.0) {
+        return uvec4(0u);
+    }
+    vec3 gridPos = lightPosCamRel + params.lightGridCamOffset.xyz + vec3(64.0);
+    uvec3 q = uvec3(clamp(round(gridPos * 256.0), 0.0, 65535.0));
+    uint p = uint(clamp(round(power * 256.0), 1.0, 65535.0));
+    return uvec4(q, p);
+}
+
+bool unpackResState(uvec4 raw, ivec3 originDeltaBlocks, out vec3 lightPosCamRel, out float power) {
+    if (raw.w == 0u) {
+        lightPosCamRel = vec3(0.0);
+        power = 0.0;
+        return false;
+    }
+    ivec3 q = ivec3(raw.xyz) - originDeltaBlocks * 256;
+    if (any(lessThan(q, ivec3(0))) || any(greaterThan(q, ivec3(65535)))) {
+        lightPosCamRel = vec3(0.0);
+        power = 0.0;
+        return false;
+    }
+    lightPosCamRel = vec3(q) * (1.0 / 256.0) - vec3(64.0) - params.lightGridCamOffset.xyz;
+    power = float(raw.w) * (1.0 / 256.0);
+    return true;
+}
 
 uint hashUint(uint x) {
     x ^= x >> 16u;
@@ -94,7 +122,7 @@ void main() {
     float depth = texelFetch(gDepth, px, 0).r;
     int totalLights = int(params.cameraDeltaAndLightCnt.w + 0.5);
     if (depth >= 0.999999 || totalLights <= 0) {
-        imageStore(outResStateTmp, px, vec4(0.0));
+        imageStore(outResStateTmp, px, uvec4(0u));
         imageStore(outResStatsTmp, px, uvec4(0u));
         return;
     }
@@ -194,15 +222,15 @@ void main() {
             float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
 
             if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80) {
-                vec4 pState = texelFetch(resStatePrev, prevPx, 0);
+                uvec4 pState = texelFetch(resStatePrev, prevPx, 0);
                 uvec2 pStats = texelFetch(resStatsPrev, prevPx, 0).xy;
                 vec4 pColorM = unpackUnorm4x8(pStats.x);
-                float prevPower = pState.w;
                 float prevM = min(pColorM.w * 255.0, 16.0);
                 float prevW = uintBitsToFloat(pStats.y);
+                vec3 prevLightCamRel;
+                float prevPower;
 
-                if (prevM > 0.0 && prevW > 0.0 && prevPower > 0.0) {
-                    vec3 prevLightCamRel = pState.xyz - params.cameraDeltaAndLightCnt.xyz;
+                if (prevM > 0.0 && prevW > 0.0 && unpackResState(pState, params.prevLightGridOriginDelta.xyz, prevLightCamRel, prevPower)) {
                     float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
                     float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pColorM.rgb, prevPower, prevRadius);
                     float wTemporal = pHatPrev * prevW * prevM;
@@ -223,6 +251,6 @@ void main() {
     W = min(W, 32.0);
     uint packedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 32.0) * (1.0 / 255.0)));
 
-    imageStore(outResStateTmp, px, vec4(selPosCamRel, selPower));
+    imageStore(outResStateTmp, px, packResState(selPosCamRel, selPower));
     imageStore(outResStatsTmp, px, uvec4(packedColorM, floatBitsToUint(W), 0u, 0u));
 }

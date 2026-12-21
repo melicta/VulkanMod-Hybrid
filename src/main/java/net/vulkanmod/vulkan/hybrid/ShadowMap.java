@@ -374,7 +374,9 @@ public class ShadowMap {
 
         // sunDirection.y >= 0.14 always shines downward, so sections strictly below camY - SHADOW_Z_FAR
         // cannot cast shadows onto any visible receiver above that elevation.
-        final double minCasterTopY = camY - SHADOW_Z_FAR;
+        final double sinSunY = Math.abs(this.sunDirection.y);
+        final double cosSunY = Math.sqrt(Math.max(0.0, 1.0 - sinSunY * sinSunY));
+        final double minCasterTopY = camY - (DISTANCE * cosSunY + SHADOW_Z_FAR * sinSunY) - 16.0;
 
         // Traverse front-to-back along +sunDirection (top-to-bottom in Y, sunward first in XZ)
         // so surface terrain populates the Z-buffer first and underground caves are Hi-Z/Early-Z rejected.

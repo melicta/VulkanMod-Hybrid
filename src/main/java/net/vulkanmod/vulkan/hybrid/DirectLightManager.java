@@ -28,8 +28,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class DirectLightManager {
 
-    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 3 ivec4 = 256 bytes
-    private static final int PARAMS_BYTES = 256;
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 = 272 bytes
+    private static final int PARAMS_BYTES = 272;
 
     private int width;
     private int height;
@@ -86,6 +86,7 @@ public class DirectLightManager {
     private int frameCounter = 0;
     private boolean hasPrevHistory = false;
     private boolean prevHistoryValid = false;
+    private int prevGridOriginBlockX, prevGridOriginBlockY, prevGridOriginBlockZ;
 
     public void init(int width, int height, int framesNum) {
         this.width = Math.max(1, width);
@@ -101,11 +102,11 @@ public class DirectLightManager {
         this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
         this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
-        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R16G16B16A16_SFLOAT);
-        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R16G16B16A16_UINT);
+        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R16G16B16A16_UINT);
         this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R32G32_UINT);
         this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R32G32_UINT);
-        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R16G16B16A16_UINT);
         this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R32G32_UINT);
         this.currPing = 0;
         this.lastPrevPing = 1;
@@ -140,9 +141,9 @@ public class DirectLightManager {
         this.tMotionDesc = new ImageDescriptor(5, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tPrevDistDesc = new ImageDescriptor(6, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tPrevNormDesc = new ImageDescriptor(7, "sampler2D", "prevNormalHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tResStatePrevDesc = new ImageDescriptor(8, "sampler2D", "resStatePrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tResStatePrevDesc = new ImageDescriptor(8, "usampler2D", "resStatePrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tResStatsPrevDesc = new ImageDescriptor(9, "usampler2D", "resStatsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tResStateTmpDesc = new ImageDescriptor(10, "image2D", "outResStateTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.tResStateTmpDesc = new ImageDescriptor(10, "uimage2D", "outResStateTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.tResStatsTmpDesc = new ImageDescriptor(11, "uimage2D", "outResStatsTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
@@ -167,10 +168,10 @@ public class DirectLightManager {
         this.dShadowDesc = new ImageDescriptor(3, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.dResStateTmpDesc = new ImageDescriptor(6, "sampler2D", "resStateTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dResStateTmpDesc = new ImageDescriptor(6, "usampler2D", "resStateTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dResStatsTmpDesc = new ImageDescriptor(7, "usampler2D", "resStatsTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dOutDirectDesc = new ImageDescriptor(8, "image2D", "outBlockIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.dOutResStateCurrDesc = new ImageDescriptor(9, "image2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutResStateCurrDesc = new ImageDescriptor(9, "uimage2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutResStatsCurrDesc = new ImageDescriptor(10, "uimage2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
@@ -314,6 +315,9 @@ public class DirectLightManager {
         this.prevHistoryValid = this.hasPrevHistory;
         this.currPing = prevPing;
         this.hasPrevHistory = true;
+        this.prevGridOriginBlockX = lightGrid.getGridOriginBlockX();
+        this.prevGridOriginBlockY = lightGrid.getGridOriginBlockY();
+        this.prevGridOriginBlockZ = lightGrid.getGridOriginBlockZ();
         this.frameCounter++;
     }
 
@@ -381,6 +385,21 @@ public class DirectLightManager {
         MemoryUtil.memPutInt(ptr + 244L, this.height);
         MemoryUtil.memPutInt(ptr + 248L, ShadowMap.RESOLUTION);
         MemoryUtil.memPutInt(ptr + 252L, shadowMap.hasColoredShadow() ? 1 : 0);
+
+        // offset 256: prevLightGridOriginDelta
+        int curOX = lightGrid.getGridOriginBlockX();
+        int curOY = lightGrid.getGridOriginBlockY();
+        int curOZ = lightGrid.getGridOriginBlockZ();
+        if (this.hasPrevHistory) {
+            MemoryUtil.memPutInt(ptr + 256L, curOX - this.prevGridOriginBlockX);
+            MemoryUtil.memPutInt(ptr + 260L, curOY - this.prevGridOriginBlockY);
+            MemoryUtil.memPutInt(ptr + 264L, curOZ - this.prevGridOriginBlockZ);
+        } else {
+            MemoryUtil.memPutInt(ptr + 256L, 0);
+            MemoryUtil.memPutInt(ptr + 260L, 0);
+            MemoryUtil.memPutInt(ptr + 264L, 0);
+        }
+        MemoryUtil.memPutInt(ptr + 268L, 0);
     }
 
     private void freeImages() {

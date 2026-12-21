@@ -85,7 +85,7 @@ public class ImageDescriptor implements Descriptor {
     }
 
     public VulkanImage getImage() {
-        return this.boundImage != null ? this.boundImage : VTextureSelector.getImage(this.imageIdx);
+        return this.boundImage != null ? this.boundImage : (this.imageIdx >= 0 ? VTextureSelector.getImage(this.imageIdx) : null);
     }
 
     public long getImageView(VulkanImage image) {
@@ -119,19 +119,25 @@ public class ImageDescriptor implements Descriptor {
     }
 
     public static class State {
-        long imageView, sampler;
+        long imageView, sampler, imageGeneration;
+        int layout;
 
-        public State(long imageView, long sampler) {
-            set(imageView, sampler);
+        public State(long imageView, long sampler, int layout, long imageGeneration) {
+            set(imageView, sampler, layout, imageGeneration);
         }
 
-        public void set(long imageView, long sampler) {
+        public void set(long imageView, long sampler, int layout, long imageGeneration) {
             this.imageView = imageView;
             this.sampler = sampler;
+            this.layout = layout;
+            this.imageGeneration = imageGeneration;
         }
 
-        public boolean isCurrentState(long imageView, long sampler) {
-            return this.imageView == imageView && this.sampler == sampler;
+        public boolean isCurrentState(long imageView, long sampler, int layout, long imageGeneration) {
+            return this.imageView == imageView
+                    && this.sampler == sampler
+                    && this.layout == layout
+                    && this.imageGeneration == imageGeneration;
         }
 
     }

@@ -26,7 +26,6 @@ import static org.lwjgl.vulkan.VK10.*;
  * <ul>
  *     <li>Toroidal 128x128x128 3D Irradiance Cache ({@code irc_update.comp}, 1/4 stride per frame)</li>
  *     <li>Half-res secondary Diffuse GI ({@code diffuse_gi_dda.comp}: 6-step SST + 40-step Voxel DDA + IRC)</li>
- *     <li>Full-render-res Hybrid Specular ({@code specular_hybrid.comp}: animated water SST+DDA + solid IRC sheen)</li>
  * </ul>
  */
 public class GiManager {

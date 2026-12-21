@@ -48,7 +48,7 @@ public class DescriptorSets {
         this.boundSSBOOffsets = new long[pipeline.storageBuffers.size()];
         this.boundSSBORanges = new long[pipeline.storageBuffers.size()];
 
-        Arrays.setAll(boundTextures, i -> new ImageDescriptor.State(0, 0));
+        Arrays.setAll(boundTextures, i -> new ImageDescriptor.State(0, 0, VK_IMAGE_LAYOUT_UNDEFINED, 0));
 
         try (MemoryStack stack = stackPush()) {
             this.createDescriptorPool(stack);
@@ -122,7 +122,7 @@ public class DescriptorSets {
             if (imageDescriptor.isReadOnlyLayout)
                 image.readOnlyLayout();
 
-            if (!this.boundTextures[j].isCurrentState(view, sampler)) {
+            if (!this.boundTextures[j].isCurrentState(view, sampler, imageDescriptor.getLayout(), image.generation)) {
                 return true;
             }
         }
@@ -254,7 +254,7 @@ public class DescriptorSets {
             descriptorWrite.pImageInfo(imageInfo[j]);
             descriptorWrite.dstSet(currentSet);
 
-            this.boundTextures[j].set(view, sampler);
+            this.boundTextures[j].set(view, sampler, layout, image.generation);
             ++i;
         }
 

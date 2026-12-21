@@ -13,6 +13,7 @@ layout (binding = 0, std430) readonly buffer DirectLightParams {
     ivec4 voxelOriginMod;
     ivec4 lightGridOriginCell;
     ivec4 renderSize;
+    ivec4 prevLightGridOriginDelta;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -20,16 +21,43 @@ layout (binding = 2) uniform sampler2D gNormalMat;
 layout (binding = 3) uniform sampler2D shadowMap;
 layout (binding = 4) uniform usampler3D voxelOccupancy;
 layout (binding = 5) uniform usampler3D voxelSupermask;
-layout (binding = 6) uniform sampler2D resStateTmp;
+layout (binding = 6) uniform usampler2D resStateTmp;
 layout (binding = 7) uniform usampler2D resStatsTmp;
 
 layout (binding = 8, r11f_g11f_b10f) uniform writeonly image2D outBlockIrradiance;
-layout (binding = 9, rgba16f) uniform writeonly image2D outResStateCurr;
+layout (binding = 9, rgba16ui) uniform writeonly uimage2D outResStateCurr;
 layout (binding = 10, rg32ui) uniform writeonly uimage2D outResStatsCurr;
 layout (binding = 11, r32f) uniform writeonly image2D outPrevDistHistory;
 layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outSunIrradiance;
 layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
+
+uvec4 packResState(vec3 lightPosCamRel, float power) {
+    if (power <= 0.0) {
+        return uvec4(0u);
+    }
+    vec3 gridPos = lightPosCamRel + params.lightGridCamOffset.xyz + vec3(64.0);
+    uvec3 q = uvec3(clamp(round(gridPos * 256.0), 0.0, 65535.0));
+    uint p = uint(clamp(round(power * 256.0), 1.0, 65535.0));
+    return uvec4(q, p);
+}
+
+bool unpackResState(uvec4 raw, ivec3 originDeltaBlocks, out vec3 lightPosCamRel, out float power) {
+    if (raw.w == 0u) {
+        lightPosCamRel = vec3(0.0);
+        power = 0.0;
+        return false;
+    }
+    ivec3 q = ivec3(raw.xyz) - originDeltaBlocks * 256;
+    if (any(lessThan(q, ivec3(0))) || any(greaterThan(q, ivec3(65535)))) {
+        lightPosCamRel = vec3(0.0);
+        power = 0.0;
+        return false;
+    }
+    lightPosCamRel = vec3(q) * (1.0 / 256.0) - vec3(64.0) - params.lightGridCamOffset.xyz;
+    power = float(raw.w) * (1.0 / 256.0);
+    return true;
+}
 
 const ivec2 SPATIAL_OFFSETS[2] = ivec2[](
     ivec2(-5,  3),
@@ -337,7 +365,7 @@ void main() {
     if (depth >= 0.999999) {
         imageStore(outBlockIrradiance, px, vec4(0.0));
         imageStore(outSunIrradiance, px, vec4(0.0));
-        imageStore(outResStateCurr, px, vec4(0.0));
+        imageStore(outResStateCurr, px, uvec4(0u));
         imageStore(outResStatsCurr, px, uvec4(0u));
         imageStore(outPrevDistHistory, px, vec4(1e9, 0.0, 0.0, 0.0));
         return;
@@ -350,12 +378,13 @@ void main() {
     float camDist = length(camRelPos);
 
     // 1. Spatial ReSTIR DI reuse (2 neighbors from temporal output)
-    vec4 cState = texelFetch(resStateTmp, px, 0);
+    uvec4 cState = texelFetch(resStateTmp, px, 0);
     uvec2 cStats = texelFetch(resStatsTmp, px, 0).xy;
     vec4 cColorM = unpackUnorm4x8(cStats.x);
 
-    vec3 selPosCamRel = cState.xyz;
-    float selPower = cState.w;
+    vec3 selPosCamRel;
+    float selPower;
+    bool cValid = unpackResState(cState, ivec3(0), selPosCamRel, selPower);
     float M = cColorM.w * 255.0;
     vec3 selColor = cColorM.rgb;
     float cW = uintBitsToFloat(cStats.y);
@@ -364,7 +393,7 @@ void main() {
     bool brightDaySurface = (sunElev > 0.15 && skyLight > 0.60);
     float maxLightRange = brightDaySurface ? 18.0 : 48.0;
 
-    float selPdf = (selPower > 0.0)
+    float selPdf = (cValid && selPower > 0.0)
             ? evalLightContribAndPdf(camRelPos, N, matId, selPosCamRel, selColor, selPower, min(min(48.0, 10.0 + selPower * 2.5), maxLightRange)).w
             : 0.0;
     float wSum = selPdf * cW * M;
@@ -394,21 +423,22 @@ void main() {
             continue;
         }
 
-        vec4 nState = texelFetch(resStateTmp, nbPx, 0);
+        uvec4 nState = texelFetch(resStateTmp, nbPx, 0);
         uvec2 nStats = texelFetch(resStatsTmp, nbPx, 0).xy;
         vec4 nColorM = unpackUnorm4x8(nStats.x);
-        float nbPower = nState.w;
+        vec3 nbPosCamRel;
+        float nbPower;
         float nbM = min(nColorM.w * 255.0, 8.0);
         float nbW = uintBitsToFloat(nStats.y);
 
-        if (nbM > 0.0 && nbW > 0.0 && nbPower > 0.0) {
+        if (nbM > 0.0 && nbW > 0.0 && unpackResState(nState, ivec3(0), nbPosCamRel, nbPower)) {
             float nbRad = min(min(48.0, 10.0 + nbPower * 2.5), maxLightRange);
-            float pHatNb = evalLightContribAndPdf(camRelPos, N, matId, nState.xyz, nColorM.rgb, nbPower, nbRad).w;
+            float pHatNb = evalLightContribAndPdf(camRelPos, N, matId, nbPosCamRel, nColorM.rgb, nbPower, nbRad).w;
             float wNb = pHatNb * nbW * nbM;
             wSum += wNb;
             M += nbM;
             if (wNb > 0.0 && nextRand(rng) * wSum < wNb) {
-                selPosCamRel = nState.xyz;
+                selPosCamRel = nbPosCamRel;
                 selPower = nbPower;
                 selColor = nColorM.rgb;
                 selPdf = pHatNb;
@@ -418,7 +448,7 @@ void main() {
 
     float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 32.0) : 0.0;
     uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
-    imageStore(outResStateCurr, px, vec4(selPosCamRel, selPower));
+    imageStore(outResStateCurr, px, packResState(selPosCamRel, selPower));
     imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, floatBitsToUint(finalW), 0u, 0u));
 
     // 2. Final 1-ray Voxel DDA visibility to the selected emissive block
