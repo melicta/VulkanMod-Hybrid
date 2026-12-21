@@ -113,7 +113,6 @@ public class VolumetricManager {
     private final VulkanImage[] cloudFroxelWriteBatch = new VulkanImage[2];
     private final VulkanImage[] raymarchReadBatch = new VulkanImage[1];
     private final VulkanImage[] raymarchWriteBatch = new VulkanImage[1];
-    private final VulkanImage[] compositeReadBatch = new VulkanImage[1];
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
     private final VulkanImage[] finalReadBatch = new VulkanImage[2];
     private final VulkanImage[] singleImageBatch = new VulkanImage[1];
@@ -126,6 +125,10 @@ public class VolumetricManager {
     private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
     private int prevFogMode = ShadowMap.FOG_NONE;
     private boolean prevCloudsEnabled = true;
+    private boolean pendingUnderwater = false;
+    private int pendingDimensionMode = ShadowMap.DIM_OVERWORLD;
+    private int pendingFogMode = ShadowMap.FOG_NONE;
+    private boolean pendingCloudsEnabled = true;
     private final float[] envFogRgbScratch = new float[3];
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
@@ -319,17 +322,16 @@ public class VolumetricManager {
         }
     }
 
-    public void render(
+    /**
+     * Writes {@code VolumetricParams} for this frame, handles history invalidations, executes the
+     * one-time 3D cloud noise LUT init if needed, and runs {@link BlockFogManager#prepareClearIfNeeded}.
+     */
+    public boolean prepareParams(
             VkCommandBuffer cmd,
             int frameIndex,
-            MrtGbuffer gbuffer,
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
-            DirectLightManager directLight,
-            GiManager giManager,
-            SvgfDenoiserManager svgf,
-            VulkanImage depthR32f,
             Matrix4f invCurrMVP,
             Matrix4f prevUnjitteredVP,
             Vector3f cameraDelta,
@@ -337,8 +339,9 @@ public class VolumetricManager {
             float timeSec,
             boolean cameraCut
     ) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length) {
-            return;
+        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
+                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return false;
         }
 
         Minecraft mc = Minecraft.getInstance();
@@ -358,92 +361,136 @@ public class VolumetricManager {
             this.hasHistory = false;
         }
 
+        this.pendingUnderwater = isUnderwater;
+        this.pendingDimensionMode = dimMode;
+        this.pendingFogMode = fogMode;
+        this.pendingCloudsEnabled = cloudsEnabled;
+
         updateCameraCells(camX, camY, camZ);
 
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta,
+        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, prevUnjitteredVP, cameraDelta,
                 camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled, nightVisionScale);
 
-        int prevPing = 1 - this.ping;
-        VulkanImage inCloud = this.cloudHistory[prevPing];
-        VulkanImage outCloud = this.cloudHistory[this.ping];
-        VulkanImage inFroxel = this.froxelRaw[prevPing];
-        VulkanImage outFroxel = this.froxelRaw[this.ping];
-
-        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
-        Renderer.pushDebugSection("Hybrid_Volumetrics");
-
-        try (MemoryStack stack = stackPush()) {
-            // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
-            if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
+        // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
+        if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
+            try (MemoryStack stack = stackPush()) {
                 this.singleImageBatch[0] = this.cloudNoise3D;
                 VulkanImage.batchTransitionToCompute(stack, cmd, null, this.singleImageBatch);
                 this.cnOutDesc.setImage(this.cloudNoise3D);
                 int ng = CLOUD_NOISE_DIM / 8;
                 this.cloudNoiseInitPipeline.dispatch(cmd, frameIndex, ng, ng, ng);
                 VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
-                this.cloudNoiseReady = true;
             }
+            this.cloudNoiseReady = true;
+        }
 
-            // Prepare both cloud and froxel passes in one batched barrier so they can overlap on GPU.
-            this.cloudFroxelReadBatch[0] = inCloud;
-            this.cloudFroxelReadBatch[1] = inFroxel;
-            this.cloudFroxelWriteBatch[0] = outCloud;
-            this.cloudFroxelWriteBatch[1] = outFroxel;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.cloudFroxelReadBatch, this.cloudFroxelWriteBatch);
+        if (this.blockFog != null) {
+            this.blockFog.prepareClearIfNeeded(cmd, this.camCellX, this.camCellY, this.camCellZ);
+        }
+        return true;
+    }
 
-            // 1. Half-res NUBIS clouds
-            this.cParamsDesc.setBuffer(paramsBuf);
-            this.cDepthDesc.setImage(gbuffer.getDepth());
-            this.cInCloudDesc.setImage(inCloud);
-            this.cOutCloudDesc.setImage(outCloud);
-            this.cNoiseDesc.setImage(this.cloudNoise3D);
+    public void dispatchFroxelInject(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld
+    ) {
+        if (this.paramsBuffers == null || shadowMap == null || voxelWorld == null) {
+            return;
+        }
+        int prevPing = 1 - this.ping;
+        this.fParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.fShadowDesc.setImage(shadowMap.getDepthImage());
+        this.fInFroxelDesc.setImage(this.froxelRaw[prevPing]);
+        this.fOutFroxelDesc.setImage(this.froxelRaw[this.ping]);
+        this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
 
-            int giGx = (this.giWidth + 7) / 8;
-            int giGy = (this.giHeight + 7) / 8;
-            this.cloudPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
+        this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
+    }
 
-            // 2. 128x64x64 froxel injection (overlaps with cloud_halfres; outCloud transitioned before composite)
-            this.fParamsDesc.setBuffer(paramsBuf);
-            this.fShadowDesc.setImage(shadowMap.getDepthImage());
-            this.fInFroxelDesc.setImage(inFroxel);
-            this.fOutFroxelDesc.setImage(outFroxel);
-            this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+    public void dispatchBlockFogVolumeUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid
+    ) {
+        if (this.blockFog != null && this.blockFog.isVolumeActive() && this.paramsBuffers != null) {
+            this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, this.paramsBuffers[frameIndex], voxelWorld, lightGrid);
+        }
+    }
 
-            this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
+    public void dispatchCloudHalfres(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer
+    ) {
+        if (this.paramsBuffers == null || gbuffer == null) {
+            return;
+        }
+        int prevPing = 1 - this.ping;
+        this.cParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.cDepthDesc.setImage(gbuffer.getDepth());
+        this.cInCloudDesc.setImage(this.cloudHistory[prevPing]);
+        this.cOutCloudDesc.setImage(this.cloudHistory[this.ping]);
+        this.cNoiseDesc.setImage(this.cloudNoise3D);
 
-            // 3. Front-to-back froxel Beer-Lambert raymarch integration
-            this.raymarchReadBatch[0] = outFroxel;
-            this.raymarchWriteBatch[0] = this.froxelAccum;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.raymarchReadBatch, this.raymarchWriteBatch);
+        int giGx = (this.giWidth + 7) / 8;
+        int giGy = (this.giHeight + 7) / 8;
+        this.cloudPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
+    }
 
-            this.rParamsDesc.setBuffer(paramsBuf);
-            this.rInFroxelRawDesc.setImage(outFroxel);
-            this.rOutFroxelAccumDesc.setImage(this.froxelAccum);
+    public void dispatchFroxelRaymarch(VkCommandBuffer cmd, int frameIndex) {
+        if (this.paramsBuffers == null) {
+            return;
+        }
+        this.rParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.rInFroxelRawDesc.setImage(this.froxelRaw[this.ping]);
+        this.rOutFroxelAccumDesc.setImage(this.froxelAccum);
 
-            this.froxelRaymarchPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, 1);
+        this.froxelRaymarchPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, 1);
+    }
 
-            this.singleImageBatch[0] = this.froxelAccum;
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
+    public void dispatchBlockFogHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer
+    ) {
+        if (this.blockFog != null && this.blockFog.isVolumeActive() && this.paramsBuffers != null) {
+            this.blockFog.dispatchHalfMarch(cmd, frameIndex, this.paramsBuffers[frameIndex], gbuffer);
+        }
+    }
 
-            // 4. World-anchored near-field block-light volume (1/16 refresh + half-res march)
-            if (this.blockFog != null) {
-                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
-                Renderer.pushDebugSection("Hybrid_BlockFog");
-                this.blockFog.render(cmd, frameIndex, paramsBuf, gbuffer, voxelWorld, lightGrid,
-                        this.camCellX, this.camCellY, this.camCellZ);
-                Renderer.popDebugSection();
-                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
-            }
+    /**
+     * Full-render-res HDR composition into {@code hdrColor} (+ fused {@code depth_to_r32f}).
+     * Assumes {@code outCloud}, {@code froxelAccum}, and {@code blockFog.halfFog} are already in
+     * {@code SHADER_READ_ONLY_OPTIMAL} (e.g. from the Post-Window B barrier).
+     */
+    public void dispatchComposite(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            VulkanImage depthR32f
+    ) {
+        if (this.paramsBuffers == null || gbuffer == null || directLight == null || svgf == null) {
+            return;
+        }
 
-            // 5. Full-render-res HDR composition into hdrColor (+ fused depth_to_r32f for FSR3)
-            VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
-            this.compositeReadBatch[0] = outCloud;
+        VulkanImage outCloud = this.cloudHistory[this.ping];
+        VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
+        Renderer.pushDebugSection("Hybrid_Volumetrics");
+
+        try (MemoryStack stack = stackPush()) {
             this.compositeWriteBatch[0] = this.hdrColor;
             this.compositeWriteBatch[1] = depthOut;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.compositeReadBatch, this.compositeWriteBatch);
+            VulkanImage.batchTransitionToCompute(stack, cmd, null, this.compositeWriteBatch);
 
-            this.mParamsDesc.setBuffer(paramsBuf);
+            this.mParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
             this.mDepthDesc.setImage(gbuffer.getDepth());
             this.mAlbedoDesc.setImage(gbuffer.getAlbedo());
             this.mNormalDesc.setImage(gbuffer.getNormalMat());
@@ -468,14 +515,84 @@ public class VolumetricManager {
         Renderer.popDebugSection();
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
 
+        int prevPing = 1 - this.ping;
         this.lastCurrPing = this.ping;
         this.ping = prevPing;
         this.hasHistory = true;
-        this.prevUnderwater = isUnderwater;
-        this.prevDimensionMode = dimMode;
-        this.prevFogMode = fogMode;
-        this.prevCloudsEnabled = cloudsEnabled;
+        this.prevUnderwater = this.pendingUnderwater;
+        this.prevDimensionMode = this.pendingDimensionMode;
+        this.prevFogMode = this.pendingFogMode;
+        this.prevCloudsEnabled = this.pendingCloudsEnabled;
         this.frameCounter++;
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            DirectLightManager directLight,
+            GiManager giManager,
+            SvgfDenoiserManager svgf,
+            VulkanImage depthR32f,
+            Matrix4f invCurrMVP,
+            Matrix4f prevUnjitteredVP,
+            Vector3f cameraDelta,
+            double camX, double camY, double camZ,
+            float timeSec,
+            boolean cameraCut
+    ) {
+        if (!prepareParams(cmd, frameIndex, shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, cameraCut)) {
+            return;
+        }
+
+        int prevPing = 1 - this.ping;
+        VulkanImage inCloud = this.cloudHistory[prevPing];
+        VulkanImage outCloud = this.cloudHistory[this.ping];
+        VulkanImage inFroxel = this.froxelRaw[prevPing];
+        VulkanImage outFroxel = this.froxelRaw[this.ping];
+
+        try (MemoryStack stack = stackPush()) {
+            this.cloudFroxelReadBatch[0] = inCloud;
+            this.cloudFroxelReadBatch[1] = inFroxel;
+            this.cloudFroxelWriteBatch[0] = outCloud;
+            this.cloudFroxelWriteBatch[1] = outFroxel;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.cloudFroxelReadBatch, this.cloudFroxelWriteBatch);
+
+            dispatchCloudHalfres(cmd, frameIndex, gbuffer);
+            dispatchFroxelInject(cmd, frameIndex, shadowMap, voxelWorld);
+
+            this.raymarchReadBatch[0] = outFroxel;
+            this.raymarchWriteBatch[0] = this.froxelAccum;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.raymarchReadBatch, this.raymarchWriteBatch);
+
+            dispatchFroxelRaymarch(cmd, frameIndex);
+
+            this.singleImageBatch[0] = this.froxelAccum;
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
+
+            if (this.blockFog != null && this.blockFog.isVolumeActive()) {
+                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
+                Renderer.pushDebugSection("Hybrid_BlockFog");
+                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.blockFog.getVolume(), this.blockFog.getMeta());
+                dispatchBlockFogVolumeUpdate(cmd, frameIndex, voxelWorld, lightGrid);
+                VulkanImage[] bfRead = { this.blockFog.getVolume() };
+                VulkanImage[] bfWrite = { this.blockFog.getHalfFog() };
+                VulkanImage.batchTransitionToCompute(stack, cmd, bfRead, bfWrite);
+                dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer);
+                VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.blockFog.getHalfFog());
+                Renderer.popDebugSection();
+                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
+            }
+
+            this.singleImageBatch[0] = outCloud;
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
+        }
+
+        dispatchComposite(cmd, frameIndex, gbuffer, directLight, svgf, depthR32f);
     }
 
     private void writeParams(
@@ -712,5 +829,25 @@ public class VolumetricManager {
 
     public VulkanImage getFroxelAccum() {
         return this.froxelAccum;
+    }
+
+    public VulkanImage getInCloudActive() {
+        return this.cloudHistory[1 - this.ping];
+    }
+
+    public VulkanImage getOutCloudActive() {
+        return this.cloudHistory[this.ping];
+    }
+
+    public VulkanImage getInFroxelActive() {
+        return this.froxelRaw[1 - this.ping];
+    }
+
+    public VulkanImage getOutFroxelActive() {
+        return this.froxelRaw[this.ping];
+    }
+
+    public BlockFogManager getBlockFog() {
+        return this.blockFog;
     }
 }

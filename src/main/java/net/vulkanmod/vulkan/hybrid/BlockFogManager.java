@@ -203,6 +203,125 @@ public class BlockFogManager {
         this.prevCamCellZ = 0;
     }
 
+    public boolean isVolumeActive() {
+        return HybridConfig.BLOCK_FOG_ENABLED
+                && this.volume != null
+                && this.meta != null
+                && this.halfFog != null
+                && this.updatePipeline != null
+                && this.marchPipeline != null;
+    }
+
+    /**
+     * Performs one-time / teleport clears upfront before Window A.
+     * <ul>
+     *     <li>When {@code BLOCK_FOG_ENABLED} is {@code false}, zero-clears {@code halfFog} once
+     *         and transitions it to {@code SHADER_READ_ONLY_OPTIMAL}.</li>
+     *     <li>When {@code BLOCK_FOG_ENABLED} is {@code true}, clears {@code volume} and {@code meta}
+     *         if {@code pendingClear} or teleport threshold is hit, leaving them in {@code GENERAL}
+     *         so the Window A pre-barrier synchronizes {@code TRANSFER_WRITE -> COMPUTE READ|WRITE}.</li>
+     * </ul>
+     */
+    public void prepareClearIfNeeded(
+            VkCommandBuffer cmd,
+            int camCellX, int camCellY, int camCellZ
+    ) {
+        if (this.halfFog == null) {
+            return;
+        }
+        if (!HybridConfig.BLOCK_FOG_ENABLED) {
+            if (!this.halfFogInitialized) {
+                try (MemoryStack stack = stackPush()) {
+                    batchTransitionToGeneral(cmd, stack,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                            this.halfFog);
+                    clearImage(cmd, stack, this.halfFog, 0.0f);
+                    this.halfFog.transitionLayout2(
+                            stack, cmd,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    );
+                }
+                this.halfFogInitialized = true;
+            }
+            return;
+        }
+        if (!isVolumeActive()) {
+            return;
+        }
+
+        if (this.hasPrevCell) {
+            int dx = Math.abs(camCellX - this.prevCamCellX);
+            int dy = Math.abs(camCellY - this.prevCamCellY);
+            int dz = Math.abs(camCellZ - this.prevCamCellZ);
+            if (dx > TELEPORT_CELLS || dy > TELEPORT_CELLS || dz > TELEPORT_CELLS) {
+                this.pendingClear = true;
+            }
+        }
+        this.prevCamCellX = camCellX;
+        this.prevCamCellY = camCellY;
+        this.prevCamCellZ = camCellZ;
+        this.hasPrevCell = true;
+
+        if (this.pendingClear) {
+            try (MemoryStack stack = stackPush()) {
+                batchTransitionToGeneral(cmd, stack,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        this.volume, this.meta);
+                clearImage(cmd, stack, this.volume, 0.0f);
+                clearImage(cmd, stack, this.meta, 0);
+            }
+            this.pendingClear = false;
+        }
+    }
+
+    public void dispatchVolumeUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid
+    ) {
+        if (!isVolumeActive() || paramsBuf == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+        this.uParamsDesc.setBuffer(paramsBuf);
+        this.uLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.uLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+        this.uVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.uVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+        this.uVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+        this.uVolumeDesc.setImage(this.volume);
+        this.uMetaDesc.setImage(this.meta);
+        this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
+
+        // Compact 1/16 world-anchored dispatch over 64x32x32 2x2x4-cell blocks (65,536 threads).
+        this.updatePipeline.dispatch(cmd, frameIndex,
+                (EXTENT_X / 2) / LOCAL_X, (EXTENT_Y / 2) / LOCAL_Y, (EXTENT_Z / 4) / LOCAL_Z);
+    }
+
+    public void dispatchHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer
+    ) {
+        if (!isVolumeActive() || paramsBuf == null || gbuffer == null) {
+            return;
+        }
+        this.mParamsDesc.setBuffer(paramsBuf);
+        this.mDepthDesc.setImage(gbuffer.getDepth());
+        this.mVolumeDesc.setImage(this.volume);
+        this.mOutFogDesc.setImage(this.halfFog);
+
+        int gx = (this.giWidth + 7) / 8;
+        int gy = (this.giHeight + 7) / 8;
+        this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+        this.halfFogInitialized = true;
+    }
+
     /**
      * Records the 1/16 volume refresh and the half-res march. Must be called after the shared
      * {@code VolumetricParams} buffer has been written for this frame.
@@ -220,87 +339,22 @@ public class BlockFogManager {
             return;
         }
 
+        prepareClearIfNeeded(cmd, camCellX, camCellY, camCellZ);
+        if (!isVolumeActive() || voxelWorld == null || lightGrid == null || gbuffer == null) {
+            return;
+        }
+
         try (MemoryStack stack = stackPush()) {
-            if (!HybridConfig.BLOCK_FOG_ENABLED) {
-                // Keep the half-res target in a valid sampled layout (zero-filled once) so the
-                // composite descriptor can always reference it without a layout hazard.
-                if (!this.halfFogInitialized) {
-                    batchTransitionToGeneral(cmd, stack,
-                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                            this.halfFog);
-                    clearImage(cmd, stack, this.halfFog, 0.0f);
-                    this.halfFog.transitionLayout2(
-                            stack, cmd,
-                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    );
-                    this.halfFogInitialized = true;
-                }
-                return;
-            }
-            if (this.volume == null || this.meta == null
-                    || this.updatePipeline == null || this.marchPipeline == null
-                    || voxelWorld == null || lightGrid == null || gbuffer == null) {
-                return;
-            }
-
-            if (this.hasPrevCell) {
-                int dx = Math.abs(camCellX - this.prevCamCellX);
-                int dy = Math.abs(camCellY - this.prevCamCellY);
-                int dz = Math.abs(camCellZ - this.prevCamCellZ);
-                if (dx > TELEPORT_CELLS || dy > TELEPORT_CELLS || dz > TELEPORT_CELLS) {
-                    this.pendingClear = true;
-                }
-            }
-            this.prevCamCellX = camCellX;
-            this.prevCamCellY = camCellY;
-            this.prevCamCellZ = camCellZ;
-            this.hasPrevCell = true;
-
-            if (this.pendingClear) {
-                long dstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-                long dstAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-                batchTransitionToGeneral(cmd, stack, dstStage, dstAccess, this.volume, this.meta);
-                clearImage(cmd, stack, this.volume, 0.0f);
-                clearImage(cmd, stack, this.meta, 0);
-                // Make the transfer clears visible to the update dispatch.
-                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
-                this.pendingClear = false;
-            } else {
-                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
-            }
-
-            this.uParamsDesc.setBuffer(paramsBuf);
-            this.uLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
-            this.uLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
-            this.uVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
-            this.uVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.uVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
-            this.uVolumeDesc.setImage(this.volume);
-            this.uMetaDesc.setImage(this.meta);
-            this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
-
-            // Compact 1/16 world-anchored dispatch over 64x32x32 2x2x4-cell blocks (65,536 threads).
-            this.updatePipeline.dispatch(cmd, frameIndex,
-                    (EXTENT_X / 2) / LOCAL_X, (EXTENT_Y / 2) / LOCAL_Y, (EXTENT_Z / 4) / LOCAL_Z);
+            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
+            dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid);
 
             this.marchReadBatch[0] = this.volume;
             this.marchWriteBatch[0] = this.halfFog;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.marchReadBatch, this.marchWriteBatch);
 
-            this.mParamsDesc.setBuffer(paramsBuf);
-            this.mDepthDesc.setImage(gbuffer.getDepth());
-            this.mVolumeDesc.setImage(this.volume);
-            this.mOutFogDesc.setImage(this.halfFog);
-
-            int gx = (this.giWidth + 7) / 8;
-            int gy = (this.giHeight + 7) / 8;
-            this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer);
 
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.halfFog);
-            this.halfFogInitialized = true;
         }
     }
 
@@ -373,6 +427,14 @@ public class BlockFogManager {
         dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
         dependencyInfo.pImageMemoryBarriers(barriers);
         vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+    }
+
+    public VulkanImage getVolume() {
+        return this.volume;
+    }
+
+    public VulkanImage getMeta() {
+        return this.meta;
     }
 
     public VulkanImage getHalfFog() {

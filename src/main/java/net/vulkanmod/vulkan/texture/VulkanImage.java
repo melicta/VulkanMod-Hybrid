@@ -366,8 +366,26 @@ public class VulkanImage {
     public static void batchTransitionToCompute(MemoryStack stack, VkCommandBuffer cmd,
                                                 VulkanImage[] readImages, VulkanImage[] writeImages,
                                                 boolean readInFragment) {
+        batchTransitionCompute(stack, cmd, readImages, writeImages, null, readInFragment);
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} preparing:
+     * <ul>
+     *     <li>{@code readImages} for {@code SHADER_READ_ONLY_OPTIMAL} reads (optionally also visible
+     *         to fragment shaders), skipping nulls and images already in that layout;</li>
+     *     <li>{@code writeImages} for {@code GENERAL} compute writes (skipping nulls);</li>
+     *     <li>{@code readWriteImages} for {@code GENERAL} compute read-write access (skipping nulls,
+     *         including {@code TRANSFER_BIT} in {@code srcStageMask}/{@code srcAccessMask} when
+     *         already in {@code GENERAL} so prior transfer clears are made visible).</li>
+     * </ul>
+     */
+    public static void batchTransitionCompute(MemoryStack stack, VkCommandBuffer cmd,
+                                              VulkanImage[] readImages, VulkanImage[] writeImages,
+                                              VulkanImage[] readWriteImages, boolean readInFragment) {
         int maxCount = (readImages != null ? readImages.length : 0)
-                + (writeImages != null ? writeImages.length : 0);
+                + (writeImages != null ? writeImages.length : 0)
+                + (readWriteImages != null ? readWriteImages.length : 0);
         if (maxCount == 0) {
             return;
         }
@@ -428,6 +446,33 @@ public class VulkanImage {
                 fillBarrier2(barriers.get(count++), image,
                         srcStage, srcAccess,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+                image.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
+
+        if (readWriteImages != null) {
+            for (VulkanImage image : readWriteImages) {
+                if (image == null) {
+                    continue;
+                }
+                int oldLayout = image.currentLayout;
+                long srcStage;
+                long srcAccess;
+                if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                    srcAccess = 0L;
+                } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                    srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                } else {
+                    srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+                }
+                fillBarrier2(barriers.get(count++), image,
+                        srcStage, srcAccess,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                         oldLayout, VK_IMAGE_LAYOUT_GENERAL);
                 image.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
             }

@@ -95,6 +95,14 @@ public class HybridWorldRenderer {
     private int bakedCompositeColorFormat = VK_FORMAT_UNDEFINED;
     private int bakedCompositeDepthFormat = VK_FORMAT_UNDEFINED;
 
+    private final VulkanImage[] windowAReadBatch = new VulkanImage[5];
+    private final VulkanImage[] windowAWriteBatch = new VulkanImage[4];
+    private final VulkanImage[] windowARwBatch = new VulkanImage[3];
+    private final VulkanImage[] windowBReadBatch = new VulkanImage[4];
+    private final VulkanImage[] windowBWriteBatch = new VulkanImage[7];
+    private final VulkanImage[] postWindowBReadBatch = new VulkanImage[9];
+    private final VulkanImage[] postWindowBWriteBatch = new VulkanImage[1];
+
     private int displayWidth;
     private int displayHeight;
     private int renderWidth;
@@ -642,13 +650,13 @@ public class HybridWorldRenderer {
         float timeSec = (float) this.accumulatedTimeSec;
 
         int currentFrame = Renderer.getCurrentFrame();
-        if (this.directLightManager != null) {
-            float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
-            float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
-            this.directLightManager.render(
-                    cmd,
+        float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
+        float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
+
+        if (this.directLightManager != null && this.giManager != null && this.volumetricManager != null) {
+            // 1. Prepare params & rare/one-time clears upfront (cloudNoiseInit + blockFog clear)
+            boolean directReady = this.directLightManager.prepareParams(
                     currentFrame,
-                    this.mrtGbuffer,
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
@@ -657,54 +665,22 @@ public class HybridWorldRenderer {
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     jitterDeltaX, jitterDeltaY
             );
-        }
-
-        if (this.giManager != null && this.directLightManager != null) {
-            this.giManager.render(
-                    cmd,
+            boolean giReady = this.giManager.prepareParams(
                     currentFrame,
-                    this.mrtGbuffer,
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
-                    this.directLightManager.getSunIrradiance(),
-                    this.directLightManager.getBlockIrradiance(),
                     this.invCurrMVP,
                     this.currJitteredVP,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     timeSec
             );
-        }
-
-        if (this.svgfDenoiserManager != null && this.directLightManager != null && this.giManager != null) {
-            float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
-            float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
-            this.svgfDenoiserManager.render(
+            boolean volReady = this.volumetricManager.prepareParams(
                     cmd,
                     currentFrame,
-                    this.mrtGbuffer,
-                    this.directLightManager,
-                    this.giManager,
-                    this.invCurrMVP,
-                    this.cameraDelta,
-                    jitterDeltaX,
-                    jitterDeltaY
-            );
-        }
-
-        if (this.volumetricManager != null && this.directLightManager != null
-                && this.giManager != null && this.svgfDenoiserManager != null) {
-            this.volumetricManager.render(
-                    cmd,
-                    currentFrame,
-                    this.mrtGbuffer,
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
-                    this.directLightManager,
-                    this.giManager,
-                    this.svgfDenoiserManager,
-                    this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null,
                     this.invCurrMVP,
                     this.prevUnjitteredVP,
                     this.cameraDelta,
@@ -712,6 +688,137 @@ public class HybridWorldRenderer {
                     timeSec,
                     cameraCut
             );
+
+            if (directReady && giReady && volReady) {
+                BlockFogManager blockFog = this.volumetricManager.getBlockFog();
+                boolean bfActive = blockFog != null && blockFog.isVolumeActive();
+
+                // Overlapped compute Windows A & B bracketed as a single DIRECT_LIGHT timestamp
+                // (no nested IRC_UPDATE / BLOCK_FOG timestamps inside the overlapped window).
+                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
+                Renderer.pushDebugSection("Hybrid_OverlapAB");
+
+                try (MemoryStack stack = stackPush()) {
+                    // 2. Window A: 1 batched pre-barrier, NO barriers between dispatches
+                    this.windowAReadBatch[0] = this.directLightManager.getPrevDistHistoryActive();
+                    this.windowAReadBatch[1] = this.directLightManager.getResStatePrevActive();
+                    this.windowAReadBatch[2] = this.directLightManager.getResStatsPrevActive();
+                    this.windowAReadBatch[3] = this.volumetricManager.getInFroxelActive();
+                    this.windowAReadBatch[4] = this.volumetricManager.getInCloudActive();
+
+                    this.windowAWriteBatch[0] = this.directLightManager.getResStateTmp();
+                    this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
+                    this.windowAWriteBatch[2] = this.volumetricManager.getOutFroxelActive();
+                    this.windowAWriteBatch[3] = this.volumetricManager.getOutCloudActive();
+
+                    this.windowARwBatch[0] = this.giManager.getIrcReadImage();
+                    this.windowARwBatch[1] = bfActive ? blockFog.getVolume() : null;
+                    this.windowARwBatch[2] = bfActive ? blockFog.getMeta() : null;
+
+                    VulkanImage.batchTransitionCompute(stack, cmd,
+                            this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, false);
+
+                    this.directLightManager.dispatchTemporal(
+                            cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
+                    this.giManager.dispatchIrcUpdate(
+                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager);
+                    this.volumetricManager.dispatchFroxelInject(
+                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager);
+                    if (bfActive) {
+                        this.volumetricManager.dispatchBlockFogVolumeUpdate(
+                                cmd, currentFrame, this.voxelWorldManager, this.lightGridManager);
+                    }
+                    this.volumetricManager.dispatchCloudHalfres(cmd, currentFrame, this.mrtGbuffer);
+
+                    // 3. Window B: 1 batched barrier between A and B.
+                    // ircVolume stays in GENERAL so irc_update overlaps across BOTH Window A and B!
+                    // outCloud also stays in GENERAL until post-Window B barrier.
+                    this.windowBReadBatch[0] = this.directLightManager.getResStateTmp();
+                    this.windowBReadBatch[1] = this.directLightManager.getResStatsTmp();
+                    this.windowBReadBatch[2] = this.volumetricManager.getOutFroxelActive();
+                    this.windowBReadBatch[3] = bfActive ? blockFog.getVolume() : null;
+
+                    this.windowBWriteBatch[0] = this.directLightManager.getBlockIrradiance();
+                    this.windowBWriteBatch[1] = this.directLightManager.getSunIrradiance();
+                    this.windowBWriteBatch[2] = this.directLightManager.getResStateCurrActive();
+                    this.windowBWriteBatch[3] = this.directLightManager.getResStatsCurrActive();
+                    this.windowBWriteBatch[4] = this.directLightManager.getCurrDistHistoryActive();
+                    this.windowBWriteBatch[5] = this.volumetricManager.getFroxelAccum();
+                    this.windowBWriteBatch[6] = bfActive ? blockFog.getHalfFog() : null;
+
+                    VulkanImage.batchTransitionCompute(stack, cmd,
+                            this.windowBReadBatch, this.windowBWriteBatch, null, false);
+
+                    this.directLightManager.dispatchDirectLighting(
+                            cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
+                    this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
+                    if (bfActive) {
+                        this.volumetricManager.dispatchBlockFogHalfMarch(cmd, currentFrame, this.mrtGbuffer);
+                    }
+                }
+
+                Renderer.popDebugSection();
+                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
+
+                // Flip DirectLight history pointers before SVGF reads getCurrDistHistory()/getPrevDistHistory()
+                this.directLightManager.commitFrame(this.lightGridManager);
+
+                // 4. Post-Window B barrier (1 batched barrier, readInFragment = true for ircVolume & froxelAccum
+                //    because TranslucentPassManager samples both in the fragment shader).
+                try (MemoryStack stack = stackPush()) {
+                    this.postWindowBReadBatch[0] = this.directLightManager.getBlockIrradiance();
+                    this.postWindowBReadBatch[1] = this.directLightManager.getSunIrradiance();
+                    this.postWindowBReadBatch[2] = this.directLightManager.getResStateCurr();
+                    this.postWindowBReadBatch[3] = this.directLightManager.getResStatsCurr();
+                    this.postWindowBReadBatch[4] = this.directLightManager.getCurrDistHistory();
+                    this.postWindowBReadBatch[5] = this.giManager.getIrcReadImage();
+                    this.postWindowBReadBatch[6] = this.volumetricManager.getFroxelAccum();
+                    this.postWindowBReadBatch[7] = this.volumetricManager.getOutCloudActive();
+                    this.postWindowBReadBatch[8] = (blockFog != null) ? blockFog.getHalfFog() : null;
+
+                    this.postWindowBWriteBatch[0] = this.giManager.getGiDiffuseHalf();
+
+                    VulkanImage.batchTransitionCompute(stack, cmd,
+                            this.postWindowBReadBatch, this.postWindowBWriteBatch, null, true);
+                }
+
+                // Diffuse GI + prefilter reads sunIrradiance, blockIrradiance, and ircVolume
+                this.giManager.dispatchDiffuseAndPrefilter(
+                        cmd,
+                        currentFrame,
+                        this.mrtGbuffer,
+                        this.shadowMap,
+                        this.voxelWorldManager,
+                        this.lightGridManager,
+                        this.directLightManager.getSunIrradiance(),
+                        this.directLightManager.getBlockIrradiance()
+                );
+
+                if (this.svgfDenoiserManager != null) {
+                    this.svgfDenoiserManager.render(
+                            cmd,
+                            currentFrame,
+                            this.mrtGbuffer,
+                            this.directLightManager,
+                            this.giManager,
+                            this.invCurrMVP,
+                            this.cameraDelta,
+                            jitterDeltaX,
+                            jitterDeltaY
+                    );
+                }
+
+                if (this.svgfDenoiserManager != null) {
+                    this.volumetricManager.dispatchComposite(
+                            cmd,
+                            currentFrame,
+                            this.mrtGbuffer,
+                            this.directLightManager,
+                            this.svgfDenoiserManager,
+                            this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null
+                    );
+                }
+            }
         }
 
         if (this.shadowMap != null) {

@@ -222,6 +222,104 @@ public class DirectLightManager {
         this.hasPrevHistory = false;
     }
 
+    public boolean prepareParams(
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            Matrix4f invCurrMVP,
+            Vector3f cameraDelta,
+            double camX, double camY, double camZ,
+            float jitterDeltaX, float jitterDeltaY
+    ) {
+        if (this.blockIrradiance == null || this.sunIrradiance == null
+                || this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
+                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return false;
+        }
+        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
+        return true;
+    }
+
+    public void dispatchTemporal(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid
+    ) {
+        if (this.paramsBuffers == null || gbuffer == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+        int prevPing = 1 - this.currPing;
+        int gx = (this.width + 7) / 8;
+        int gy = (this.height + 7) / 8;
+
+        this.tParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.tLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+        this.tDepthDesc.setImage(gbuffer.getDepth());
+        this.tNormalDesc.setImage(gbuffer.getNormalMat());
+        this.tMotionDesc.setImage(gbuffer.getMotion());
+        this.tPrevDistDesc.setImage(this.distHistory[prevPing]);
+        this.tPrevNormDesc.setImage(gbuffer.getPrevNormalMat());
+        this.tResStatePrevDesc.setImage(this.resState[prevPing]);
+        this.tResStatsPrevDesc.setImage(this.resStats[prevPing]);
+        this.tResStateTmpDesc.setImage(this.resStateTmp);
+        this.tResStatsTmpDesc.setImage(this.resStatsTmp);
+        this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+
+        this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+    }
+
+    public void dispatchDirectLighting(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld
+    ) {
+        if (this.paramsBuffers == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
+            return;
+        }
+        int gx = (this.width + 7) / 8;
+        int gy = (this.height + 7) / 8;
+
+        this.dParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.dDepthDesc.setImage(gbuffer.getDepth());
+        this.dNormalDesc.setImage(gbuffer.getNormalMat());
+        this.dShadowDesc.setImage(shadowMap.getDepthImage());
+        this.dVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.dVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+        this.dResStateTmpDesc.setImage(this.resStateTmp);
+        this.dResStatsTmpDesc.setImage(this.resStatsTmp);
+        this.dOutDirectDesc.setImage(this.blockIrradiance);
+        this.dOutResStateCurrDesc.setImage(this.resState[this.currPing]);
+        this.dOutResStatsCurrDesc.setImage(this.resStats[this.currPing]);
+        this.dOutPrevDistDesc.setImage(this.distHistory[this.currPing]);
+        this.dOutSunDesc.setImage(this.sunIrradiance);
+        this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+        this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
+
+        this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+    }
+
+    public void commitFrame(LightGridManager lightGrid) {
+        int prevPing = 1 - this.currPing;
+        this.lastPrevPing = prevPing;
+        this.lastCurrPing = this.currPing;
+        this.prevHistoryValid = this.hasPrevHistory;
+        this.currPing = prevPing;
+        this.hasPrevHistory = true;
+        if (lightGrid != null) {
+            this.prevGridOriginBlockX = lightGrid.getGridOriginBlockX();
+            this.prevGridOriginBlockY = lightGrid.getGridOriginBlockY();
+            this.prevGridOriginBlockZ = lightGrid.getGridOriginBlockZ();
+        }
+        this.frameCounter++;
+    }
+
     public void render(
             VkCommandBuffer cmd,
             int frameIndex,
@@ -234,12 +332,10 @@ public class DirectLightManager {
             double camX, double camY, double camZ,
             float jitterDeltaX, float jitterDeltaY
     ) {
-        if (this.blockIrradiance == null || this.sunIrradiance == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+        if (gbuffer == null || !prepareParams(frameIndex, shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY)) {
             return;
         }
-
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
 
         int prevPing = 1 - this.currPing;
         VulkanImage prevDist = this.distHistory[prevPing];
@@ -249,14 +345,10 @@ public class DirectLightManager {
         VulkanImage resStateCurr = this.resState[this.currPing];
         VulkanImage resStatsCurr = this.resStats[this.currPing];
 
-        int gx = (this.width + 7) / 8;
-        int gy = (this.height + 7) / 8;
-
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
         Renderer.pushDebugSection("Hybrid_DirectLight");
 
         try (MemoryStack stack = stackPush()) {
-            // Ensure previous history images are in SHADER_READ_ONLY_OPTIMAL before temporal pass reads them.
             this.temporalReadBatch[0] = prevDist;
             this.temporalReadBatch[1] = resStatePrev;
             this.temporalReadBatch[2] = resStatsPrev;
@@ -264,23 +356,8 @@ public class DirectLightManager {
             this.temporalWriteBatch[1] = this.resStatsTmp;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
 
-            this.tParamsDesc.setBuffer(paramsBuf);
-            this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
-            this.tLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
-            this.tDepthDesc.setImage(gbuffer.getDepth());
-            this.tNormalDesc.setImage(gbuffer.getNormalMat());
-            this.tMotionDesc.setImage(gbuffer.getMotion());
-            this.tPrevDistDesc.setImage(prevDist);
-            this.tPrevNormDesc.setImage(gbuffer.getPrevNormalMat());
-            this.tResStatePrevDesc.setImage(resStatePrev);
-            this.tResStatsPrevDesc.setImage(resStatsPrev);
-            this.tResStateTmpDesc.setImage(this.resStateTmp);
-            this.tResStatsTmpDesc.setImage(this.resStatsTmp);
-            this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+            dispatchTemporal(cmd, frameIndex, gbuffer, voxelWorld, lightGrid);
 
-            this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
-
-            // Transition temporal outputs to read-only and prepare spatial/direct outputs for compute write.
             this.directReadBatch[0] = this.resStateTmp;
             this.directReadBatch[1] = this.resStatsTmp;
             this.directWriteBatch[0] = this.blockIrradiance;
@@ -290,40 +367,15 @@ public class DirectLightManager {
             this.directWriteBatch[4] = currDist;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.directReadBatch, this.directWriteBatch);
 
-            this.dParamsDesc.setBuffer(paramsBuf);
-            this.dDepthDesc.setImage(gbuffer.getDepth());
-            this.dNormalDesc.setImage(gbuffer.getNormalMat());
-            this.dShadowDesc.setImage(shadowMap.getDepthImage());
-            this.dVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
-            this.dVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.dResStateTmpDesc.setImage(this.resStateTmp);
-            this.dResStatsTmpDesc.setImage(this.resStatsTmp);
-            this.dOutDirectDesc.setImage(this.blockIrradiance);
-            this.dOutResStateCurrDesc.setImage(resStateCurr);
-            this.dOutResStatsCurrDesc.setImage(resStatsCurr);
-            this.dOutPrevDistDesc.setImage(currDist);
-            this.dOutSunDesc.setImage(this.sunIrradiance);
-            this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
-            this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
+            dispatchDirectLighting(cmd, frameIndex, gbuffer, shadowMap, voxelWorld);
 
-            this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
-
-            // Transition direct outputs and updated history images for downstream fragment/compute readers.
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.directWriteBatch);
         }
 
         Renderer.popDebugSection();
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
 
-        this.lastPrevPing = prevPing;
-        this.lastCurrPing = this.currPing;
-        this.prevHistoryValid = this.hasPrevHistory;
-        this.currPing = prevPing;
-        this.hasPrevHistory = true;
-        this.prevGridOriginBlockX = lightGrid.getGridOriginBlockX();
-        this.prevGridOriginBlockY = lightGrid.getGridOriginBlockY();
-        this.prevGridOriginBlockZ = lightGrid.getGridOriginBlockZ();
-        this.frameCounter++;
+        commitFrame(lightGrid);
     }
 
     private void writeParams(
@@ -475,6 +527,46 @@ public class DirectLightManager {
 
     public VulkanImage getCurrDistHistory() {
         return this.distHistory[this.lastCurrPing];
+    }
+
+    public VulkanImage getResStateCurr() {
+        return this.resState[this.lastCurrPing];
+    }
+
+    public VulkanImage getResStatsCurr() {
+        return this.resStats[this.lastCurrPing];
+    }
+
+    public VulkanImage getPrevDistHistoryActive() {
+        return this.distHistory[1 - this.currPing];
+    }
+
+    public VulkanImage getCurrDistHistoryActive() {
+        return this.distHistory[this.currPing];
+    }
+
+    public VulkanImage getResStatePrevActive() {
+        return this.resState[1 - this.currPing];
+    }
+
+    public VulkanImage getResStatsPrevActive() {
+        return this.resStats[1 - this.currPing];
+    }
+
+    public VulkanImage getResStateCurrActive() {
+        return this.resState[this.currPing];
+    }
+
+    public VulkanImage getResStatsCurrActive() {
+        return this.resStats[this.currPing];
+    }
+
+    public VulkanImage getResStateTmp() {
+        return this.resStateTmp;
+    }
+
+    public VulkanImage getResStatsTmp() {
+        return this.resStatsTmp;
     }
 
     /** True once at least two frames have rendered without resize so prevDist/prevNormal hold frame N-1. */

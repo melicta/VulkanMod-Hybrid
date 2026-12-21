@@ -92,6 +92,12 @@ public class GiManager {
     private int prevOriginSecZ = 0;
     private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
 
+    private int pendingOriginSecX = 0;
+    private int pendingOriginSecY = 0;
+    private int pendingOriginSecZ = 0;
+    private int pendingDimensionMode = ShadowMap.DIM_OVERWORLD;
+    private boolean pendingIrcFullSweep = true;
+
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
         createIrcVolumes();
@@ -243,22 +249,19 @@ public class GiManager {
         this.frameCounter = 0;
     }
 
-    public void render(
-            VkCommandBuffer cmd,
+    public boolean prepareParams(
             int frameIndex,
-            MrtGbuffer gbuffer,
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
-            VulkanImage directIrradiance,
-            VulkanImage blockIrradiance,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
             double camX, double camY, double camZ,
             float timeSec
     ) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length) {
-            return;
+        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
+                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return false;
         }
         Minecraft mc = Minecraft.getInstance();
         int dimMode = ShadowMap.getDimensionMode(mc != null ? mc.level : null);
@@ -267,65 +270,88 @@ public class GiManager {
             this.hasIrcHistory = false;
         }
 
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec, dimMode, nightVisionScale);
+        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec, dimMode, nightVisionScale);
 
         int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
         int dSecY = this.hasIrcHistory ? (voxelWorld.getOriginSecY() - this.prevOriginSecY) : 0;
         int dSecZ = this.hasIrcHistory ? (voxelWorld.getOriginSecZ() - this.prevOriginSecZ) : 0;
-        boolean fullSweep = !this.hasIrcHistory || dSecX != 0 || dSecY != 0 || dSecZ != 0;
+        this.pendingIrcFullSweep = !this.hasIrcHistory || dSecX != 0 || dSecY != 0 || dSecZ != 0;
+        this.pendingOriginSecX = voxelWorld.getOriginSecX();
+        this.pendingOriginSecY = voxelWorld.getOriginSecY();
+        this.pendingOriginSecZ = voxelWorld.getOriginSecZ();
+        this.pendingDimensionMode = dimMode;
+        return true;
+    }
+
+    public void dispatchIrcUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid
+    ) {
+        if (this.paramsBuffers == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+        this.iParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.iLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+        this.iVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.iVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+        this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+        this.iShadowDesc.setImage(shadowMap.getDepthImage());
+        this.iIoIrcDesc.setImage(this.ircVolume);
+
+        int ircGz = this.pendingIrcFullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
+        this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
+    }
+
+    /**
+     * Dispatches half-res diffuse GI and bilateral prefilter. Caller must have already
+     * transitioned {@code ircVolume}, {@code directIrradiance}, and {@code blockIrradiance} to
+     * {@code SHADER_READ_ONLY_OPTIMAL} ({@code readInFragment = true} for {@code ircVolume}) and
+     * {@code giDiffuseHalf} to {@code GENERAL}.
+     */
+    public void dispatchDiffuseAndPrefilter(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            VulkanImage directIrradiance,
+            VulkanImage blockIrradiance
+    ) {
+        if (this.paramsBuffers == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
+        Renderer.pushDebugSection("Hybrid_DiffuseGI");
+
+        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
+        this.gParamsDesc.setBuffer(paramsBuf);
+        this.gLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.gLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+        this.gDepthDesc.setImage(gbuffer.getDepth());
+        this.gNormalDesc.setImage(gbuffer.getNormalMat());
+        this.gAlbedoDesc.setImage(gbuffer.getAlbedo());
+        this.gEmissiveDesc.setImage(gbuffer.getEmissive());
+        this.gDirectDesc.setImage(directIrradiance);
+        this.gBlockDirectDesc.setImage(blockIrradiance);
+        this.gShadowDesc.setImage(shadowMap.getDepthImage());
+        this.gVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.gVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
+        this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
+        this.gIrcDesc.setImage(this.ircVolume);
+        this.gOutGiDesc.setImage(this.giDiffuseHalf);
+
+        int giGx = (this.giWidth + 7) / 8;
+        int giGy = (this.giHeight + 7) / 8;
+        this.diffusePipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
         try (MemoryStack stack = stackPush()) {
-            // 1. In-place toroidal 128^3 3D Irradiance Cache update (compact 1/4 dispatch in steady state)
-            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
-            Renderer.pushDebugSection("Hybrid_IrcUpdate");
-
-            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.ircVolume);
-
-            this.iParamsDesc.setBuffer(paramsBuf);
-            this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
-            this.iLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
-            this.iVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
-            this.iVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
-            this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.iShadowDesc.setImage(shadowMap.getDepthImage());
-            this.iIoIrcDesc.setImage(this.ircVolume);
-
-            int ircGz = fullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
-            this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
-
-            Renderer.popDebugSection();
-            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
-
-            // 2. Half-res Diffuse GI + Bilateral Prefilter
-            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
-            Renderer.pushDebugSection("Hybrid_DiffuseGI");
-
-            // Keep fragment visibility on ircVolume (TranslucentPassManager samples it in fragment).
-            this.diffuseReadBatch[0] = this.ircVolume;
-            this.diffuseWriteBatch[0] = this.giDiffuseHalf;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.diffuseReadBatch, this.diffuseWriteBatch, true);
-
-            this.gParamsDesc.setBuffer(paramsBuf);
-            this.gLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
-            this.gLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
-            this.gDepthDesc.setImage(gbuffer.getDepth());
-            this.gNormalDesc.setImage(gbuffer.getNormalMat());
-            this.gAlbedoDesc.setImage(gbuffer.getAlbedo());
-            this.gEmissiveDesc.setImage(gbuffer.getEmissive());
-            this.gDirectDesc.setImage(directIrradiance);
-            this.gBlockDirectDesc.setImage(blockIrradiance);
-            this.gShadowDesc.setImage(shadowMap.getDepthImage());
-            this.gVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
-            this.gVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
-            this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
-            this.gIrcDesc.setImage(this.ircVolume);
-            this.gOutGiDesc.setImage(this.giDiffuseHalf);
-
-            int giGx = (this.giWidth + 7) / 8;
-            int giGy = (this.giHeight + 7) / 8;
-            this.diffusePipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
-
             this.prefilterReadBatch[0] = this.giDiffuseHalf;
             this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
@@ -349,17 +375,57 @@ public class GiManager {
             this.prefilterPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.giPrefilteredHalf);
-
-            Renderer.popDebugSection();
-            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
         }
 
-        this.prevOriginSecX = voxelWorld.getOriginSecX();
-        this.prevOriginSecY = voxelWorld.getOriginSecY();
-        this.prevOriginSecZ = voxelWorld.getOriginSecZ();
-        this.prevDimensionMode = dimMode;
+        Renderer.popDebugSection();
+        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
+
+        this.prevOriginSecX = this.pendingOriginSecX;
+        this.prevOriginSecY = this.pendingOriginSecY;
+        this.prevOriginSecZ = this.pendingOriginSecZ;
+        this.prevDimensionMode = this.pendingDimensionMode;
         this.hasIrcHistory = true;
         this.frameCounter++;
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            VulkanImage directIrradiance,
+            VulkanImage blockIrradiance,
+            Matrix4f invCurrMVP,
+            Matrix4f currJitteredVP,
+            double camX, double camY, double camZ,
+            float timeSec
+    ) {
+        if (!prepareParams(frameIndex, shadowMap, voxelWorld, lightGrid,
+                invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec)) {
+            return;
+        }
+
+        try (MemoryStack stack = stackPush()) {
+            // 1. In-place toroidal 128^3 3D Irradiance Cache update (compact 1/4 dispatch in steady state)
+            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
+            Renderer.pushDebugSection("Hybrid_IrcUpdate");
+
+            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.ircVolume);
+            dispatchIrcUpdate(cmd, frameIndex, shadowMap, voxelWorld, lightGrid);
+
+            Renderer.popDebugSection();
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
+
+            // Keep fragment visibility on ircVolume (TranslucentPassManager samples it in fragment).
+            this.diffuseReadBatch[0] = this.ircVolume;
+            this.diffuseWriteBatch[0] = this.giDiffuseHalf;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.diffuseReadBatch, this.diffuseWriteBatch, true);
+        }
+
+        // 2. Half-res Diffuse GI + Bilateral Prefilter
+        dispatchDiffuseAndPrefilter(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, directIrradiance, blockIrradiance);
     }
 
     private void writeParams(
