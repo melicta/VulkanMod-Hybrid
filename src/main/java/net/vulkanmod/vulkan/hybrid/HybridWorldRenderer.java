@@ -524,9 +524,9 @@ public class HybridWorldRenderer {
         }
 
         renderer.setHybridWorldPassActive(true);
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.GBUFFER);
         renderer.beginMrtRenderPass(this.mrtGbuffer, true);
 
-        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.GBUFFER);
         Renderer.pushDebugSection("Hybrid_GBuffer");
     }
 
@@ -574,10 +574,10 @@ public class HybridWorldRenderer {
         }
 
         Renderer.popDebugSection();
-        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);
 
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         renderer.endMrtPass(cmd);
+        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);
 
         SwapChain swapChain = renderer.getSwapChain();
         if (swapChain == null || !swapChain.hasImages()

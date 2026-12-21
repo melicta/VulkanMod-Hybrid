@@ -10,11 +10,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace vkmod::upscaler {
 namespace {
@@ -22,12 +26,16 @@ namespace {
 constexpr unsigned long long kAppId = 0x564B4D4F44485942ULL; // "VKMODHYB"
 constexpr unsigned int kNodeMask = 0x1u;
 
+std::mutex g_dlssLifecycleMutex;
+std::unordered_map<VkDevice, uint32_t> g_ngxDeviceRefCounts;
+
 template <typename Fn>
 auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
     using Ret = decltype(fn());
     struct State {
         Fn *func;
         Ret result{};
+        std::exception_ptr exception;
     } state{&fn};
 
     pthread_t thread{};
@@ -37,21 +45,102 @@ auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
 
     auto entry = [](void *arg) -> void * {
         auto *s = static_cast<State *>(arg);
-        s->result = (*s->func)();
+        try {
+            s->result = (*s->func)();
+        } catch (...) {
+            s->exception = std::current_exception();
+        }
         return nullptr;
     };
 
     if (pthread_create(&thread, &attr, entry, &state) == 0) {
         pthread_join(thread, nullptr);
     } else {
-        state.result = fn();
+        try {
+            state.result = fn();
+        } catch (...) {
+            state.exception = std::current_exception();
+        }
     }
     pthread_attr_destroy(&attr);
+    if (state.exception) {
+        std::rethrow_exception(state.exception);
+    }
     return state.result;
 }
 
 std::wstring toWidePath(const std::string &path) {
-    return std::wstring(path.begin(), path.end());
+    std::wstring out;
+    out.reserve(path.size());
+    const auto *data = reinterpret_cast<const unsigned char *>(path.data());
+    const size_t n = path.size();
+    auto isCont = [data, n](size_t idx) -> bool {
+        return idx < n && (data[idx] & 0xC0u) == 0x80u;
+    };
+
+    auto appendCodePoint = [&out](char32_t cp) {
+#ifdef _WIN32
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<wchar_t>(cp));
+        } else {
+            cp -= 0x10000u;
+            out.push_back(static_cast<wchar_t>(0xD800u | (cp >> 10)));
+            out.push_back(static_cast<wchar_t>(0xDC00u | (cp & 0x3FFu)));
+        }
+#else
+        out.push_back(static_cast<wchar_t>(cp));
+#endif
+    };
+
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = data[i];
+        char32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            if (isCont(i + 1)) {
+                cp = (static_cast<char32_t>(b0 & 0x1Fu) << 6) |
+                     static_cast<char32_t>(data[i + 1] & 0x3Fu);
+                if (cp < 0x80u) {
+                    cp = 0xFFFDu;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (isCont(i + 1) && isCont(i + 2)) {
+                cp = (static_cast<char32_t>(b0 & 0x0Fu) << 12) |
+                     (static_cast<char32_t>(data[i + 1] & 0x3Fu) << 6) |
+                     static_cast<char32_t>(data[i + 2] & 0x3Fu);
+                if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                    cp = 0xFFFDu;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (isCont(i + 1) && isCont(i + 2) && isCont(i + 3)) {
+                cp = (static_cast<char32_t>(b0 & 0x07u) << 18) |
+                     (static_cast<char32_t>(data[i + 1] & 0x3Fu) << 12) |
+                     (static_cast<char32_t>(data[i + 2] & 0x3Fu) << 6) |
+                     static_cast<char32_t>(data[i + 3] & 0x3Fu);
+                if (cp < 0x10000u || cp > 0x10FFFFu) {
+                    cp = 0xFFFDu;
+                }
+                i += 4;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        appendCodePoint(cp);
+    }
+    return out;
 }
 
 std::string toNarrow(const wchar_t *ws) {
@@ -224,10 +313,13 @@ bool DlssBackend::init(const DlssInitConfig &config) {
     destroy();
 
     if (config.instance == VK_NULL_HANDLE || config.physicalDevice == VK_NULL_HANDLE ||
-        config.device == VK_NULL_HANDLE || config.graphicsQueue == VK_NULL_HANDLE) {
+        config.device == VK_NULL_HANDLE || config.graphicsQueue == VK_NULL_HANDLE ||
+        config.renderWidth == 0 || config.renderHeight == 0 ||
+        config.displayWidth == 0 || config.displayHeight == 0) {
         return false;
     }
 
+    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
     return runOnLargeStack([&]() -> bool {
         std::error_code ec;
         std::string appDir = config.appDataDir.empty() ? "/tmp/vulkanmod_ngx" : config.appDataDir;
@@ -263,22 +355,30 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         commonInfo.PathListInfo.Path = widePtrs.data();
         commonInfo.PathListInfo.Length = static_cast<unsigned int>(widePtrs.size());
 
-        NVSDK_NGX_Result res = NVSDK_NGX_VULKAN_Init(
-            kAppId,
-            wideAppDir.c_str(),
-            config.instance,
-            config.physicalDevice,
-            config.device,
-            vkGetInstanceProcAddr,
-            vkGetDeviceProcAddr,
-            &commonInfo);
-        if (NVSDK_NGX_FAILED(res)) {
-            std::cerr << "[DLSS] NVSDK_NGX_VULKAN_Init failed: " << toNarrow(GetNGXResultAsString(res)) << std::endl;
-            return false;
+        auto refIt = g_ngxDeviceRefCounts.find(config.device);
+        const bool alreadyInitialized = (refIt != g_ngxDeviceRefCounts.end() && refIt->second > 0);
+        if (!alreadyInitialized) {
+            NVSDK_NGX_Result initNgxRes = NVSDK_NGX_VULKAN_Init(
+                kAppId,
+                wideAppDir.c_str(),
+                config.instance,
+                config.physicalDevice,
+                config.device,
+                vkGetInstanceProcAddr,
+                vkGetDeviceProcAddr,
+                &commonInfo);
+            if (NVSDK_NGX_FAILED(initNgxRes)) {
+                std::cerr << "[DLSS] NVSDK_NGX_VULKAN_Init failed: " << toNarrow(GetNGXResultAsString(initNgxRes))
+                          << std::endl;
+                return false;
+            }
+            g_ngxDeviceRefCounts[config.device] = 1;
+        } else {
+            ++refIt->second;
         }
         device_ = config.device;
 
-        res = NVSDK_NGX_VULKAN_GetCapabilityParameters(&ngxParams_);
+        NVSDK_NGX_Result res = NVSDK_NGX_VULKAN_GetCapabilityParameters(&ngxParams_);
         if (NVSDK_NGX_FAILED(res) || ngxParams_ == nullptr) {
             std::cerr << "[DLSS] GetCapabilityParameters failed: " << toNarrow(GetNGXResultAsString(res)) << std::endl;
             destroyOnCurrentStack();
@@ -287,11 +387,18 @@ bool DlssBackend::init(const DlssInitConfig &config) {
 
         int available = 0;
         int featureInit = 0;
-        ngxParams_->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
-        ngxParams_->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &featureInit);
-        if (!available || !featureInit) {
-            std::cerr << "[DLSS] SuperSampling unavailable (available=" << available
-                      << ", featureInit=" << featureInit << ")" << std::endl;
+        NVSDK_NGX_Result availRes = ngxParams_->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+        NVSDK_NGX_Result initRes = ngxParams_->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &featureInit);
+        NVSDK_NGX_Result featureInitStatus = static_cast<NVSDK_NGX_Result>(featureInit);
+        if (NVSDK_NGX_FAILED(availRes) || !available ||
+            NVSDK_NGX_FAILED(initRes) || NVSDK_NGX_FAILED(featureInitStatus) ||
+            featureInit == 0) {
+            std::cerr << "[DLSS] SuperSampling unavailable (availRes=" << toNarrow(GetNGXResultAsString(availRes))
+                      << ", available=" << available
+                      << ", initRes=" << toNarrow(GetNGXResultAsString(initRes))
+                      << ", featureInit=" << toNarrow(GetNGXResultAsString(featureInitStatus))
+                      << " [0x" << std::hex << static_cast<unsigned int>(featureInit) << std::dec << "])"
+                      << std::endl;
             destroyOnCurrentStack();
             return false;
         }
@@ -340,7 +447,8 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         createParams.Feature.InTargetHeight = config.displayHeight;
         createParams.Feature.InPerfQualityValue = qualityForScale(config.renderWidth, config.displayWidth);
         createParams.InFeatureCreateFlags =
-            NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+            NVSDK_NGX_DLSS_Feature_Flags_IsHDR
+            | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
 
         res = NGX_VULKAN_CREATE_DLSS_EXT1(
             config.device, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
@@ -420,10 +528,13 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
         params.outImage, params.outView, params.outFormat,
         params.displayWidth, params.displayHeight, VK_IMAGE_ASPECT_COLOR_BIT, true);
 
+    const float clampedSharpness = std::isfinite(params.sharpness)
+            ? std::clamp(params.sharpness, 0.0f, 1.0f)
+            : 0.0f;
     NVSDK_NGX_VK_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = &colorRes;
     eval.Feature.pInOutput = &outRes;
-    eval.Feature.InSharpness = params.sharpness;
+    eval.Feature.InSharpness = clampedSharpness;
     eval.pInDepth = &depthRes;
     eval.pInMotionVectors = &mvRes;
     eval.InJitterOffsetX = params.jitterX;
@@ -434,6 +545,7 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     eval.InMVScaleY = params.mvScaleY;
     eval.InPreExposure = std::max(0.001f, params.preExposure);
     eval.InFrameTimeDeltaInMsec = std::max(1.0f, params.frameTimeMs);
+    ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, clampedSharpness);
 
     NVSDK_NGX_Result res = NGX_VULKAN_EVALUATE_DLSS_EXT(params.commandBuffer, dlssHandle_, ngxParams_, &eval);
     if (NVSDK_NGX_FAILED(res)) {
@@ -444,7 +556,11 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     return true;
 }
 
+// Must be called with g_dlssLifecycleMutex held.
 void DlssBackend::destroyOnCurrentStack() {
+    if (device_ != VK_NULL_HANDLE && vkDeviceWaitIdle != nullptr) {
+        vkDeviceWaitIdle(device_);
+    }
     if (dlssHandle_ != nullptr) {
         NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
         dlssHandle_ = nullptr;
@@ -454,12 +570,22 @@ void DlssBackend::destroyOnCurrentStack() {
         ngxParams_ = nullptr;
     }
     if (device_ != VK_NULL_HANDLE) {
-        NVSDK_NGX_VULKAN_Shutdown1(device_);
+        VkDevice dev = device_;
         device_ = VK_NULL_HANDLE;
+        auto it = g_ngxDeviceRefCounts.find(dev);
+        if (it != g_ngxDeviceRefCounts.end()) {
+            if (it->second <= 1) {
+                g_ngxDeviceRefCounts.erase(it);
+                NVSDK_NGX_VULKAN_Shutdown1(dev);
+            } else {
+                --it->second;
+            }
+        }
     }
 }
 
 void DlssBackend::destroy() {
+    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
     if (dlssHandle_ == nullptr && ngxParams_ == nullptr && device_ == VK_NULL_HANDLE) {
         return;
     }

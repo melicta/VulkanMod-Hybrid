@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
@@ -399,56 +400,93 @@ public class UpscalerManager {
         try (MemoryStack stack = stackPush()) {
             if (this.nativeHandle != 0L) {
                 boolean isDlss = (this.activeMode == NativeUpscaler.MODE_DLSS);
+                // Note: dlss_backend.cpp passes rw=false for color/depth/motion and rw=true for output.
+                // NGX/DLSS expects GENERAL layout on active inputs on current Linux drivers; we keep
+                // GENERAL here for VVL/driver compatibility and unconditionally restore
+                // SHADER_READ_ONLY_OPTIMAL in the finally block below even if dispatch returns false or throws.
+                // (FSR 3 always uses SHADER_READ_ONLY_OPTIMAL / PIXEL_COMPUTE_READ for inputs.)
                 int inputLayout = isDlss
                         ? VK_IMAGE_LAYOUT_GENERAL
                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-                VulkanImage depthInput = gbuffer.getDepth();
-                if (!isDlss && this.depthR32f != null && this.depthR32f.width == this.renderWidth && this.depthR32f.height == this.renderHeight) {
-                    // depthR32f was already written and transitioned to SHADER_READ_ONLY_OPTIMAL by volumetric_composite.comp
-                    ensureComputeReadLayout(stack, cmd, this.depthR32f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    depthInput = this.depthR32f;
-                } else {
-                    ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), inputLayout);
+                boolean depthTransitioned = false;
+                boolean hdrTransitioned = false;
+                boolean motionTransitioned = false;
+                boolean upscaledTransitioned = false;
+                try {
+                    VulkanImage depthInput = gbuffer.getDepth();
+                    if (!isDlss && this.depthR32f != null && this.depthR32f.width == this.renderWidth && this.depthR32f.height == this.renderHeight) {
+                        // depthR32f was already written and transitioned to SHADER_READ_ONLY_OPTIMAL by volumetric_composite.comp
+                        ensureComputeReadLayout(stack, cmd, this.depthR32f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        depthInput = this.depthR32f;
+                    } else {
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), inputLayout);
+                        depthTransitioned = isDlss;
+                    }
+
+                    ensureComputeReadLayout(stack, cmd, hdrColor, inputLayout);
+                    hdrTransitioned = isDlss;
+                    ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), inputLayout);
+                    motionTransitioned = isDlss;
+                    transitionToLayout(
+                            stack, cmd, this.upscaledHdr,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_IMAGE_LAYOUT_GENERAL
+                    );
+                    upscaledTransitioned = true;
+
+                    upscaledByNative = NativeUpscaler.dispatch(
+                            this.nativeHandle,
+                            cmd.address(),
+                            hdrColor.getId(), hdrColor.getImageView(), hdrColor.format,
+                            depthInput.getId(), depthInput.getImageView(), depthInput.format,
+                            gbuffer.getMotion().getId(), gbuffer.getMotion().getImageView(), gbuffer.getMotion().format,
+                            this.upscaledHdr.getId(), this.upscaledHdr.getImageView(), this.upscaledHdr.format,
+                            this.renderWidth, this.renderHeight,
+                            this.displayWidth, this.displayHeight,
+                            jitterX, jitterY,
+                            -(float) this.renderWidth, -(float) this.renderHeight,
+                            HybridConfig.SHARPNESS,
+                            frameTimeMs,
+                            1.0f,
+                            0.05f,
+                            Float.MAX_VALUE,
+                            fovVerticalRad,
+                            reset
+                    );
+                } finally {
+                    // Native SDKs leave upscaledHdr in GENERAL; DLSS inputs must also be restored unconditionally.
+                    if (upscaledTransitioned) {
+                        this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                    }
+                    if (isDlss) {
+                        if (hdrTransitioned) {
+                            hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            restoreFromNativeToShaderRead(stack, cmd, hdrColor);
+                        }
+                        if (depthTransitioned) {
+                            gbuffer.getDepth().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            restoreFromNativeToShaderRead(stack, cmd, gbuffer.getDepth());
+                        }
+                        if (motionTransitioned) {
+                            gbuffer.getMotion().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            restoreFromNativeToShaderRead(stack, cmd, gbuffer.getMotion());
+                        }
+                    }
                 }
-
-                ensureComputeReadLayout(stack, cmd, hdrColor, inputLayout);
-                ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), inputLayout);
-                transitionToLayout(
-                        stack, cmd, this.upscaledHdr,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                        VK_IMAGE_LAYOUT_GENERAL
-                );
-
-                upscaledByNative = NativeUpscaler.dispatch(
-                        this.nativeHandle,
-                        cmd.address(),
-                        hdrColor.getId(), hdrColor.getImageView(), hdrColor.format,
-                        depthInput.getId(), depthInput.getImageView(), depthInput.format,
-                        gbuffer.getMotion().getId(), gbuffer.getMotion().getImageView(), gbuffer.getMotion().format,
-                        this.upscaledHdr.getId(), this.upscaledHdr.getImageView(), this.upscaledHdr.format,
-                        this.renderWidth, this.renderHeight,
-                        this.displayWidth, this.displayHeight,
-                        jitterX, jitterY,
-                        -(float) this.renderWidth, -(float) this.renderHeight,
-                        HybridConfig.SHARPNESS,
-                        frameTimeMs,
-                        1.0f,
-                        0.05f,
-                        Float.MAX_VALUE,
-                        fovVerticalRad,
-                        reset
-                );
             }
 
             if (!upscaledByNative) {
                 ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 transitionToLayout(
                         stack, cmd, this.upscaledHdr,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                         VK_IMAGE_LAYOUT_GENERAL
                 );
                 this.fParamsDesc.setBuffer(paramsBuf);
@@ -459,24 +497,21 @@ public class UpscalerManager {
                 this.fallbackPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
             }
 
-            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for exposure & tonemap
-            this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for exposure, tonemap, and fragment present.
+            long upSrcStage = upscaledByNative
+                    ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR
+                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            long upSrcAccess = upscaledByNative
+                    ? VK_ACCESS_2_MEMORY_WRITE_BIT_KHR
+                    : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
             transitionToLayout(
                     stack, cmd, this.upscaledHdr,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                    VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR,
+                    upSrcStage,
+                    upSrcAccess,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                     VK_ACCESS_2_SHADER_READ_BIT_KHR,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             );
-            if (upscaledByNative && this.activeMode == NativeUpscaler.MODE_DLSS) {
-                hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                gbuffer.getDepth().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                gbuffer.getMotion().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            }
         } finally {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.UPSCALER);
@@ -696,8 +731,10 @@ public class UpscalerManager {
         MemoryUtil.memPutFloat(ptr + 20L, cameraCut ? 1.0f : 0.0f);
         MemoryUtil.memPutFloat(ptr + 24L, EXPOSURE_SCALE);
         MemoryUtil.memPutFloat(ptr + 28L, emaAlpha);
+        Minecraft mc = Minecraft.getInstance();
+        int hasSkyLight = (mc != null && mc.level != null && !mc.level.dimensionType().hasSkyLight()) ? 0 : 1;
         MemoryUtil.memPutInt(ptr + 32L, isSrgb);
-        MemoryUtil.memPutInt(ptr + 36L, 0);
+        MemoryUtil.memPutInt(ptr + 36L, hasSkyLight);
         MemoryUtil.memPutInt(ptr + 40L, 0);
         MemoryUtil.memPutInt(ptr + 44L, 0);
     }
@@ -710,6 +747,26 @@ public class UpscalerManager {
         return this.exposureStateBuffer != null ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr() + 4L) : 0.0f;
     }
 
+    private static void restoreFromNativeToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
+        int cur = img.getCurrentLayout();
+        if (cur == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            return;
+        }
+        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+        long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? 0L
+                : VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+        img.transitionLayout2(
+                stack, cmd,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                cur, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
     private static void ensureComputeReadLayout(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img, int targetLayout) {
         int cur = img.getCurrentLayout();
         if (cur == targetLayout) {
@@ -718,6 +775,7 @@ public class UpscalerManager {
         long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
                 : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                   | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
                    | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
                    | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
                    | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
@@ -728,10 +786,13 @@ public class UpscalerManager {
                    | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
                    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
                    | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+        long dstStage = (targetLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
+                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
         img.transitionLayout2(
                 stack, cmd,
                 srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                dstStage, VK_ACCESS_2_SHADER_READ_BIT_KHR,
                 cur, targetLayout
         );
     }

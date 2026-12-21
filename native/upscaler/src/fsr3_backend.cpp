@@ -6,25 +6,34 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace vkmod::upscaler {
 namespace {
 
-VkInstance g_fsrInstance = VK_NULL_HANDLE;
+std::mutex g_fsrLifecycleMutex;
+std::unordered_map<void *, VkDevice> g_fsrContextDevices;
+std::atomic<VkInstance> g_fsrInstance{VK_NULL_HANDLE};
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fsrGetDeviceProcAddr(VkDevice device, const char *pName) {
+    if (pName == nullptr) {
+        return nullptr;
+    }
     if (vkGetDeviceProcAddr != nullptr && device != VK_NULL_HANDLE) {
         if (PFN_vkVoidFunction fn = vkGetDeviceProcAddr(device, pName)) {
             return fn;
         }
     }
-    VkInstance instance = g_fsrInstance != VK_NULL_HANDLE ? g_fsrInstance : volkGetLoadedInstance();
+    VkInstance cached = g_fsrInstance.load(std::memory_order_acquire);
+    VkInstance instance = cached != VK_NULL_HANDLE ? cached : volkGetLoadedInstance();
     if (vkGetInstanceProcAddr != nullptr && instance != VK_NULL_HANDLE) {
         return vkGetInstanceProcAddr(instance, pName);
     }
@@ -37,7 +46,12 @@ void fsrMessageCallback(uint32_t type, const wchar_t *message) {
                                                               : "INFO";
     std::array<char, 1024> buf{};
     if (message != nullptr) {
-        std::wcstombs(buf.data(), message, buf.size() - 1);
+        size_t written = std::wcstombs(buf.data(), message, buf.size() - 1);
+        if (written == static_cast<size_t>(-1)) {
+            buf[0] = '\0';
+        } else {
+            buf[written] = '\0';
+        }
     }
     std::cerr << "[FSR3 " << kind << "] " << buf.data() << std::endl;
 }
@@ -81,12 +95,23 @@ FfxApiResource makeResource(VkImage image, VkFormat format, uint32_t width, uint
 }
 
 bool hasExtension(VkPhysicalDevice physicalDevice, const char *name) {
+    if (physicalDevice == VK_NULL_HANDLE || name == nullptr || vkEnumerateDeviceExtensionProperties == nullptr) {
+        return false;
+    }
     uint32_t count = 0;
-    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr);
+    if (vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return false;
+    }
     std::vector<VkExtensionProperties> props(count);
-    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, props.data());
-    for (const auto &p : props) {
-        if (std::strcmp(p.extensionName, name) == 0) {
+    VkResult res = vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, props.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        return false;
+    }
+    if (count > props.size()) {
+        count = static_cast<uint32_t>(props.size());
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strncmp(props[i].extensionName, name, VK_MAX_EXTENSION_NAME_SIZE) == 0) {
             return true;
         }
     }
@@ -101,7 +126,15 @@ Fsr3Backend::~Fsr3Backend() {
 
 bool Fsr3Backend::init(const Fsr3InitConfig &config) {
     destroy();
-    g_fsrInstance = config.instance;
+
+    if (config.instance == VK_NULL_HANDLE || config.physicalDevice == VK_NULL_HANDLE ||
+        config.device == VK_NULL_HANDLE || config.renderWidth == 0 || config.renderHeight == 0 ||
+        config.displayWidth == 0 || config.displayHeight == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    g_fsrInstance.store(config.instance, std::memory_order_release);
 
     if (!hasExtension(config.physicalDevice, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
         std::cerr << "[FSR3] Missing required device extension: " << VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME << std::endl;
@@ -132,6 +165,7 @@ bool Fsr3Backend::init(const Fsr3InitConfig &config) {
         return false;
     }
     context_ = static_cast<void *>(ctx);
+    g_fsrContextDevices[context_] = config.device;
 
     ffx::InitHelper<ffxQueryGetProviderVersion> provider{};
     if (ffx::Query(ctx, provider) == ffx::ReturnCode::Ok && provider.versionName != nullptr) {
@@ -196,14 +230,28 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
 }
 
 void Fsr3Backend::destroy() {
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
     if (context_ != nullptr) {
-        ffx::Context ctx = static_cast<ffx::Context>(context_);
+        void *rawCtx = context_;
         context_ = nullptr;
+        auto it = g_fsrContextDevices.find(rawCtx);
+        if (it != g_fsrContextDevices.end()) {
+            VkDevice dev = it->second;
+            g_fsrContextDevices.erase(it);
+            if (dev != VK_NULL_HANDLE && vkDeviceWaitIdle != nullptr) {
+                vkDeviceWaitIdle(dev);
+            }
+        }
+        ffx::Context ctx = static_cast<ffx::Context>(rawCtx);
         ffx::ReturnCode rc = ffx::DestroyContext(ctx);
         if (rc != ffx::ReturnCode::Ok) {
             std::cerr << "[FSR3] ffx::DestroyContext failed: " << static_cast<uint32_t>(rc) << std::endl;
         }
+        if (g_fsrContextDevices.empty()) {
+            g_fsrInstance.store(VK_NULL_HANDLE, std::memory_order_release);
+        }
     }
+    providerInfo_.clear();
 }
 
 } // namespace vkmod::upscaler

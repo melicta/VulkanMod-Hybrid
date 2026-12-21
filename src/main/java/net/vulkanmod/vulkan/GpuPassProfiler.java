@@ -239,8 +239,16 @@ public class GpuPassProfiler {
                 continue;
             }
 
-            long deltaTicks = (endTs - startTs) & this.timestampValidMask;
+            long maskedStart = startTs & this.timestampValidMask;
+            long maskedEnd = endTs & this.timestampValidMask;
+            if (Long.compareUnsigned(maskedEnd, maskedStart) <= 0) {
+                continue;
+            }
+            long deltaTicks = maskedEnd - maskedStart;
             double deltaMs = deltaTicks * (double) this.timestampPeriod * 1e-6;
+            if (!Double.isFinite(deltaMs) || deltaMs <= 0.0 || deltaMs > 10000.0) {
+                continue;
+            }
             recordSample(idx, deltaMs, nextFrameNumber);
             recordedAny = true;
         }
@@ -294,7 +302,7 @@ public class GpuPassProfiler {
         }
 
         int queryIndex = frameIndex * QUERIES_PER_FRAME + idx * 2;
-        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, this.queryPool, queryIndex);
+        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, this.queryPool, queryIndex);
         this.writtenStartMask[frameIndex] |= bit;
     }
 

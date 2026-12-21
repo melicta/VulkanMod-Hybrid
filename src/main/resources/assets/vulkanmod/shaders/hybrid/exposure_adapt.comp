@@ -5,6 +5,7 @@ layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout (binding = 0, std430) readonly buffer ExposureParams {
     ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
     vec4 exposureParams;        // x = sunElevation, y = instantReset, z = baseExposure, w = emaAlpha
+    ivec4 swapchainFlags;       // x = isSrgbSwapchain, y = hasSkyLight
 } params;
 
 layout (binding = 1) uniform sampler2D inUpscaledHdr;
@@ -64,7 +65,8 @@ void main() {
         float arithAvgLum = sLinLum[0] / wSum;
         float sceneLum = mix(geomAvgLum, arithAvgLum, 0.35);
 
-        float isDay = smoothstep(-0.02, 0.10, params.exposureParams.x);
+        bool hasSkyLight = (params.swapchainFlags.y != 0);
+        float isDay = hasSkyLight ? smoothstep(-0.02, 0.10, params.exposureParams.x) : 0.0;
         float maxExp = mix(1.30, 2.35, isDay);
         // Only suppress adaptation in truly pitch-black sealed underground voids (not sunlit/lit caves 12m back)
         float darkFactor = smoothstep(0.0002, 0.0012, arithAvgLum);

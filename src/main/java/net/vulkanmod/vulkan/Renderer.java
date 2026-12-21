@@ -353,12 +353,15 @@ public class Renderer {
         Profiler p = Profiler.getMainProfiler();
         p.push("End_rendering");
 
+        // End any active MRT dynamic rendering pass and active render pass before recording
+        // TONEMAP_HUD/FRAME_TOTAL end timestamps, screenshot transfer commands, or ending the main pass
+        // (DefaultMainPass.end() calls vkEndCommandBuffer).
+        this.endMrtPass(currentCmdBuffer);
+        this.endRenderPass(currentCmdBuffer);
+
         if (hybridWorldRenderer != null) {
             hybridWorldRenderer.finishTonemapHudProfile();
         }
-        // End any active MRT dynamic rendering pass before resetting tracking flags,
-        // recording screenshot transfer commands, or ending the main pass.
-        this.endMrtPass(currentCmdBuffer);
 
         boolean capturingScreenshot = hybridWorldRenderer != null && hybridWorldRenderer.shouldCaptureScreenshot();
         if (capturingScreenshot) {

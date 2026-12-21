@@ -12,6 +12,9 @@ const ffxProvider* GetffxProvider(ffxStructType_t descType, uint64_t overrideId,
 }
 
 const ffxProvider* GetAssociatedProvider(ffxContext* context) {
+    if (context == nullptr || *context == nullptr) {
+        return nullptr;
+    }
     return reinterpret_cast<const InternalContextHeader*>(*context)->provider;
 }
 
