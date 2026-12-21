@@ -63,11 +63,17 @@ void main() {
         isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
     );
 
-    vec3 bloom = max(texture(inBloom, uv).rgb, vec3(0.0));
+    vec3 bloom = texture(inBloom, uv).rgb;
+    bloom = vec3(
+        isnan(bloom.r) || isinf(bloom.r) ? 0.0 : max(bloom.r, 0.0),
+        isnan(bloom.g) || isinf(bloom.g) ? 0.0 : max(bloom.g, 0.0),
+        isnan(bloom.b) || isinf(bloom.b) ? 0.0 : max(bloom.b, 0.0)
+    );
     hdr += bloom * 0.11;
 
-    float exposure = (exposureIn.state.z > 0.5)
-            ? clamp(exposureIn.state.x, 0.75, 2.35)
+    float rawExposure = exposureIn.state.x;
+    float exposure = (exposureIn.state.z > 0.5 && !isnan(rawExposure) && !isinf(rawExposure))
+            ? clamp(rawExposure, 0.75, 2.35)
             : params.exposureParams.z;
     hdr *= exposure * 1.15;
     vec3 srgb = agxTonemap(hdr);

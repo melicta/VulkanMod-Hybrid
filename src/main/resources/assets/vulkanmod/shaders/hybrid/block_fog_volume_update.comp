@@ -67,7 +67,7 @@ layout (binding = 4) uniform usampler3D voxelSupermask;
 layout (binding = 5) uniform sampler3D voxelAlbedoEmit;
 
 // In-place read/modify/write of the single scheduled texel per invocation.
-layout (binding = 6, rgba16f) uniform image3D blockFogVolume;
+layout (binding = 6, r11f_g11f_b10f) uniform image3D blockFogVolume;
 layout (binding = 7, r32ui) uniform uimage3D blockFogMeta;
 
 // Per-light block-fog profile: x = strength relative to calibration, y = scatter radius
@@ -387,6 +387,12 @@ void main() {
     if (hasHistory) {
         outValue = mix(imageLoad(blockFogVolume, texel).rgb, value, EMA_ALPHA);
     }
+
+    outValue = vec3(
+        isnan(outValue.r) || isinf(outValue.r) ? 0.0 : max(outValue.r, 0.0),
+        isnan(outValue.g) || isinf(outValue.g) ? 0.0 : max(outValue.g, 0.0),
+        isnan(outValue.b) || isinf(outValue.b) ? 0.0 : max(outValue.b, 0.0)
+    );
 
     imageStore(blockFogVolume, texel, vec4(outValue, 1.0));
     imageStore(blockFogMeta, texel, uvec4((idHash << 8u) | stamp));

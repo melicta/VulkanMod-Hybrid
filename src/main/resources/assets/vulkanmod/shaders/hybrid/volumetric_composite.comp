@@ -125,7 +125,7 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
     float depth = texelFetch(gDepth, px, 0).r;
     ivec2 depthOutSize = imageSize(outDepthR32f);
-    if (px.x < depthOutSize.x && px.y < depthOutSize.y) {
+    if (depthOutSize.x > 1 && px.x < depthOutSize.x && px.y < depthOutSize.y) {
         imageStore(outDepthR32f, px, vec4(depth, 0.0, 0.0, 0.0));
     }
     vec4 albedoSample = texelFetch(gAlbedo, px, 0);

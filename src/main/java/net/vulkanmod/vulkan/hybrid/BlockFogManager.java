@@ -102,7 +102,7 @@ public class BlockFogManager {
         if (HybridConfig.BLOCK_FOG_ENABLED) {
             this.volume = VulkanImage.builder(EXTENT_X, EXTENT_Y, EXTENT_Z)
                     .setName("Hybrid BlockFogVolume")
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                    .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                     .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                     // linear + REPEAT: the world-anchored volume is sampled toroidally
                     .setLinearFiltering(true)

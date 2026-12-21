@@ -110,15 +110,16 @@ public class UpscalerManager {
         this.displayWidth = Math.max(1, displayWidth);
         this.displayHeight = Math.max(1, displayHeight);
 
+        initNativeContext();
         createTargets();
         allocateParamsBuffers(framesNum);
         createPipelines();
-        initNativeContext();
     }
 
     private void createTargets() {
-        int depthW = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE ? this.renderWidth : 1;
-        int depthH = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE ? this.renderHeight : 1;
+        boolean needDepthR32f = (this.activeMode == NativeUpscaler.MODE_FSR3);
+        int depthW = needDepthR32f ? this.renderWidth : 1;
+        int depthH = needDepthR32f ? this.renderHeight : 1;
         this.depthR32f = VulkanImage.builder(depthW, depthH)
                 .setName("Hybrid UpscalerDepthR32f")
                 .setFormat(VK_FORMAT_R32_SFLOAT)
@@ -139,13 +140,10 @@ public class UpscalerManager {
                 .createVulkanImage();
 
         if (HybridConfig.DEBUG_VIEW != HybridConfig.DebugView.LIT) {
-            this.ldrDisplay = VulkanImage.builder(this.displayWidth, this.displayHeight)
-                    .setName("Hybrid LdrDisplay")
+            this.ldrDisplay = VulkanImage.builder(1, 1)
+                    .setName("Hybrid LdrDisplayDummy")
                     .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
-                            | VK_IMAGE_USAGE_STORAGE_BIT
-                            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                            | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                     .setLinearFiltering(true)
                     .setClamp(true)
                     .createVulkanImage();
@@ -168,7 +166,7 @@ public class UpscalerManager {
     private static VulkanImage createBloomTarget(String name, int w, int h) {
         return VulkanImage.builder(w, h)
                 .setName(name)
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
@@ -362,8 +360,8 @@ public class UpscalerManager {
         this.displayWidth = dw;
         this.displayHeight = dh;
 
-        createTargets();
         initNativeContext();
+        createTargets();
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -535,7 +533,16 @@ public class UpscalerManager {
                 vkCmdPipelineBarrier2KHR(cmd, depInfo);
             }
 
-            if (writeLdrDisplay && this.ldrDisplay != null) {
+            if (this.ldrDisplay != null && this.ldrDisplay.width <= 1) {
+                if (this.ldrDisplay.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    transitionToLayout(
+                            stack, cmd, this.ldrDisplay,
+                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR, 0L,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    );
+                }
+            } else if (writeLdrDisplay && this.ldrDisplay != null && this.ldrDisplay.width > 1) {
                 transitionToLayout(
                         stack, cmd, this.ldrDisplay,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,

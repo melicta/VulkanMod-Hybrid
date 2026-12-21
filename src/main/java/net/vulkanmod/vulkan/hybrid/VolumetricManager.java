@@ -58,6 +58,7 @@ public class VolumetricManager {
     private VulkanImage froxelAccum;
     private VulkanImage hdrColor;
     private VulkanImage cloudNoise3D;
+    private VulkanImage dummyDepthR32f;
     private boolean cloudNoiseReady = false;
 
     private StorageBuffer[] paramsBuffers;
@@ -397,9 +398,10 @@ public class VolumetricManager {
             }
 
             // 5. Full-render-res HDR composition into hdrColor (+ fused depth_to_r32f for FSR3)
+            VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
             this.compositeReadBatch[0] = outCloud;
             this.compositeWriteBatch[0] = this.hdrColor;
-            this.compositeWriteBatch[1] = depthR32f;
+            this.compositeWriteBatch[1] = depthOut;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.compositeReadBatch, this.compositeWriteBatch);
 
             this.mParamsDesc.setBuffer(paramsBuf);
@@ -409,7 +411,7 @@ public class VolumetricManager {
             this.mEmissiveDesc.setImage(gbuffer.getEmissive());
             this.mSunDesc.setImage(directLight.getSunIrradiance());
             this.mDenoisedDesc.setImage(svgf.getDenoisedIrradiance());
-            this.mOutDepthR32fDesc.setImage(depthR32f != null ? depthR32f : this.hdrColor);
+            this.mOutDepthR32fDesc.setImage(depthOut);
             this.mCloudDesc.setImage(outCloud);
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
             this.mBlockFogDesc.setImage(this.blockFog != null ? this.blockFog.getHalfFog() : this.hdrColor);
@@ -420,7 +422,7 @@ public class VolumetricManager {
             this.compositePipeline.dispatch(cmd, frameIndex, fullGx, fullGy, 1);
 
             this.finalReadBatch[0] = this.hdrColor;
-            this.finalReadBatch[1] = depthR32f;
+            this.finalReadBatch[1] = depthOut;
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         }
 
@@ -561,6 +563,19 @@ public class VolumetricManager {
         this.camFracCellZ = (float) (camZ * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellZ);
     }
 
+    private VulkanImage getOrCreateDummyDepthR32f() {
+        if (this.dummyDepthR32f == null) {
+            this.dummyDepthR32f = VulkanImage.builder(1, 1)
+                    .setName("Hybrid DummyDepthR32f")
+                    .setFormat(VK_FORMAT_R32_SFLOAT)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                    .setLinearFiltering(false)
+                    .setClamp(true)
+                    .createVulkanImage();
+        }
+        return this.dummyDepthR32f;
+    }
+
     private void freeScreenTargets() {
         for (int i = 0; i < 2; i++) {
             if (this.cloudHistory[i] != null) {
@@ -626,6 +641,10 @@ public class VolumetricManager {
             this.cloudNoise3D.free();
             this.cloudNoise3D = null;
             this.cloudNoiseReady = false;
+        }
+        if (this.dummyDepthR32f != null) {
+            this.dummyDepthR32f.free();
+            this.dummyDepthR32f = null;
         }
     }
 

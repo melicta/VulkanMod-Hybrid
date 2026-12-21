@@ -8,12 +8,15 @@ layout (binding = 0, std430) readonly buffer BloomParams {
 } params;
 
 layout (binding = 1) uniform sampler2D inSrc;
-layout (binding = 2, rgba16f) uniform writeonly image2D outDst;
+layout (binding = 2, r11f_g11f_b10f) uniform writeonly image2D outDst;
 
 vec3 karisSample(vec2 uv) {
-    vec3 c = max(texture(inSrc, uv).rgb, vec3(0.0));
-    c = min(c, vec3(16.0));
-    return c;
+    vec3 raw = texture(inSrc, uv).rgb;
+    return vec3(
+        isnan(raw.r) || isinf(raw.r) ? 0.0 : clamp(raw.r, 0.0, 16.0),
+        isnan(raw.g) || isinf(raw.g) ? 0.0 : clamp(raw.g, 0.0, 16.0),
+        isnan(raw.b) || isinf(raw.b) ? 0.0 : clamp(raw.b, 0.0, 16.0)
+    );
 }
 
 void main() {
