@@ -42,6 +42,7 @@ public class VolumetricManager {
     private static final float FROXEL_FAR = 320.0f;
     private static final float CLOUD_BOTTOM_Y = 150.0f;
     private static final float CLOUD_TOP_Y = 215.0f;
+    private static final int CLOUD_NOISE_DIM = 64;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) = 432 bytes
@@ -56,6 +57,8 @@ public class VolumetricManager {
     private final VulkanImage[] froxelRaw = new VulkanImage[2];
     private VulkanImage froxelAccum;
     private VulkanImage hdrColor;
+    private VulkanImage cloudNoise3D;
+    private boolean cloudNoiseReady = false;
 
     private StorageBuffer[] paramsBuffers;
     private BlockFogManager blockFog;
@@ -68,11 +71,15 @@ public class VolumetricManager {
     private float camFracCellY;
     private float camFracCellZ;
 
+    private ComputePipeline cloudNoiseInitPipeline;
+    private ImageDescriptor cnOutDesc;
+
     private ComputePipeline cloudPipeline;
     private StorageBufferDescriptor cParamsDesc;
     private ImageDescriptor cDepthDesc;
     private ImageDescriptor cInCloudDesc;
     private ImageDescriptor cOutCloudDesc;
+    private ImageDescriptor cNoiseDesc;
 
     private ComputePipeline froxelInjectPipeline;
     private StorageBufferDescriptor fParamsDesc;
@@ -140,6 +147,14 @@ public class VolumetricManager {
                 .setLinearFiltering(true)
                 .setClamp(true)
                 .createVulkanImage();
+        this.cloudNoise3D = VulkanImage.builder(CLOUD_NOISE_DIM, CLOUD_NOISE_DIM, CLOUD_NOISE_DIM)
+                .setName("Hybrid CloudNoise3D")
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(true)
+                .setClamp(false)
+                .createVulkanImage();
+        this.cloudNoiseReady = false;
     }
 
     private void createScreenTargets() {
@@ -175,10 +190,17 @@ public class VolumetricManager {
     }
 
     private void createPipelines() {
+        this.cnOutDesc = new ImageDescriptor(0, "image3D", "outCloudNoise", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.cloudNoiseInitPipeline = ComputePipeline.builder("cloud_noise_init")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_noise_init.comp")
+                .addImageDescriptor(this.cnOutDesc)
+                .build();
+
         this.cParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.cDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.cInCloudDesc = new ImageDescriptor(2, "sampler2D", "inCloudHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.cOutCloudDesc = new ImageDescriptor(3, "image2D", "outCloudCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.cNoiseDesc = new ImageDescriptor(4, "sampler3D", "cloudNoise3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.cloudPipeline = ComputePipeline.builder("cloud_halfres")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_halfres.comp")
@@ -186,6 +208,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.cDepthDesc)
                 .addImageDescriptor(this.cInCloudDesc)
                 .addImageDescriptor(this.cOutCloudDesc)
+                .addImageDescriptor(this.cNoiseDesc)
                 .build();
 
         this.fParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -259,6 +282,9 @@ public class VolumetricManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
+        if (this.cloudNoiseInitPipeline != null) {
+            this.cloudNoiseInitPipeline.recreateDescriptorSets(newFramesNum);
+        }
         if (this.cloudPipeline != null) {
             this.cloudPipeline.recreateDescriptorSets(newFramesNum);
         }
@@ -314,6 +340,16 @@ public class VolumetricManager {
         Renderer.pushDebugSection("Hybrid_Volumetrics");
 
         try (MemoryStack stack = stackPush()) {
+            // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
+            if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
+                transitionToComputeWrite(cmd, stack, this.cloudNoise3D);
+                this.cnOutDesc.setImage(this.cloudNoise3D);
+                int ng = CLOUD_NOISE_DIM / 8;
+                this.cloudNoiseInitPipeline.dispatch(cmd, frameIndex, ng, ng, ng);
+                transitionComputeWriteToShaderRead(cmd, stack, this.cloudNoise3D);
+                this.cloudNoiseReady = true;
+            }
+
             // 1. Half-res NUBIS clouds
             transitionToComputeRead(cmd, stack, inCloud);
             transitionToComputeWrite(cmd, stack, outCloud);
@@ -322,6 +358,7 @@ public class VolumetricManager {
             this.cDepthDesc.setImage(gbuffer.getDepth());
             this.cInCloudDesc.setImage(inCloud);
             this.cOutCloudDesc.setImage(outCloud);
+            this.cNoiseDesc.setImage(this.cloudNoise3D);
 
             int giGx = (this.giWidth + 7) / 8;
             int giGy = (this.giHeight + 7) / 8;
@@ -605,6 +642,10 @@ public class VolumetricManager {
     }
 
     public void cleanUp() {
+        if (this.cloudNoiseInitPipeline != null) {
+            this.cloudNoiseInitPipeline.cleanUp();
+            this.cloudNoiseInitPipeline = null;
+        }
         if (this.cloudPipeline != null) {
             this.cloudPipeline.cleanUp();
             this.cloudPipeline = null;
@@ -636,6 +677,11 @@ public class VolumetricManager {
         if (this.froxelAccum != null) {
             this.froxelAccum.free();
             this.froxelAccum = null;
+        }
+        if (this.cloudNoise3D != null) {
+            this.cloudNoise3D.free();
+            this.cloudNoise3D = null;
+            this.cloudNoiseReady = false;
         }
     }
 
