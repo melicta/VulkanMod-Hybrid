@@ -31,6 +31,7 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -42,7 +43,12 @@ public final class HybridBenchmarkHelper {
     private static final int WARMUP_RESET_FRAME = 80;
 
     private static final AtomicBoolean sceneScheduled = new AtomicBoolean(false);
+    private static final AtomicBoolean crossDimTeleportIssued = new AtomicBoolean(false);
+    private static final AtomicBoolean deathKillIssued = new AtomicBoolean(false);
+    private static final AtomicBoolean deathRespawnIssued = new AtomicBoolean(false);
     private static volatile boolean sceneBuilt = false;
+    private static volatile boolean crossDimActive = false;
+    private static int deathRespawnTick = 0;
     private static boolean statsReset = false;
     private static boolean optionsSaved = false;
     private static boolean savedPauseOnLostFocus = false;
@@ -100,7 +106,8 @@ public final class HybridBenchmarkHelper {
                 optionsSaved = true;
             }
             mc.options.pauseOnLostFocus = false;
-            if (mc.screen != null) {
+            boolean isDeathTest = "death_respawn".equals(HybridConfig.BENCH_SCENE);
+            if (mc.screen != null && !(isDeathTest && deathKillIssued.get() && !deathRespawnIssued.get())) {
                 mc.setScreen(null);
             }
             if (mc.options.enableVsync().get()) {
@@ -119,12 +126,73 @@ public final class HybridBenchmarkHelper {
             return;
         }
 
-        if (mc.level != null && mc.level.dimension() != Level.OVERWORLD) {
-            return;
+        if ("nether".equals(HybridConfig.BENCH_SCENE) || "end".equals(HybridConfig.BENCH_SCENE)) {
+            boolean inDest = crossDimActive && mc.level != null
+                    && (("nether".equals(HybridConfig.BENCH_SCENE) && mc.level.dimension() == Level.NETHER)
+                    || ("end".equals(HybridConfig.BENCH_SCENE) && mc.level.dimension() == Level.END));
+            if (inDest) {
+                float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
+                float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
+                clientPlayer.setPos(targetX, targetY, targetZ);
+                clientPlayer.xo = targetX;
+                clientPlayer.yo = targetY;
+                clientPlayer.zo = targetZ;
+                clientPlayer.setDeltaMovement(0.0, 0.0, 0.0);
+                clientPlayer.setYRot(yaw);
+                clientPlayer.yRotO = yaw;
+                clientPlayer.setXRot(pitch);
+                clientPlayer.xRotO = pitch;
+                clientPlayer.getAbilities().flying = true;
+                if (hybrid != null && !statsReset && hybrid.getWorldFrameCounter() >= WARMUP_RESET_FRAME) {
+                    statsReset = true;
+                    GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+                    if (profiler != null) {
+                        profiler.resetBenchStats();
+                    }
+                    Initializer.LOGGER.info("[HybridBench] Warmup complete at frame {} in {}",
+                            hybrid.getWorldFrameCounter(), mc.level.dimension());
+                }
+                return;
+            }
         }
 
         MinecraftServer server = mc.getSingleplayerServer();
         if (server == null) {
+            return;
+        }
+
+        if ("death_respawn".equals(HybridConfig.BENCH_SCENE)) {
+            if (hybrid != null && hybrid.getWorldFrameCounter() >= 30 && deathKillIssued.compareAndSet(false, true)) {
+                server.execute(() -> {
+                    if (!server.getPlayerList().getPlayers().isEmpty()) {
+                        ServerPlayer sp = server.getPlayerList().getPlayers().get(0);
+                        ServerLevel sl = sp.level();
+                        sp.setGameMode(GameType.SURVIVAL);
+                        sp.kill(sl);
+                        Initializer.LOGGER.info("[HybridBench] death_respawn: killed player on server in {}", sl.dimension());
+                    }
+                });
+            }
+            if (deathKillIssued.get() && !deathRespawnIssued.get()) {
+                deathRespawnTick++;
+                if (deathRespawnTick >= 20 && clientPlayer.isDeadOrDying()
+                        && deathRespawnIssued.compareAndSet(false, true)) {
+                    Initializer.LOGGER.info("[HybridBench] death_respawn: triggering client respawn() from {}",
+                            mc.level != null ? mc.level.dimension() : "null");
+                    clientPlayer.respawn();
+                }
+            }
+            return;
+        }
+
+        if (("nether".equals(HybridConfig.BENCH_SCENE) || "end".equals(HybridConfig.BENCH_SCENE))
+                && crossDimTeleportIssued.compareAndSet(false, true)) {
+            String scene = HybridConfig.BENCH_SCENE;
+            server.execute(() -> setupCrossDimensionScene(server, scene));
+            return;
+        }
+
+        if (mc.level != null && mc.level.dimension() != Level.OVERWORLD) {
             return;
         }
 
@@ -228,7 +296,11 @@ public final class HybridBenchmarkHelper {
         level.setDayTime(lockedDayTime);
         float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
         float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
-        player.connection.teleport(targetX, targetY, targetZ, yaw, pitch);
+        if (player.level().dimension() != Level.OVERWORLD) {
+            player.teleportTo(level, targetX, targetY, targetZ, Set.of(), yaw, pitch, false);
+        } else {
+            player.connection.teleport(targetX, targetY, targetZ, yaw, pitch);
+        }
         sceneBuilt = true;
         Initializer.LOGGER.info("[HybridBench] Scene '{}' prepared at ({}, {}, {}), yaw={}, pitch={}, dayTime={}",
                 scene, targetX, targetY, targetZ, yaw, pitch, lockedDayTime);
@@ -762,6 +834,104 @@ public final class HybridBenchmarkHelper {
         targetYaw = 15.0f;
         targetPitch = 10.0f;
         lockedDayTime = 3500L;
+    }
+
+    private static void setupCrossDimensionScene(MinecraftServer server, String scene) {
+        if (server.getPlayerList().getPlayers().isEmpty()) {
+            crossDimTeleportIssued.set(false);
+            return;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayers().get(0);
+        boolean isNether = "nether".equals(scene);
+        ServerLevel dest = server.getLevel(isNether ? Level.NETHER : Level.END);
+        if (dest == null) {
+            Initializer.LOGGER.error("[HybridBench] Destination level missing for '{}'", scene);
+            return;
+        }
+        player.setGameMode(GameType.CREATIVE);
+        player.getAbilities().mayfly = true;
+        player.getAbilities().flying = true;
+        player.onUpdateAbilities();
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        if (isNether) {
+            int cx = 0, cy = 70, cz = 0;
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    dest.getChunk(dx, dz);
+                }
+            }
+            BlockState netherrack = Blocks.NETHERRACK.defaultBlockState();
+            BlockState air = Blocks.AIR.defaultBlockState();
+            for (int y = cy - 1; y <= cy + 9; y++) {
+                for (int z = cz - 8; z <= cz + 12; z++) {
+                    for (int x = cx - 8; x <= cx + 8; x++) {
+                        boolean wall = (y == cy - 1 || y == cy + 9 || x == cx - 8 || x == cx + 8 || z == cz - 8 || z == cz + 12);
+                        dest.setBlock(pos.set(x, y, z), wall ? netherrack : air, 2);
+                    }
+                }
+            }
+            // Small lava pool + fire + soul fire + glowstone + shroomlight + Nether portal
+            for (int z = cz + 3; z <= cz + 7; z++) {
+                for (int x = cx - 4; x <= cx - 1; x++) {
+                    dest.setBlock(pos.set(x, cy - 1, z), Blocks.LAVA.defaultBlockState(), 2);
+                }
+            }
+            dest.setBlock(pos.set(cx + 2, cy - 1, cz + 4), Blocks.NETHERRACK.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 2, cy, cz + 4), Blocks.FIRE.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 4, cy - 1, cz + 4), Blocks.SOUL_SOIL.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 4, cy, cz + 4), Blocks.SOUL_FIRE.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx - 5, cy + 4, cz + 8), Blocks.GLOWSTONE.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 5, cy + 4, cz + 8), Blocks.SHROOMLIGHT.defaultBlockState(), 2);
+            BlockState obsidian = Blocks.OBSIDIAN.defaultBlockState();
+            BlockState portal = Blocks.NETHER_PORTAL.defaultBlockState().setValue(NetherPortalBlock.AXIS, Direction.Axis.X);
+            for (int y = cy; y <= cy + 4; y++) {
+                for (int x = cx - 2; x <= cx + 1; x++) {
+                    boolean frame = (y == cy || y == cy + 4 || x == cx - 2 || x == cx + 1);
+                    dest.setBlock(pos.set(x, y, cz + 10), frame ? obsidian : portal, 2);
+                }
+            }
+            targetX = cx + 0.5;
+            targetY = cy + 2.2;
+            targetZ = cz - 5.5;
+            targetYaw = 0.0f;
+            targetPitch = 10.0f;
+        } else {
+            // End dimension: showcase End stone floor, obsidian pillar, end rod, end gateway, and open End sky
+            int cx = 0, cy = 64, cz = 0;
+            dest.getChunk(0, 0);
+            dest.getChunk(0, 1);
+            BlockState endStone = Blocks.END_STONE.defaultBlockState();
+            BlockState air = Blocks.AIR.defaultBlockState();
+            for (int z = cz - 6; z <= cz + 12; z++) {
+                for (int x = cx - 8; x <= cx + 8; x++) {
+                    dest.setBlock(pos.set(x, cy - 1, z), endStone, 2);
+                    for (int y = cy; y <= cy + 6; y++) {
+                        dest.setBlock(pos.set(x, y, z), air, 2);
+                    }
+                }
+            }
+            for (int y = cy; y <= cy + 12; y++) {
+                for (int z = cz + 8; z <= cz + 10; z++) {
+                    for (int x = cx - 4; x <= cx - 2; x++) {
+                        dest.setBlock(pos.set(x, y, z), Blocks.OBSIDIAN.defaultBlockState(), 2);
+                    }
+                }
+            }
+            dest.setBlock(pos.set(cx + 2, cy, cz + 6), Blocks.END_STONE_BRICKS.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 2, cy + 1, cz + 6), Blocks.END_ROD.defaultBlockState(), 2);
+            dest.setBlock(pos.set(cx + 4, cy + 2, cz + 8), Blocks.END_GATEWAY.defaultBlockState(), 2);
+            targetX = cx + 0.5;
+            targetY = cy + 2.5;
+            targetZ = cz - 4.5;
+            targetYaw = 0.0f;
+            targetPitch = -4.0f;
+        }
+
+        crossDimActive = true;
+        player.teleportTo(dest, targetX, targetY, targetZ, Set.of(), targetYaw, targetPitch, false);
+        Initializer.LOGGER.info("[HybridBench] Teleported player to {} for scene '{}' at ({}, {}, {})",
+                dest.dimension(), scene, targetX, targetY, targetZ);
     }
 
     private static void clearHeadroom(ServerLevel level, int cx, int baseY, int cz) {
