@@ -414,7 +414,7 @@ public class TranslucentPassManager {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc != null ? mc.level : null;
         int dimMode = ShadowMap.getDimensionMode(level);
-        boolean hasSkyLight = level == null || level.dimensionType().hasSkyLight();
+        boolean hasSkyLight = (dimMode == ShadowMap.DIM_OVERWORLD);
         int fogMode = ShadowMap.getFogMode(mc);
         boolean isUnderwater = (fogMode == ShadowMap.FOG_WATER);
         float nightVisionScale = ShadowMap.getNightVisionScale(mc);

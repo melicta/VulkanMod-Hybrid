@@ -141,11 +141,17 @@ public class ShadowMap {
     private boolean clearedForNoSky = false;
 
     public static int getDimensionMode(ClientLevel level) {
-        if (level == null || level.dimensionType().hasSkyLight()) {
+        if (level == null) {
             return DIM_OVERWORLD;
         }
         if (level.dimension() == Level.NETHER || level.dimensionType().hasCeiling()) {
             return DIM_NETHER;
+        }
+        if (level.dimension() == Level.END) {
+            return DIM_END;
+        }
+        if (level.dimensionType().hasSkyLight()) {
+            return DIM_OVERWORLD;
         }
         return DIM_END;
     }
@@ -338,7 +344,7 @@ public class ShadowMap {
             return;
         }
 
-        boolean hasSkyLight = level != null && level.dimensionType().hasSkyLight();
+        boolean hasSkyLight = (level != null && getDimensionMode(level) == DIM_OVERWORLD);
         this.skyLightActive = hasSkyLight;
         if (!hasSkyLight) {
             this.sunColor.set(0.0f, 0.0f, 0.0f);
