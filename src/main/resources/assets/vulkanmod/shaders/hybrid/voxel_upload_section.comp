@@ -11,7 +11,7 @@ layout (binding = 1, std430) readonly buffer UploadPayloadBuffer {
 };
 
 layout (binding = 2, r32ui) uniform writeonly uimage3D uVoxelOccupancy;
-layout (binding = 3, rgba16f) uniform writeonly image3D uVoxelAlbedoEmit;
+layout (binding = 3, rgba8) uniform writeonly image3D uVoxelAlbedoEmit;
 
 void main() {
     uint batchIdx = gl_WorkGroupID.z >> 1u;

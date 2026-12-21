@@ -55,6 +55,7 @@ public class VoxelWorldManager {
     private StorageBufferDescriptor uploadPayloadDesc;
     private ImageDescriptor uploadOccDesc;
     private ImageDescriptor uploadAlbedoDesc;
+    private StorageBufferDescriptor supermaskHeaderDesc;
     private ImageDescriptor supermaskOccDesc;
     private ImageDescriptor supermaskOutDesc;
 
@@ -82,7 +83,7 @@ public class VoxelWorldManager {
 
         this.voxelAlbedoEmit = VulkanImage.builder(VOLUME_DIM, VOLUME_DIM, VOLUME_DIM)
                 .setName("Hybrid VoxelAlbedoEmit")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(false)
                 .setClamp(false)
@@ -109,11 +110,13 @@ public class VoxelWorldManager {
                 .addImageDescriptor(this.uploadAlbedoDesc)
                 .build();
 
-        this.supermaskOccDesc = new ImageDescriptor(0, "uimage3D", "uVoxelOccupancy", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.supermaskOutDesc = new ImageDescriptor(1, "uimage3D", "uVoxelSupermask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.supermaskHeaderDesc = new StorageBufferDescriptor(0, "UploadBatchBuffer", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.supermaskOccDesc = new ImageDescriptor(1, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.supermaskOutDesc = new ImageDescriptor(2, "uimage3D", "uVoxelSupermask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.supermaskPipeline = ComputePipeline.builder("voxel_supermask")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/voxel_supermask.comp")
+                .addStorageBuffer(this.supermaskHeaderDesc)
                 .addImageDescriptor(this.supermaskOccDesc)
                 .addImageDescriptor(this.supermaskOutDesc)
                 .build();
@@ -134,6 +137,12 @@ public class VoxelWorldManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
+        if (this.uploadPipeline != null) {
+            this.uploadPipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.supermaskPipeline != null) {
+            this.supermaskPipeline.recreateDescriptorSets(newFramesNum);
+        }
         freeStagingBuffers();
         allocateStagingBuffers(newFramesNum);
     }
@@ -264,26 +273,17 @@ public class VoxelWorldManager {
 
             this.uploadPipeline.dispatch(cmd, frameIndex, 2, 2, batchCount * 2);
 
-            // Compute-to-compute barrier before supermask reduction reads voxel_occupancy.
-            VkMemoryBarrier2.Buffer memBarrier = VkMemoryBarrier2.calloc(1, stack);
-            memBarrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
-            memBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-            memBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-            memBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-            memBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
-            var depInfo = org.lwjgl.vulkan.VkDependencyInfo.calloc(stack);
-            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-            depInfo.pMemoryBarriers(memBarrier);
-            vkCmdPipelineBarrier2KHR(cmd, depInfo);
-
+            // Transition voxelOccupancy GENERAL -> SHADER_READ_ONLY_OPTIMAL: acts as both the
+            // compute-write -> compute-read barrier for dirty supermask rebuild and leaves it ready
+            // for downstream GI/DirectLight/Froxel sampling.
+            transitionFromComputeToShaderRead(cmd, stack, this.voxelOccupancy);
             transitionForComputeWrite(cmd, stack, this.voxelSupermask);
 
+            this.supermaskHeaderDesc.setBuffer(headerBuf);
             this.supermaskOccDesc.setImage(this.voxelOccupancy);
             this.supermaskOutDesc.setImage(this.voxelSupermask);
-            int groups = SUPERMASK_DIM / 4;
-            this.supermaskPipeline.dispatch(cmd, frameIndex, groups, groups, groups);
+            this.supermaskPipeline.dispatch(cmd, frameIndex, 1, 1, batchCount);
 
-            transitionFromComputeToShaderRead(cmd, stack, this.voxelOccupancy);
             transitionFromComputeToShaderRead(cmd, stack, this.voxelAlbedoEmit);
             transitionFromComputeToShaderRead(cmd, stack, this.voxelSupermask);
             this.initializedLayouts = true;
@@ -324,8 +324,10 @@ public class VoxelWorldManager {
 
     private static void transitionForTransferDst(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
         int oldLayout = image.getCurrentLayout();
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : (VK_ACCESS_2_MEMORY_READ_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT_KHR);
+        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
         image.transitionLayout2(
                 stack, cmd,
                 srcStage, srcAccess,
