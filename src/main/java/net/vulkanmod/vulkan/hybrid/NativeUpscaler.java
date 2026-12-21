@@ -160,7 +160,10 @@ public final class NativeUpscaler {
             float cameraNear,
             float cameraFar,
             float fovVerticalRad,
-            boolean reset
+            boolean reset,
+            long reactiveImage,
+            long reactiveView,
+            int reactiveFormat
     ) {
         if (!LOADED || handle == 0L) {
             return false;
@@ -174,7 +177,8 @@ public final class NativeUpscaler {
                 renderWidth, renderHeight, displayWidth, displayHeight,
                 jitterX, jitterY, mvScaleX, mvScaleY,
                 sharpness, frameTimeMs, preExposure,
-                cameraNear, cameraFar, fovVerticalRad, reset
+                cameraNear, cameraFar, fovVerticalRad, reset,
+                reactiveImage, reactiveView, reactiveFormat
         );
     }
 
@@ -244,7 +248,10 @@ public final class NativeUpscaler {
             float cameraNear,
             float cameraFar,
             float fovVerticalRad,
-            boolean reset
+            boolean reset,
+            long reactiveImage,
+            long reactiveView,
+            int reactiveFormat
     );
 
     private static native boolean nResizeContext(long handle, int renderW, int renderH, int displayW, int displayH);

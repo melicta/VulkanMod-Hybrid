@@ -12,7 +12,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 SunColorAndElev;
     vec4 TranslucentSunDir4;    // xyz = sunDir, w = isUnderwater
     vec4 TranslucentCamTime4;   // xyz = mod1024 camPos, w = timeSec
-    vec4 TranslucentRenderSize4;// xy = renderSize, z = hasColoredShadow, w = passMode (0 = non-glass/all, 1 = glass-only)
+    vec4 TranslucentRenderSize4;// xy = renderSize, z = hasColoredShadow, w = reserved (kept for UBO layout compatibility)
     vec4 VoxelCamOffset;
     vec4 VoxelOriginMod;
     vec4 LightGridCamOffset;
@@ -46,7 +46,8 @@ layout (location = 4) in flat uint materialAttr;
 layout (location = 5) in float skyLightNorm;
 layout (location = 6) in flat float fadeFactor;
 
-layout (location = 0) out vec4 outHdrColor;
+layout (location = 0, index = 0) out vec4 outHdrAdd;
+layout (location = 0, index = 1) out vec4 outHdrMul;
 
 const uint MAT_WATER = 3u;
 const uint MAT_EMISSIVE = 4u;
@@ -210,45 +211,61 @@ vec4 sampleFroxelFog(vec2 uv, float dist, out int froxelZ) {
     return texture(FroxelAccum, vec3(uv, fogW));
 }
 
-vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ) {
+vec3 sanitizeHdr(vec3 c) {
+    return vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : clamp(c.r, 0.0, 60000.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : clamp(c.g, 0.0, 60000.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : clamp(c.b, 0.0, 60000.0)
+    );
+}
+
+vec3 sanitizeMul(vec3 m) {
+    return vec3(
+        (isnan(m.r) || isinf(m.r)) ? 1.0 : clamp(m.r, 0.0, 1.0),
+        (isnan(m.g) || isinf(m.g)) ? 1.0 : clamp(m.g, 0.0, 1.0),
+        (isnan(m.b) || isinf(m.b)) ? 1.0 : clamp(m.b, 0.0, 1.0)
+    );
+}
+
+float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, out vec3 haze) {
     int dimMode = int(floor(TranslucentEnvMeta4.x + 0.5));
     int fogMode = int(floor(TranslucentEnvMeta4.y + 0.5));
     vec3 envFogLin = getEnvFogLinear();
 
     if (fogMode == 2) {
-        vec3 lavaCol = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
-        float t = exp(-max(dist - 1.5, 0.0) * 0.45);
-        return mix(lavaCol, col, t);
+        haze = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
+        return exp(-max(dist - 1.5, 0.0) * 0.45);
     }
     if (fogMode == 3) {
-        vec3 snowCol = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
-        float t = exp(-max(dist - 2.0, 0.0) * 0.30);
-        return mix(snowCol, col, t);
+        haze = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
+        return exp(-max(dist - 2.0, 0.0) * 0.30);
     }
     if (fogMode == 4) {
-        float t = exp(-max(dist - 2.5, 0.0) * 0.42);
-        return mix(vec3(0.002, 0.002, 0.003), col, t);
+        haze = vec3(0.002, 0.002, 0.003);
+        return exp(-max(dist - 2.5, 0.0) * 0.42);
     }
     if (fogMode == 5) {
-        float t = exp(-max(dist - 6.0, 0.0) * 0.16);
-        return mix(vec3(0.004, 0.005, 0.008), col, t);
+        haze = vec3(0.004, 0.005, 0.008);
+        return exp(-max(dist - 6.0, 0.0) * 0.16);
     }
     if (dimMode == 1 || dimMode == 2) {
         float horizonStart = (dimMode == 1) ? 110.0 : 165.0;
         float falloff = (dimMode == 1) ? 0.016 : 0.010;
         float farFade = exp(-max(dist - horizonStart, 0.0) * falloff);
         if (farFade >= 0.999) {
-            return col;
+            haze = vec3(0.0);
+            return 1.0;
         }
         float maxW = 1.0 - 0.5 / float(max(froxelZ, 1));
         vec4 skyFog = texture(FroxelAccum, vec3(uv, maxW));
-        vec3 horizonHaze = getDimBackdrop(dimMode) * skyFog.a + skyFog.rgb;
-        return mix(horizonHaze, col, farFade);
+        haze = getDimBackdrop(dimMode) * skyFog.a + skyFog.rgb;
+        return farFade;
     }
 
     float farFade = exp(-max(dist - 210.0, 0.0) * 0.0055);
     if (farFade >= 0.999) {
-        return col;
+        haze = vec3(0.0);
+        return 1.0;
     }
     float maxW = 1.0 - 0.5 / float(max(froxelZ, 1));
     vec4 skyFog = texture(FroxelAccum, vec3(uv, maxW));
@@ -257,19 +274,18 @@ vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ) {
     vec3 horizon = mix(vec3(0.03, 0.045, 0.11), vec3(0.55, 0.72, 0.94), dayFactor);
     vec3 zenith = mix(vec3(0.012, 0.02, 0.065), vec3(0.18, 0.42, 0.88), dayFactor);
     vec3 horizonSky = mix(horizon, zenith, pow(clamp(horizonDir.y, 0.0, 1.0), 0.58));
-    vec3 horizonHaze = horizonSky * skyFog.a + skyFog.rgb;
-    return mix(horizonHaze, col, farFade);
+    haze = horizonSky * skyFog.a + skyFog.rgb;
+    return farFade;
+}
+
+vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ) {
+    vec3 haze;
+    float farFade = evalDistanceHorizonFade(uv, dist, froxelZ, haze);
+    return mix(haze, col, farFade);
 }
 
 void main() {
     uint matId = materialAttr & 0xFu;
-    float passMode = TranslucentRenderSize4.w;
-    if (passMode < 0.5 && matId == MAT_STAINED_GLASS) {
-        discard;
-    }
-    if (passMode > 0.5 && matId != MAT_STAINED_GLASS) {
-        discard;
-    }
 
     vec4 tex = texture(Sampler0, texCoord0) * vertexColor;
     if (tex.a < 0.01) {
@@ -301,12 +317,13 @@ void main() {
     vec4 surfFog = sampleFroxelFog(uv, surfDist, froxelZ);
 
     if (matId == MAT_EMISSIVE) {
-        vec3 bg = texture(HdrOpaqueBg, uv).rgb;
         float luma = dot(texLin, vec3(0.2126, 0.7152, 0.0722));
         vec3 portalGlow = texLin * (2.60 + 1.40 * luma);
         portalGlow = applyDistanceHorizonFade(portalGlow * surfFog.a + surfFog.rgb, uv, surfDist, froxelZ);
         float a = clamp(tex.a, 0.45, 0.90) * fadeFactor;
-        outHdrColor = vec4(mix(bg, portalGlow, a), 1.0);
+        float reactive = clamp(0.85 * fadeFactor, 0.0, 1.0);
+        outHdrAdd = vec4(sanitizeHdr(portalGlow * a), reactive);
+        outHdrMul = vec4(sanitizeMul(vec3(1.0 - a)), 1.0);
         return;
     }
 
@@ -352,7 +369,9 @@ void main() {
             vec3 waterCol = mix(tirRefl, refractedSky, critical);
             waterCol = waterCol * surfFog.a + surfFog.rgb;
             float shoreAlpha = smoothstep(0.0, 0.08, refrThickness) * fadeFactor;
-            outHdrColor = vec4(waterCol, shoreAlpha);
+            float reactive = clamp(0.70 * shoreAlpha, 0.0, 1.0);
+            outHdrAdd = vec4(sanitizeHdr(waterCol * shoreAlpha), reactive);
+            outHdrMul = vec4(sanitizeMul(vec3(1.0 - shoreAlpha)), 1.0);
             return;
         }
 
@@ -376,7 +395,9 @@ void main() {
         vec3 waterCol = mix(bg, refl, clamp(fresnel, 0.02, 0.92));
         waterCol = applyDistanceHorizonFade(waterCol, uv, surfDist, froxelZ);
         float shoreAlpha = smoothstep(0.0, 0.08, refrThickness) * fadeFactor;
-        outHdrColor = vec4(waterCol, shoreAlpha);
+        float reactive = clamp(0.70 * shoreAlpha, 0.0, 1.0);
+        outHdrAdd = vec4(sanitizeHdr(waterCol * shoreAlpha), reactive);
+        outHdrMul = vec4(sanitizeMul(vec3(1.0 - shoreAlpha)), 1.0);
         return;
     }
 
@@ -384,9 +405,7 @@ void main() {
     vec3 blockIrr = evalLightGrid(camRelPos, N);
 
     if (matId == MAT_STAINED_GLASS) {
-        vec3 bg = texture(HdrOpaqueBg, uv).rgb;
-        vec3 transmittance = mix(vec3(1.0), texLin, clamp(tex.a * 1.15, 0.30, 0.90));
-        vec3 tintedBg = bg * transmittance;
+        vec3 T = mix(vec3(1.0), texLin, clamp(tex.a * 1.15, 0.30, 0.90));
 
         float ndotv = max(dot(N, V), 0.001);
         float fresnel = 0.04 + 0.96 * fresnelPow5(ndotv);
@@ -394,18 +413,21 @@ void main() {
         vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
         vec3 surfScatter = texLin * (sunIrr + blockIrr + ircIrr) * 0.14;
 
-        vec3 glassCol = tintedBg + (surfScatter + refl * clamp(fresnel, 0.04, 0.65)) * surfFog.a
-                + surfFog.rgb * (vec3(1.0) - transmittance);
-        glassCol = applyDistanceHorizonFade(glassCol, uv, surfDist, froxelZ);
-        outHdrColor = vec4(glassCol, 0.88 * fadeFactor);
+        vec3 add = (surfScatter + refl * clamp(fresnel, 0.04, 0.65)) * surfFog.a
+                + surfFog.rgb * (vec3(1.0) - T);
+        vec3 horizonHaze;
+        float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, horizonHaze);
+        vec3 addTotal = add * farFade + horizonHaze * (1.0 - farFade);
+        vec3 mulTotal = mix(vec3(1.0), T * farFade, fadeFactor);
+        float reactive = clamp(0.40 * fadeFactor, 0.0, 1.0);
+        outHdrAdd = vec4(sanitizeHdr(addTotal * fadeFactor), reactive);
+        outHdrMul = vec4(sanitizeMul(mulTotal), 1.0);
         return;
     }
 
     // MAT_TRANSLUCENT_GEL (slime, honey, ice)
-    vec3 bg = texture(HdrOpaqueBg, uv).rgb;
     vec3 absorbCoeff = clamp(vec3(1.0) - texLin, vec3(0.05), vec3(0.95));
     vec3 gelTrans = exp(-absorbCoeff * clamp(thickness * 0.95, 0.35, 2.2));
-    vec3 tintedBg = bg * gelTrans;
 
     float ndotv = max(dot(N, V), 0.001);
     float fresnel = 0.035 + 0.965 * fresnelPow5(ndotv);
@@ -413,8 +435,14 @@ void main() {
     vec3 refl = sampleSkyReflection(R, skyLight, sunVis) + ircIrr * 0.25;
     vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.90 + vec3(0.02)) * 0.42;
 
-    vec3 gelCol = tintedBg + (diffuseLit + refl * clamp(fresnel, 0.03, 0.60)) * surfFog.a
+    vec3 add = (diffuseLit + refl * clamp(fresnel, 0.03, 0.60)) * surfFog.a
             + surfFog.rgb * (vec3(1.0) - gelTrans);
-    gelCol = applyDistanceHorizonFade(gelCol, uv, surfDist, froxelZ);
-    outHdrColor = vec4(gelCol, clamp(tex.a * 1.1, 0.55, 0.96) * fadeFactor);
+    vec3 horizonHaze;
+    float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, horizonHaze);
+    float gelFade = clamp(tex.a * 1.1, 0.55, 0.96) * fadeFactor;
+    vec3 addTotal = add * farFade + horizonHaze * (1.0 - farFade);
+    vec3 mulTotal = mix(vec3(1.0), gelTrans * farFade, gelFade);
+    float reactive = clamp(0.45 * gelFade, 0.0, 1.0);
+    outHdrAdd = vec4(sanitizeHdr(addTotal * gelFade), reactive);
+    outHdrMul = vec4(sanitizeMul(mulTotal), 1.0);
 }

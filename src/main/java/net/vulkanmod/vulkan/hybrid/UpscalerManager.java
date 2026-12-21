@@ -42,6 +42,7 @@ public class UpscalerManager {
     private int displayHeight;
 
     private VulkanImage depthR32f;
+    private VulkanImage reactiveMask;
     private VulkanImage upscaledHdr;
     private VulkanImage ldrDisplay;
     private VulkanImage bloomMip0;
@@ -57,6 +58,10 @@ public class UpscalerManager {
     private StorageBufferDescriptor fParamsDesc;
     private ImageDescriptor fInHdrDesc;
     private ImageDescriptor fOutHdrDesc;
+
+    private ComputePipeline extractReactivePipeline;
+    private ImageDescriptor erInHdrDesc;
+    private ImageDescriptor erOutReactiveDesc;
 
     private ComputePipeline exposurePipeline;
     private StorageBufferDescriptor eParamsDesc;
@@ -103,13 +108,23 @@ public class UpscalerManager {
     }
 
     private void createTargets() {
-        boolean needDepthR32f = (this.activeMode == NativeUpscaler.MODE_FSR3);
-        int depthW = needDepthR32f ? this.renderWidth : 1;
-        int depthH = needDepthR32f ? this.renderHeight : 1;
-        this.depthR32f = VulkanImage.builder(depthW, depthH)
+        boolean needFsrInputs = (this.activeMode == NativeUpscaler.MODE_FSR3);
+        int fsrInputW = needFsrInputs ? this.renderWidth : 1;
+        int fsrInputH = needFsrInputs ? this.renderHeight : 1;
+        this.depthR32f = VulkanImage.builder(fsrInputW, fsrInputH)
                 .setName("Hybrid UpscalerDepthR32f")
                 .setFormat(VK_FORMAT_R32_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+
+        this.reactiveMask = VulkanImage.builder(fsrInputW, fsrInputH)
+                .setName("Hybrid UpscalerReactiveMask")
+                .setFormat(VK_FORMAT_R8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_STORAGE_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(false)
                 .setClamp(true)
                 .createVulkanImage();
@@ -196,6 +211,14 @@ public class UpscalerManager {
                 .addStorageBuffer(this.fParamsDesc)
                 .addImageDescriptor(this.fInHdrDesc)
                 .addImageDescriptor(this.fOutHdrDesc)
+                .build();
+
+        this.erInHdrDesc = new ImageDescriptor(0, "sampler2D", "inHdrColor", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.erOutReactiveDesc = new ImageDescriptor(1, "image2D", "outReactiveMask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.extractReactivePipeline = ComputePipeline.builder("extract_reactive")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/extract_reactive.comp")
+                .addImageDescriptor(this.erInHdrDesc)
+                .addImageDescriptor(this.erOutReactiveDesc)
                 .build();
 
         this.eParamsDesc = new StorageBufferDescriptor(0, "ExposureParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -305,7 +328,6 @@ public class UpscalerManager {
             return;
         }
         Vulkan.waitIdle();
-        destroyNativeContext();
         freeTargets();
 
         this.renderWidth = rw;
@@ -313,7 +335,12 @@ public class UpscalerManager {
         this.displayWidth = dw;
         this.displayHeight = dh;
 
-        initNativeContext();
+        if (this.nativeHandle != 0L && NativeUpscaler.resizeContext(this.nativeHandle, rw, rh, dw, dh)) {
+            this.forceReset = true;
+        } else {
+            destroyNativeContext();
+            initNativeContext();
+        }
         createTargets();
     }
 
@@ -393,6 +420,38 @@ public class UpscalerManager {
                     );
                     upscaledTransitioned = true;
 
+                    long reactiveImg = 0L;
+                    long reactiveView = 0L;
+                    int reactiveFmt = VK_FORMAT_UNDEFINED;
+                    if (!isDlss && this.reactiveMask != null && this.extractReactivePipeline != null
+                            && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
+                        transitionToLayout(
+                                stack, cmd, this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                VK_IMAGE_LAYOUT_GENERAL
+                        );
+                        this.erInHdrDesc.setImage(hdrColor);
+                        this.erOutReactiveDesc.setImage(this.reactiveMask);
+                        int rx = (this.renderWidth + 7) / 8;
+                        int ry = (this.renderHeight + 7) / 8;
+                        this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
+
+                        transitionToLayout(
+                                stack, cmd, this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        );
+                        reactiveImg = this.reactiveMask.getId();
+                        reactiveView = this.reactiveMask.getImageView();
+                        reactiveFmt = this.reactiveMask.format;
+                    }
+
                     upscaledByNative = NativeUpscaler.dispatch(
                             this.nativeHandle,
                             cmd.address(),
@@ -410,7 +469,8 @@ public class UpscalerManager {
                             0.05f,
                             Float.MAX_VALUE,
                             fovVerticalRad,
-                            reset
+                            reset,
+                            reactiveImg, reactiveView, reactiveFmt
                     );
                 } finally {
                     // Native SDKs leave upscaledHdr in GENERAL; DLSS inputs must also be restored unconditionally.
@@ -805,6 +865,10 @@ public class UpscalerManager {
             this.depthR32f.free();
             this.depthR32f = null;
         }
+        if (this.reactiveMask != null) {
+            this.reactiveMask.free();
+            this.reactiveMask = null;
+        }
         if (this.upscaledHdr != null) {
             this.upscaledHdr.free();
             this.upscaledHdr = null;
@@ -855,6 +919,10 @@ public class UpscalerManager {
         if (this.fallbackPipeline != null) {
             this.fallbackPipeline.cleanUp();
             this.fallbackPipeline = null;
+        }
+        if (this.extractReactivePipeline != null) {
+            this.extractReactivePipeline.cleanUp();
+            this.extractReactivePipeline = null;
         }
         if (this.exposurePipeline != null) {
             this.exposurePipeline.cleanUp();

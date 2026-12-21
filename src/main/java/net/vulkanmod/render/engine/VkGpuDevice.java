@@ -509,6 +509,12 @@ public class VkGpuDevice implements GpuDevice {
             "rendertype_entity_shadow"
     );
 
+    private static final Set<String> MRT_PARTICLE_SEGMENTS = Set.of(
+            "particle",
+            "opaque_particle",
+            "translucent_particle"
+    );
+
     private static final Set<String> MRT_FULL_EMISSIVE_SEGMENTS = Set.of(
             "end_portal",
             "rendertype_end_portal",
@@ -694,6 +700,8 @@ public class VkGpuDevice implements GpuDevice {
         boolean hasLightMap = hasUncommented(fshSrc, IN_LIGHTMAP_COLOR_PATTERN);
         boolean isFullEmissive = hasAnySegment(pipePath, MRT_FULL_EMISSIVE_SEGMENTS)
                 || hasAnySegment(fragPath, MRT_FULL_EMISSIVE_SEGMENTS);
+        boolean isParticle = hasAnySegment(pipePath, MRT_PARTICLE_SEGMENTS)
+                || hasAnySegment(fragPath, MRT_PARTICLE_SEGMENTS);
         boolean forceOpaqueAlpha = renderPipeline.getBlendFunction().isEmpty();
 
         StringBuilder defines = new StringBuilder();
@@ -706,6 +714,9 @@ public class VkGpuDevice implements GpuDevice {
         }
         if (isFullEmissive) {
             defines.append("#define HYBRID_FULL_EMISSIVE 1\n");
+        }
+        if (isParticle) {
+            defines.append("#define HYBRID_IS_PARTICLE 1\n");
         }
         if (forceOpaqueAlpha) {
             defines.append("#define HYBRID_OPAQUE_ALPHA 1\n");
@@ -779,6 +790,9 @@ public class VkGpuDevice implements GpuDevice {
                     }
 
                     uint _matId = 1u;
+                #ifdef HYBRID_IS_PARTICLE
+                    _matId = 0u;
+                #endif
                     float _skyLight = 1.0;
                     vec3 _emit = vec3(0.0);
                     float _emitA = 0.0;

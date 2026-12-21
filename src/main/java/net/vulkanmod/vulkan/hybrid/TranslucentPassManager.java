@@ -6,6 +6,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
+import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.engine.VkGpuTexture;
@@ -13,6 +14,7 @@ import net.vulkanmod.render.shader.PipelineConfigs;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
@@ -63,6 +65,7 @@ public class TranslucentPassManager {
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
     private long translucentAtlasSampler = 0L;
+    private boolean warnedNoDualSrc = false;
 
     public static void registerUniforms() {
         Uniforms.vec4f_uniformMap.put("TranslucentSunDir4", () -> sunDir4Buffer);
@@ -90,6 +93,13 @@ public class TranslucentPassManager {
     }
 
     private void createPipeline() {
+        if (!DeviceManager.dualSrcBlendSupported) {
+            if (!this.warnedNoDualSrc) {
+                this.warnedNoDualSrc = true;
+                Initializer.LOGGER.warn("[TranslucentPassManager] dualSrcBlend not supported; skipping dual-source translucent pass");
+            }
+            return;
+        }
         PipelineConfig config = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "terrain_translucent")
                 .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "terrain_translucent")
@@ -166,6 +176,13 @@ public class TranslucentPassManager {
             double camX, double camY, double camZ,
             float timeSec
     ) {
+        if (!DeviceManager.dualSrcBlendSupported) {
+            if (!this.warnedNoDualSrc) {
+                this.warnedNoDualSrc = true;
+                Initializer.LOGGER.warn("[TranslucentPassManager] dualSrcBlend not supported; skipping dual-source translucent pass");
+            }
+            return;
+        }
         if (this.translucentPipeline == null || hdrColor == null || gbuffer == null) {
             return;
         }
@@ -194,8 +211,8 @@ public class TranslucentPassManager {
             // Transition sampled images before entering dynamic rendering (never inside vkCmdBeginRenderingKHR).
             transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum);
 
-            // Snapshot opaque HDR before forward translucent blending; sample gDepth directly
-            // in DEPTH_STENCIL_READ_ONLY_OPTIMAL alongside read-only depth testing.
+            // Single-pass dual-source blend (HDR rgb + reactive alpha in outHdrAdd.a).
+            // Snapshot opaque HDR once before rendering for water screen-space refraction.
             copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
 
             transitionDepthForReadOnlyTest(stack, cmd, gbuffer.getDepth());
@@ -204,24 +221,6 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
-                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
-            } finally {
-                try {
-                    vkCmdEndRenderingKHR(cmd);
-                } finally {
-                    renderer.setDynamicRenderingActive(prevDyn);
-                }
-            }
-
-            // Always run Pass 2 so stained glass beyond shadow range still renders and tints portals/water/gels.
-            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
-            transitionColorForAttachment(stack, cmd, hdrColor);
-
-            prevDyn = renderer.isDynamicRenderingActive();
-            beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
-            try {
-                updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 1.0f);
                 bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
@@ -253,6 +252,10 @@ public class TranslucentPassManager {
         } finally {
             atlasImg.setSampler(prevAtlasSampler);
             VRenderSystem.enableCull();
+            VRenderSystem.blendFuncSeparate(
+                    VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                    VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO
+            );
             GlStateManager._disableBlend();
             GlStateManager._depthMask(true);
             VkGlFramebuffer.resetBoundFramebuffer();
@@ -295,8 +298,10 @@ public class TranslucentPassManager {
             Matrix4f modelView, Matrix4f projection
     ) {
         GlStateManager._enableBlend();
-        VRenderSystem.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
-                GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        VRenderSystem.blendFuncSeparate(
+                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_COLOR,
+                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+        );
         VRenderSystem.disableCull();
         VRenderSystem.glDepthFun(GL11.GL_LEQUAL);
         GlStateManager._enableDepthTest();

@@ -42,6 +42,7 @@ public abstract class DeviceManager {
     private static Set<String> enabledExtensions;
     private static SurfaceProperties surfaceProperties;
     public static boolean fullScreenExclusiveControl = false;
+    public static boolean dualSrcBlendSupported = false;
 
     static GraphicsQueue graphicsQueue;
     static PresentQueue presentQueue;
@@ -189,6 +190,11 @@ public abstract class DeviceManager {
             deviceFeatures.features().samplerAnisotropy(device.availableFeatures.features().samplerAnisotropy());
             deviceFeatures.features().logicOp(device.availableFeatures.features().logicOp());
             deviceFeatures.features().independentBlend(device.availableFeatures.features().independentBlend());
+            dualSrcBlendSupported = false;
+            if (device.availableFeatures.features().dualSrcBlend()) {
+                deviceFeatures.features().dualSrcBlend(true);
+                dualSrcBlendSupported = true;
+            }
             // TODO: Disable indirect draw option if unsupported.
             deviceFeatures.features().multiDrawIndirect(device.isDrawIndirectSupported());
 
@@ -361,6 +367,12 @@ public abstract class DeviceManager {
                             device.deviceName, extendedFormats, float16
                     );
                     return false;
+                }
+                if (!supportedFeatures.dualSrcBlend()) {
+                    Initializer.LOGGER.warn(
+                            "GPU '{}' does not support dualSrcBlend; hybrid dual-source translucent pass will be skipped",
+                            device.deviceName
+                    );
                 }
             }
 

@@ -147,12 +147,17 @@ public class GraphicsPipeline extends Pipeline {
             multisampling.sampleShadingEnable(false);
             multisampling.rasterizationSamples(VK_SAMPLE_COUNT_1_BIT);
 
+            boolean blendEnabled = PipelineState.BlendState.enable(state.blendState_i);
+
             // ===> DEPTH TEST <===
 
             VkPipelineDepthStencilStateCreateInfo depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack);
             depthStencil.sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
             depthStencil.depthTestEnable(PipelineState.DepthState.depthTest(state.depthState_i));
-            depthStencil.depthWriteEnable(PipelineState.DepthState.depthMask(state.depthState_i));
+            // Blended MRT passes do not write gNormalMat/gMotion (writeExtraMrt=false), so also suppress
+            // depth writes to prevent stale normal/motion paired with foreground particle/overlay depth.
+            depthStencil.depthWriteEnable(PipelineState.DepthState.depthMask(state.depthState_i)
+                    && !(state.targetSignature == 1 && blendEnabled));
             depthStencil.depthCompareOp(PipelineState.DepthState.decodeDepthFun(state.depthState_i));
             depthStencil.depthBoundsTestEnable(false);
             depthStencil.minDepthBounds(0.0f); // Optional
@@ -190,7 +195,6 @@ public class GraphicsPipeline extends Pipeline {
                 VkPipelineColorBlendAttachmentState att0 = colorBlendAttachments.get(0);
                 att0.colorWriteMask(state.colorMask_i);
 
-                boolean blendEnabled = PipelineState.BlendState.enable(state.blendState_i);
                 if (blendEnabled) {
                     att0.blendEnable(true);
                     att0.srcColorBlendFactor(PipelineState.BlendState.getSrcRgbFactor(state.blendState_i));

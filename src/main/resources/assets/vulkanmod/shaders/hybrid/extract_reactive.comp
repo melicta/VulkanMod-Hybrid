@@ -1,0 +1,21 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0) uniform sampler2D inHdrColor;
+layout (binding = 1, r8) uniform writeonly image2D outReactiveMask;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = imageSize(outReactiveMask);
+    if (px.x >= dstSize.x || px.y >= dstSize.y) {
+        return;
+    }
+
+    ivec2 srcMax = max(textureSize(inHdrColor, 0) - ivec2(1), ivec2(0));
+    float a = texelFetch(inHdrColor, min(px, srcMax), 0).a;
+    if (isnan(a) || isinf(a)) {
+        a = 0.0;
+    }
+    imageStore(outReactiveMask, px, vec4(clamp(a, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

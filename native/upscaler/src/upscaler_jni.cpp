@@ -341,7 +341,10 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
         jfloat cameraNear,
         jfloat cameraFar,
         jfloat fovVerticalRad,
-        jboolean reset) {
+        jboolean reset,
+        jlong reactiveImageHandle,
+        jlong reactiveViewHandle,
+        jint reactiveFormat) {
     try {
         auto ctx = findContext(handle);
         if (!ctx) {
@@ -376,6 +379,9 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
         p.outImage = reinterpret_cast<VkImage>(static_cast<uintptr_t>(outImageHandle));
         p.outView = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(outViewHandle));
         p.outFormat = static_cast<VkFormat>(outFormat);
+        p.reactiveImage = reinterpret_cast<VkImage>(static_cast<uintptr_t>(reactiveImageHandle));
+        p.reactiveView = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(reactiveViewHandle));
+        p.reactiveFormat = static_cast<VkFormat>(reactiveFormat);
 
         if (p.commandBuffer == VK_NULL_HANDLE ||
             p.colorImage == VK_NULL_HANDLE || p.depthImage == VK_NULL_HANDLE ||

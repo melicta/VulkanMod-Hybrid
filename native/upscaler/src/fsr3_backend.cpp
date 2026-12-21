@@ -72,6 +72,7 @@ FfxApiSurfaceFormat toFfxFormat(VkFormat format) {
         case VK_FORMAT_D16_UNORM:
         case VK_FORMAT_D16_UNORM_S8_UINT: return FFX_API_SURFACE_FORMAT_R16_UNORM;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
+        case VK_FORMAT_R8_UNORM: return FFX_API_SURFACE_FORMAT_R8_UNORM;
         case VK_FORMAT_R8G8B8A8_UNORM: return FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
         case VK_FORMAT_R8G8B8A8_SRGB: return FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB;
         case VK_FORMAT_B8G8R8A8_UNORM: return FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM;
@@ -252,6 +253,12 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
                                       FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
     desc.output = makeResource(params.outImage, params.outFormat, params.displayWidth, params.displayHeight,
                                FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+    if (params.reactiveImage != VK_NULL_HANDLE && params.reactiveFormat != VK_FORMAT_UNDEFINED) {
+        desc.reactive = makeResource(params.reactiveImage, params.reactiveFormat,
+                                     params.renderWidth, params.renderHeight,
+                                     FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
+                                     FFX_API_RESOURCE_USAGE_READ_ONLY);
+    }
 
     desc.jitterOffset = {params.jitterX, params.jitterY};
     desc.motionVectorScale = {params.mvScaleX, params.mvScaleY};

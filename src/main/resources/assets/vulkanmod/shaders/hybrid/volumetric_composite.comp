@@ -341,5 +341,6 @@ void main() {
         (isnan(hdr.b) || isinf(hdr.b)) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
     );
 
-    imageStore(outHdrColor, px, vec4(hdr, 1.0));
+    // Alpha stores FSR3 reactive mask (0.0 for opaque pixels; translucent pass blends reactive weight into alpha).
+    imageStore(outHdrColor, px, vec4(hdr, 0.0));
 }
