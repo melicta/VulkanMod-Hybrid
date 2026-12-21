@@ -38,6 +38,7 @@ import net.vulkanmod.vulkan.shader.descriptor.UBO;
 import net.vulkanmod.vulkan.texture.ImageUtil;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
+import net.vulkanmod.vulkan.util.VUtil;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.opengl.*;
 import org.lwjgl.system.MemoryStack;
@@ -573,7 +574,12 @@ public class VkCommandEncoder implements CommandEncoder {
                     image.transitionImageLayout(stack, vkCommandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     ImageUtil.copyImageToBuffer(stack, vkCommandBuffer, buffer.getId(), image.getId(), mipLevel, width, height, xOffset, yOffset, dstOffset, width, height);
 
-                    image.transitionImageLayout(stack, vkCommandBuffer, prevLayout);
+                    if (prevLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        image.transitionImageLayout(stack, vkCommandBuffer, prevLayout);
+                    }
+
+                    long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
+                    vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
                 }
 
                 MemoryManager.getInstance().addFrameOp(runnable);
