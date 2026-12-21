@@ -126,12 +126,12 @@ public class Vulkan {
 
     public static void cleanUp() {
         vkDeviceWaitIdle(DeviceManager.vkDevice);
-        vkDestroyCommandPool(DeviceManager.vkDevice, commandPool, null);
-        vkDestroyFence(DeviceManager.vkDevice, immediateFence, null);
+        Renderer.getInstance().cleanUpResources();
 
         Pipeline.destroyPipelineCache();
 
-        Renderer.getInstance().cleanUpResources();
+        vkDestroyCommandPool(DeviceManager.vkDevice, commandPool, null);
+        vkDestroyFence(DeviceManager.vkDevice, immediateFence, null);
 
         freeStagingBuffers();
 

@@ -177,6 +177,10 @@ public abstract class PipelineManager {
             terrainGbufferPipeline.cleanUp();
             terrainGbufferPipeline = null;
         }
+        if (terrainGbufferSolidPipeline != null) {
+            terrainGbufferSolidPipeline.cleanUp();
+            terrainGbufferSolidPipeline = null;
+        }
         fastBlitPipeline.cleanUp();
         cloudsPipeline.cleanUp();
     }
