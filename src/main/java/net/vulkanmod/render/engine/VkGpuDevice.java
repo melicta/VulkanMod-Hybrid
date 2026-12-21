@@ -33,7 +33,6 @@ import net.vulkanmod.vulkan.shader.layout.Uniform;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
-import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VK10;
 import org.slf4j.Logger;
 
@@ -375,42 +374,49 @@ public class VkGpuDevice implements GpuDevice {
         vshSrc = GlslPreprocessor.injectDefines(vshSrc, shaderDefines);
         fshSrc = GlslPreprocessor.injectDefines(fshSrc, shaderDefines);
 
+        boolean hasUv2SkyLight = false;
         String mrtFshSrc = null;
         if (shouldWrapMrt(renderPipeline, fragmentShaderLocation, fshSrc)) {
-            mrtFshSrc = buildMrtFragmentShader(renderPipeline, fragmentShaderLocation, fshSrc);
+            boolean formatHasUv2 = renderPipeline.getVertexFormat().getElementAttributeNames().contains("UV2");
+            hasUv2SkyLight = formatHasUv2
+                    && hasUncommented(vshSrc, IN_UV2_PATTERN)
+                    && hasUncommented(vshSrc, VOID_MAIN_PATTERN);
+            mrtFshSrc = buildMrtFragmentShader(renderPipeline, fragmentShaderLocation, fshSrc, hasUv2SkyLight);
             fshSrc = injectHybridCamKeepAlive(fshSrc);
+            if (hasUv2SkyLight) {
+                vshSrc = injectHybridSkyLightOutput(vshSrc);
+            }
         }
 
+        SpirvCompiler.SPIRV vsCompiled = null;
+        SpirvCompiler.SPIRV fsCompiled = null;
+        SpirvCompiler.SPIRV mrtCompiled = null;
         try {
-            var vsCompiled = SpirvCompiler.compileShader(vertexShaderLocation.getPath(), vshSrc, SpirvCompiler.ShaderKind.VERTEX_SHADER);
-            ByteBuffer vsBytecodeCopy = null;
-            if (mrtFshSrc != null) {
-                ByteBuffer srcBuf = vsCompiled.bytecode().duplicate();
-                vsBytecodeCopy = MemoryUtil.memAlloc(srcBuf.remaining());
-                vsBytecodeCopy.put(srcBuf).flip();
-            }
+            vsCompiled = SpirvCompiler.compileShader(vertexShaderLocation.getPath(), vshSrc, SpirvCompiler.ShaderKind.VERTEX_SHADER);
             var vsSpirv = SpirvShader.createFromSpirv(vertexShaderLocation.getPath(), vsCompiled.bytecode());
 
-            var fsCompiled = SpirvCompiler.compileShader(fragmentShaderLocation.getPath(), fshSrc, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+            fsCompiled = SpirvCompiler.compileShader(fragmentShaderLocation.getPath(), fshSrc, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
             var fsSpirv = SpirvShader.createFromSpirv(fragmentShaderLocation.getPath(), fsCompiled.bytecode());
 
             SpirvPipeline spirvPipeline = new SpirvPipeline(vsSpirv, fsSpirv);
             spirvPipeline.updateLocations(renderPipeline.getVertexFormat().getElementAttributeNames());
 
+            if (mrtFshSrc != null) {
+                mrtCompiled = SpirvCompiler.compileShader(
+                        fragmentShaderLocation.getPath() + ".mrt", mrtFshSrc, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+                var mrtFsSpirv = SpirvShader.createFromSpirv(fragmentShaderLocation.getPath() + ".mrt", mrtCompiled.bytecode());
+                if (spirvPipeline.syncFragmentShader(mrtFsSpirv)) {
+                    builder.setMrtFragSpirv(mrtFsSpirv.spirv());
+                } else {
+                    LOGGER.warn("Skipping MRT fragment shader for pipeline {} due to descriptor binding mismatch",
+                            renderPipeline.getLocation());
+                }
+            }
+
             List<ImageDescriptor> samplers = spirvPipeline.getSamplerList();
             List<UBO> ubos = spirvPipeline.createUBOs();
             if (mrtFshSrc != null) {
                 patchHybridEntityCamUbo(ubos);
-                var mrtCompiled = SpirvCompiler.compileShader(
-                        fragmentShaderLocation.getPath() + ".mrt", mrtFshSrc, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
-                var vsMrtCopy = SpirvShader.createFromSpirv(vertexShaderLocation.getPath() + ".mrt", vsBytecodeCopy);
-                var mrtFsSpirv = SpirvShader.createFromSpirv(fragmentShaderLocation.getPath() + ".mrt", mrtCompiled.bytecode());
-                SpirvPipeline mrtPipeline = new SpirvPipeline(vsMrtCopy, mrtFsSpirv);
-                mrtPipeline.updateLocations(renderPipeline.getVertexFormat().getElementAttributeNames());
-                builder.setMrtFragSpirv(mrtFsSpirv.spirv());
-                if (vsBytecodeCopy != null) {
-                    MemoryUtil.memFree(vsBytecodeCopy);
-                }
             }
 
             builder.setShaderSpirv(SpirvCompiler.ShaderKind.VERTEX_SHADER, vsSpirv.spirv());
@@ -418,15 +424,24 @@ public class VkGpuDevice implements GpuDevice {
 
             builder.setUniforms(ubos, samplers);
 
+            try {
+                pipeline = builder.createGraphicsPipeline();
+            } catch (Exception e) {
+                e.printStackTrace();
+                throw new RuntimeException("Exception while compiling pipeline %s".formatted(renderPipeline));
+            }
         } catch (ShaderCompileException e) {
             throw new RuntimeException(e);
-        }
-
-        try {
-            pipeline = builder.createGraphicsPipeline();
-        } catch (Exception e) {
-            e.printStackTrace();
-            throw new RuntimeException("Exception while compiling pipeline %s".formatted(renderPipeline));
+        } finally {
+            if (mrtCompiled != null) {
+                mrtCompiled.free();
+            }
+            if (fsCompiled != null) {
+                fsCompiled.free();
+            }
+            if (vsCompiled != null) {
+                vsCompiled.free();
+            }
         }
 
         EGlProgram eGlProgram = new EGlProgram(1, configName);
@@ -436,8 +451,74 @@ public class VkGpuDevice implements GpuDevice {
         extPipeline.setPipeline(pipeline);
     }
 
+    private static final java.util.regex.Pattern VERSION_LINE_PATTERN =
+            java.util.regex.Pattern.compile("^\\s*#version\\s+(\\d+)([^\\r\\n]*)", java.util.regex.Pattern.MULTILINE);
     private static final java.util.regex.Pattern VOID_MAIN_PATTERN =
             java.util.regex.Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*\\)\\s*\\{");
+    private static final java.util.regex.Pattern OUT_FRAG_COLOR_PATTERN =
+            java.util.regex.Pattern.compile("\\bout\\s+vec4\\s+fragColor\\s*;");
+    private static final java.util.regex.Pattern IN_LIGHTMAP_COLOR_PATTERN =
+            java.util.regex.Pattern.compile("\\bin\\s+vec4\\s+lightMapColor\\s*;");
+    private static final java.util.regex.Pattern MUL_LIGHTMAP_PATTERN =
+            java.util.regex.Pattern.compile("\\bcolor\\s*\\*=\\s*lightMapColor\\s*;");
+    private static final java.util.regex.Pattern IN_UV2_PATTERN =
+            java.util.regex.Pattern.compile("\\bin\\s+ivec2\\s+UV2\\s*;");
+
+    private static final Set<String> MRT_EXCLUDED_SEGMENTS = Set.of(
+            "gui",
+            "gui_invert",
+            "gui_nausea_overlay",
+            "gui_opaque_textured_background",
+            "gui_text",
+            "gui_text_highlight",
+            "gui_text_intensity",
+            "gui_textured",
+            "gui_textured_premultiplied_alpha",
+            "animate_sprite",
+            "animate_sprite_blit",
+            "animate_sprite_interpolate",
+            "blit_screen",
+            "tracy_blit",
+            "entity_outline_blit",
+            "lightmap",
+            "panorama",
+            "sky",
+            "end_sky",
+            "stars",
+            "celestial",
+            "sunrise_sunset",
+            "sunrise",
+            "sunset",
+            "sun",
+            "moon",
+            "clouds",
+            "flat_clouds",
+            "rendertype_clouds",
+            "water_mask",
+            "rendertype_water_mask",
+            "outline_cull",
+            "outline_no_cull",
+            "secondary_block_outline",
+            "rendertype_outline",
+            "world_border",
+            "rendertype_world_border"
+    );
+
+    private static final Set<String> MRT_ENTITY_SHADOW_SEGMENTS = Set.of(
+            "entity_shadow",
+            "rendertype_entity_shadow"
+    );
+
+    private static final Set<String> MRT_FULL_EMISSIVE_SEGMENTS = Set.of(
+            "end_portal",
+            "rendertype_end_portal",
+            "end_gateway",
+            "beacon_beam_opaque",
+            "beacon_beam_translucent",
+            "rendertype_beacon_beam",
+            "lightning",
+            "rendertype_lightning"
+    );
 
     private static final String HYBRID_ENTITY_CAM_UBO = """
             layout(std140) uniform HybridEntityCam {
@@ -449,51 +530,152 @@ public class VkGpuDevice implements GpuDevice {
             };
             """;
 
+    private static boolean hasAnySegment(String path, Set<String> segments) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        for (String seg : lower.split("/")) {
+            if (!seg.isEmpty() && segments.contains(seg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean[] computeCommentMask(String src) {
+        int len = src.length();
+        boolean[] masked = new boolean[len];
+        boolean inLine = false;
+        boolean inBlock = false;
+        for (int i = 0; i < len; i++) {
+            char c = src.charAt(i);
+            char next = (i + 1 < len) ? src.charAt(i + 1) : '\0';
+            if (inLine) {
+                masked[i] = true;
+                if (c == '\n') {
+                    inLine = false;
+                }
+            } else if (inBlock) {
+                masked[i] = true;
+                if (c == '*' && next == '/') {
+                    masked[i + 1] = true;
+                    i++;
+                    inBlock = false;
+                }
+            } else if (c == '/' && next == '/') {
+                masked[i] = true;
+                masked[i + 1] = true;
+                i++;
+                inLine = true;
+            } else if (c == '/' && next == '*') {
+                masked[i] = true;
+                masked[i + 1] = true;
+                i++;
+                inBlock = true;
+            }
+        }
+        return masked;
+    }
+
+    private static int[] findUncommented(String src, java.util.regex.Pattern pattern) {
+        boolean[] masked = computeCommentMask(src);
+        var m = pattern.matcher(src);
+        while (m.find()) {
+            if (!masked[m.start()]) {
+                return new int[]{m.start(), m.end()};
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasUncommented(String src, java.util.regex.Pattern pattern) {
+        return findUncommented(src, pattern) != null;
+    }
+
+    private static String replaceUncommentedAll(String src, java.util.regex.Pattern pattern, String replacement) {
+        boolean[] masked = computeCommentMask(src);
+        var m = pattern.matcher(src);
+        StringBuilder out = null;
+        int lastEnd = 0;
+        while (m.find()) {
+            if (masked[m.start()]) {
+                continue;
+            }
+            if (out == null) {
+                out = new StringBuilder(src.length() + replacement.length());
+            }
+            out.append(src, lastEnd, m.start()).append(replacement);
+            lastEnd = m.end();
+        }
+        if (out == null) {
+            return src;
+        }
+        return out.append(src, lastEnd, src.length()).toString();
+    }
+
     private static boolean shouldWrapMrt(RenderPipeline renderPipeline, Identifier fragId, String fshSrc) {
-        if (!HybridConfig.ENABLED || !fshSrc.contains("out vec4 fragColor;") || !VOID_MAIN_PATTERN.matcher(fshSrc).find()) {
+        if (!HybridConfig.ENABLED
+                || !hasUncommented(fshSrc, OUT_FRAG_COLOR_PATTERN)
+                || !hasUncommented(fshSrc, VOID_MAIN_PATTERN)) {
             return false;
         }
-        String p = (renderPipeline.getLocation().getPath() + "/" + fragId.getPath()).toLowerCase(Locale.ROOT);
-        return !(p.contains("gui")
-                || p.contains("blit")
-                || p.contains("animate_sprite")
-                || p.contains("lightmap")
-                || p.contains("panorama")
-                || p.contains("sky")
-                || p.contains("stars")
-                || p.contains("cloud")
-                || p.contains("water_mask")
-                || p.contains("outline")
-                || p.contains("world_border")
-                || p.contains("sunrise")
-                || p.contains("sunset")
-                || p.contains("moon")
-                || p.contains("sun"));
+        return !hasAnySegment(renderPipeline.getLocation().getPath(), MRT_EXCLUDED_SEGMENTS)
+                && !hasAnySegment(fragId.getPath(), MRT_EXCLUDED_SEGMENTS);
     }
 
     private static String insertAfterVersion(String src, String insertion, boolean bumpTo450) {
-        int vIdx = src.indexOf("#version");
-        if (vIdx < 0) {
+        var m = VERSION_LINE_PATTERN.matcher(src);
+        if (!m.find()) {
             return insertion + "\n" + src;
         }
-        int lineEnd = src.indexOf('\n', vIdx);
-        if (lineEnd < 0) {
-            return src + "\n" + insertion;
+        int lineEnd = m.end();
+        if (lineEnd < src.length() && src.charAt(lineEnd) == '\r') {
+            lineEnd++;
         }
-        String versionLine = src.substring(0, lineEnd + 1);
+        if (lineEnd < src.length() && src.charAt(lineEnd) == '\n') {
+            lineEnd++;
+        }
+        String versionLine = src.substring(0, lineEnd);
         if (bumpTo450) {
-            versionLine = versionLine.replace("#version 330", "#version 450");
+            int ver = Integer.parseInt(m.group(1));
+            if (ver < 450) {
+                String trailing = m.group(2);
+                int commentIdx = trailing.indexOf("//");
+                String suffix = commentIdx >= 0 ? " " + trailing.substring(commentIdx) : "";
+                versionLine = src.substring(0, m.start()) + "#version 450" + suffix + "\n";
+            }
         }
-        return versionLine + insertion + src.substring(lineEnd + 1);
+        return versionLine + insertion + src.substring(lineEnd);
+    }
+
+    private static String injectHybridSkyLightOutput(String vshSrc) {
+        if (vshSrc.contains("_hybridSkyLight")) {
+            return vshSrc;
+        }
+        String withOut = insertAfterVersion(vshSrc, "out float _hybridSkyLight;\n", false);
+        int[] mainSpan = findUncommented(withOut, VOID_MAIN_PATTERN);
+        if (mainSpan == null) {
+            return vshSrc;
+        }
+        String renamed = withOut.substring(0, mainSpan[0])
+                + "void _hybrid_orig_vs_main() {"
+                + withOut.substring(mainSpan[1]);
+        return renamed + """
+
+                void main() {
+                    _hybridSkyLight = clamp(float(UV2.y) * (1.0 / 240.0), 0.0, 1.0);
+                    _hybrid_orig_vs_main();
+                }
+                """;
     }
 
     private static String injectHybridCamKeepAlive(String fshSrc) {
         String withUbo = insertAfterVersion(fshSrc, HYBRID_ENTITY_CAM_UBO, false);
-        var m = VOID_MAIN_PATTERN.matcher(withUbo);
-        if (!m.find()) {
+        int[] mainSpan = findUncommented(withUbo, VOID_MAIN_PATTERN);
+        if (mainSpan == null) {
             return fshSrc;
         }
-        String renamed = withUbo.substring(0, m.start()) + "void _orig_main() {" + withUbo.substring(m.end());
+        String renamed = withUbo.substring(0, mainSpan[0])
+                + "void _orig_main() {"
+                + withUbo.substring(mainSpan[1]);
         return renamed + """
 
                 void main() {
@@ -503,14 +685,22 @@ public class VkGpuDevice implements GpuDevice {
                 """;
     }
 
-    private static String buildMrtFragmentShader(RenderPipeline renderPipeline, Identifier fragId, String fshSrc) {
-        String path = (renderPipeline.getLocation().getPath() + "/" + fragId.getPath()).toLowerCase(Locale.ROOT);
-        boolean isEntityShadow = path.contains("entity_shadow");
-        boolean hasLightMap = fshSrc.contains("in vec4 lightMapColor;");
-        boolean isFullEmissive = path.contains("end_portal") || path.contains("beacon_beam") || path.contains("lightning");
+    private static String buildMrtFragmentShader(
+            RenderPipeline renderPipeline, Identifier fragId, String fshSrc, boolean hasUv2SkyLight) {
+        String pipePath = renderPipeline.getLocation().getPath();
+        String fragPath = fragId.getPath();
+        boolean isEntityShadow = hasAnySegment(pipePath, MRT_ENTITY_SHADOW_SEGMENTS)
+                || hasAnySegment(fragPath, MRT_ENTITY_SHADOW_SEGMENTS);
+        boolean hasLightMap = hasUncommented(fshSrc, IN_LIGHTMAP_COLOR_PATTERN);
+        boolean isFullEmissive = hasAnySegment(pipePath, MRT_FULL_EMISSIVE_SEGMENTS)
+                || hasAnySegment(fragPath, MRT_FULL_EMISSIVE_SEGMENTS);
         boolean forceOpaqueAlpha = renderPipeline.getBlendFunction().isEmpty();
 
         StringBuilder defines = new StringBuilder();
+        if (hasUv2SkyLight) {
+            defines.append("#define HYBRID_HAS_UV2_SKYLIGHT 1\n");
+            defines.append("in float _hybridSkyLight;\n");
+        }
         if (hasLightMap) {
             defines.append("#define HYBRID_HAS_LIGHTMAP 1\n");
         }
@@ -525,25 +715,37 @@ public class VkGpuDevice implements GpuDevice {
         }
 
         String src = insertAfterVersion(fshSrc, HYBRID_ENTITY_CAM_UBO + defines, true);
-        src = src.replace("out vec4 fragColor;", """
-                vec4 fragColor;
-                layout(location = 0) out vec4 _mrtAlbedo;
-                layout(location = 1) out vec4 _mrtNormalMat;
-                layout(location = 2) out vec2 _mrtMotion;
-                layout(location = 3) out vec4 _mrtEmissive;
-                """);
-        src = src.replace("color *= lightMapColor;", "/* hybrid: unlit */");
+        int[] fragOutSpan = findUncommented(src, OUT_FRAG_COLOR_PATTERN);
+        if (fragOutSpan != null) {
+            src = src.substring(0, fragOutSpan[0]) + """
+                    vec4 fragColor;
+                    layout(location = 0) out vec4 _mrtAlbedo;
+                    layout(location = 1) out vec4 _mrtNormalMat;
+                    layout(location = 2) out vec2 _mrtMotion;
+                    layout(location = 3) out vec4 _mrtEmissive;
+                    """ + src.substring(fragOutSpan[1]);
+        }
+        src = replaceUncommentedAll(src, MUL_LIGHTMAP_PATTERN, "/* hybrid: unlit */");
 
-        var m = VOID_MAIN_PATTERN.matcher(src);
-        if (!m.find()) {
+        int[] mainSpan = findUncommented(src, VOID_MAIN_PATTERN);
+        if (mainSpan == null) {
             return src;
         }
         String fogMacro = "#define apply_fog(inC, sd, cd, es, ee, rs, re, fc) ((fc.a < -10.0) ? vec4(sd + cd + es + ee + rs + re) : (inC))\n";
-        src = src.substring(0, m.start()) + fogMacro + "void _orig_main() {" + src.substring(m.end());
+        src = src.substring(0, mainSpan[0]) + fogMacro + "void _orig_main() {" + src.substring(mainSpan[1]);
 
         return src + """
 
                 void main() {
+                #ifndef HYBRID_DISCARD_SHADOW
+                    vec2 _uv = gl_FragCoord.xy / max(HybridRenderSize4.xy, vec2(1.0));
+                    vec4 _clip = vec4(_uv.x * 2.0 - 1.0, 1.0 - _uv.y * 2.0, gl_FragCoord.z, 1.0);
+                    vec4 _worldH = InvCurrMVP * _clip;
+                    float _wSafe = abs(_worldH.w) > 1e-6 ? _worldH.w : 1e-6;
+                    vec3 _camRel = _worldH.xyz / _wSafe;
+                    vec3 _dpdx = dFdx(_camRel);
+                    vec3 _dpdy = dFdy(_camRel);
+                #endif
                     fragColor = vec4(0.0);
                     _orig_main();
                 #ifdef HYBRID_DISCARD_SHADOW
@@ -555,32 +757,35 @@ public class VkGpuDevice implements GpuDevice {
                     }
                     discard;
                 #else
-                    vec2 _uv = gl_FragCoord.xy / max(HybridRenderSize4.xy, vec2(1.0));
-                    vec4 _clip = vec4(_uv.x * 2.0 - 1.0, 1.0 - _uv.y * 2.0, gl_FragCoord.z, 1.0);
-                    vec4 _worldH = InvCurrMVP * _clip;
-                    float _wSafe = abs(_worldH.w) > 1e-6 ? _worldH.w : 1e-6;
-                    vec3 _camRel = _worldH.xyz / _wSafe;
-
-                    vec3 _dpdx = dFdx(_camRel);
-                    vec3 _dpdy = dFdy(_camRel);
                     vec3 _N = cross(_dpdx, _dpdy);
                     float _nLen = length(_N);
                     _N = _nLen > 1e-10 ? (_N / _nLen) : vec3(0.0, 1.0, 0.0);
-                    vec3 _V = normalize(-_camRel);
-                    if (dot(_N, _V) < 0.0) {
-                        _N = -_N;
+                    float _camLen = length(_camRel);
+                    if (_camLen > 1e-6) {
+                        vec3 _V = -_camRel / _camLen;
+                        if (dot(_N, _V) < 0.0) {
+                            _N = -_N;
+                        }
                     }
 
                     vec4 _prevClip = PrevUnjitteredVP * vec4(_camRel + HybridCamDelta4.xyz, 1.0);
                     vec2 _currUV = _uv + HybridRenderSize4.zw;
-                    vec2 _prevUV = vec2(_prevClip.x, -_prevClip.y) / max(abs(_prevClip.w), 1e-6) * 0.5 + 0.5;
+                    vec2 _motion;
+                    if (_prevClip.w > 1e-5) {
+                        vec2 _prevUV = vec2(_prevClip.x, -_prevClip.y) / _prevClip.w * 0.5 + 0.5;
+                        _motion = clamp(_currUV - _prevUV, vec2(-16.0), vec2(16.0));
+                    } else {
+                        _motion = vec2(2.0, 2.0);
+                    }
 
                     uint _matId = 1u;
                     float _skyLight = 1.0;
                     vec3 _emit = vec3(0.0);
                     float _emitA = 0.0;
 
-                #ifdef HYBRID_HAS_LIGHTMAP
+                #ifdef HYBRID_HAS_UV2_SKYLIGHT
+                    _skyLight = clamp(_hybridSkyLight, 0.0, 1.0);
+                #elif defined(HYBRID_HAS_LIGHTMAP)
                     _skyLight = clamp((lightMapColor.b - 0.05) / 0.90, 0.0, 1.0);
                 #endif
 
@@ -604,7 +809,7 @@ public class VkGpuDevice implements GpuDevice {
 
                     _mrtAlbedo = vec4(fragColor.rgb, _outAlpha);
                     _mrtNormalMat = vec4(_N, float(_matId) + floor(_skyLight * 15.0 + 0.5) * (1.0 / 16.0));
-                    _mrtMotion = _currUV - _prevUV;
+                    _mrtMotion = _motion;
                     _mrtEmissive = vec4(_emit, _emitA);
                 #endif
                 }

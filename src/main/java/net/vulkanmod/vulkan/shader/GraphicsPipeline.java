@@ -190,7 +190,8 @@ public class GraphicsPipeline extends Pipeline {
                 VkPipelineColorBlendAttachmentState att0 = colorBlendAttachments.get(0);
                 att0.colorWriteMask(state.colorMask_i);
 
-                if (PipelineState.BlendState.enable(state.blendState_i)) {
+                boolean blendEnabled = PipelineState.BlendState.enable(state.blendState_i);
+                if (blendEnabled) {
                     att0.blendEnable(true);
                     att0.srcColorBlendFactor(PipelineState.BlendState.getSrcRgbFactor(state.blendState_i));
                     att0.dstColorBlendFactor(PipelineState.BlendState.getDstRgbFactor(state.blendState_i));
@@ -203,7 +204,8 @@ public class GraphicsPipeline extends Pipeline {
                 }
 
                 boolean writeExtraMrt = (explicitMrt || (state.targetSignature == 1 && this.mrtFragShaderModule != 0))
-                        && state.colorMask_i != 0;
+                        && state.colorMask_i != 0
+                        && !blendEnabled;
                 for (int i = 1; i < colorFormats.length; i++) {
                     VkPipelineColorBlendAttachmentState att = colorBlendAttachments.get(i);
                     att.blendEnable(false);

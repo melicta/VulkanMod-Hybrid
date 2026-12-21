@@ -15,14 +15,19 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(GameRenderer.class)
 public abstract class GameRendererMixin {
 
-    @Inject(method = "getDepthFar", at = @At("HEAD"), cancellable = true)
-    public void getInfiniteDepthFar(CallbackInfoReturnable<Float> cir) {
-        cir.setReturnValue(Float.POSITIVE_INFINITY);
+    @Redirect(
+            method = "getProjectionMatrix",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/GameRenderer;getDepthFar()F"
+            )
+    )
+    private float getInfiniteDepthFarForProjection(GameRenderer instance) {
+        return Float.POSITIVE_INFINITY;
     }
 
     @Inject(method = "renderLevel", at = @At("HEAD"))

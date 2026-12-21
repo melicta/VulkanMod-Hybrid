@@ -158,20 +158,69 @@ public class SpirvPipeline {
         }
 
         List<String> remainingInputs = new ArrayList<>(vertexOutputNames);
-        int inputLocation = 0;
 
-        for (String variableName : vertexOutputNames) {
+        for (int i = 0; i < vertexOutputNames.size(); i++) {
+            String variableName = vertexOutputNames.get(i);
             SpirvShader.SpvVariable inputVariable = fragShader.getInputVariable(variableName);
             if (inputVariable != null) {
-                inputVariable.setLocation(inputLocation);
+                inputVariable.setLocation(i);
                 remainingInputs.remove(variableName);
-                inputLocation++;
             }
         }
 
         if (!remainingInputs.isEmpty()) {
             Initializer.LOGGER.error("Shader expects inputs which are not being provided: {}", remainingInputs);
         }
+    }
+
+    /**
+     * Remaps a companion fragment shader (such as an MRT variant) onto this pipeline's
+     * already-compacted descriptor bindings and vertex output locations.
+     *
+     * @return {@code true} if all bindings in {@code otherFragShader} exist in this pipeline
+     */
+    public boolean syncFragmentShader(SpirvShader otherFragShader) {
+        List<String> missingBindings = new ArrayList<>();
+
+        for (var ub : otherFragShader.uniformBuffers()) {
+            var binding = bindingMap.get(ub.name());
+            if (binding != null) {
+                ub.setBinding(binding.binding());
+                binding.addStage(VK11.VK_SHADER_STAGE_FRAGMENT_BIT);
+            } else {
+                missingBindings.add("UBO:" + ub.name());
+            }
+        }
+
+        for (var sampler : otherFragShader.samplers()) {
+            var binding = bindingMap.get(sampler.name());
+            if (binding != null) {
+                sampler.setBinding(binding.binding());
+                binding.addStage(VK11.VK_SHADER_STAGE_FRAGMENT_BIT);
+            } else {
+                missingBindings.add("Sampler:" + sampler.name());
+            }
+        }
+
+        if (!missingBindings.isEmpty()) {
+            Initializer.LOGGER.warn("Companion fragment shader {} has bindings absent from primary pipeline: {}",
+                    otherFragShader.name(), missingBindings);
+            return false;
+        }
+
+        for (int i = 0; i < vertexShader.outputs().size(); i++) {
+            String variableName = vertexShader.outputs().get(i).name();
+            SpirvShader.SpvVariable inputVariable = otherFragShader.getInputVariable(variableName);
+            if (inputVariable != null) {
+                inputVariable.setLocation(i);
+            }
+        }
+
+        return true;
+    }
+
+    public Map<String, DescriptorBinding> getBindingMap() {
+        return Collections.unmodifiableMap(this.bindingMap);
     }
 
     public List<ImageDescriptor> getSamplerList() {
