@@ -82,7 +82,7 @@ vec3 bounceReflectance(vec3 albedo) {
     return clamp(neutralTint * 0.96 + vec3(0.025), vec3(0.04), vec3(0.78));
 }
 
-bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT, out vec3 hitN) {
+bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, vec3 fallbackNormal, out float hitT, out vec3 hitN) {
     vec3 bmin = vec3(vCoord) + vec3(
         float(occ & 0xFu),
         float((occ >> 4u) & 0xFu),
@@ -105,7 +105,7 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
     }
     hitT = max(tEnter, 0.0);
     if (tEnter <= 0.0) {
-        hitN = vec3(0.0, 1.0, 0.0);
+        hitN = fallbackNormal;
     } else if (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) {
         hitN = vec3(invDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
     } else if (tSmall.y >= tSmall.z) {
@@ -118,8 +118,21 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
 
 vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
     ivec3 c = clamp(ivec3(floor(sampleWin)), ivec3(0), ivec3(127));
+    if (any(notEqual(params.originSecDelta.xyz, ivec3(0)))) {
+        ivec3 oldWin = c + params.originSecDelta.xyz * 16;
+        if (any(lessThan(oldWin, ivec3(0))) || any(greaterThanEqual(oldWin, ivec3(128)))) {
+            return vec3(0.0);
+        }
+    }
     vec4 ircVal = imageLoad(ioIrc, (c + originMod) & 127);
-    return (ircVal.a > 0.5) ? ircVal.rgb : vec3(0.0);
+    if (ircVal.a <= 0.5) {
+        return vec3(0.0);
+    }
+    return vec3(
+        isnan(ircVal.r) || isinf(ircVal.r) ? 0.0 : clamp(ircVal.r, 0.0, 16.0),
+        isnan(ircVal.g) || isinf(ircVal.g) ? 0.0 : clamp(ircVal.g, 0.0, 16.0),
+        isnan(ircVal.b) || isinf(ircVal.b) ? 0.0 : clamp(ircVal.b, 0.0, 16.0)
+    );
 }
 
 vec3 safeInvDir(vec3 d) {
@@ -150,9 +163,9 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
-    for (int iter = 0; iter < 10; ++iter) {
+    for (int iter = 0; iter < 16; ++iter) {
         if (t >= targetDist) {
-            break;
+            return transmittance;
         }
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
             break;
@@ -171,6 +184,9 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
             float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
             p += rayDir * dt;
             t += dt;
+            if (t >= targetDist) {
+                return transmittance;
+            }
             continue;
         }
         if (vCoord != startVoxel) {
@@ -192,7 +208,7 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
                 } else if (vtype == 5u) {
                     float subT;
                     vec3 subN;
-                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN) && (t + subT < targetDist)) {
+                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, -rayDir, subT, subN) && (t + subT < targetDist)) {
                         return vec3(0.0);
                     }
                 } else if (vtype != 3u && vtype != 6u) {
@@ -204,8 +220,11 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
         float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
         p += rayDir * dt;
         t += dt;
+        if (t >= targetDist) {
+            return transmittance;
+        }
     }
-    return transmittance;
+    return vec3(0.0);
 }
 
 vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint rng) {
@@ -259,7 +278,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float window = clamp(1.0 - r4, 0.0, 1.0);
         window *= window;
-        float atten = window / max(dist2, 0.5);
+        float atten = window / (dist2 + 0.65);
         vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.75 * ndotl * atten);
         float w = max(dot(contrib, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         wSum += w;
@@ -272,9 +291,10 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     if (selW <= 0.0 || wSum <= 0.02) {
         return vec3(0.0);
     }
+    float energyScale = min(float(count), 15.0) / float(checks);
     ivec3 startVoxel = ivec3(floor(winPos - hitNormal * 0.02));
     vec3 vis = traceWinVisibility(winPos + hitNormal * 0.08, startVoxel, selPosWin);
-    return selRad * ((wSum / selW) * vis);
+    return selRad * ((wSum / selW) * energyScale * vis);
 }
 
 vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
@@ -332,7 +352,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                 if (vType == 5u || vType == 6u) {
                     float subT;
                     vec3 subN;
-                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN);
+                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
                     if (subHit) {
                         hitP = p + rayDir * subT;
                         surfN = subN;
@@ -485,9 +505,19 @@ void main() {
     uint rng = hashUint(uint(vCoord.x) * 73856093u ^ uint(vCoord.y) * 19349663u ^ uint(vCoord.z) * 83492791u ^ uint(frameCounter) * 2654435761u);
     vec3 startWin = vec3(vCoord) + 0.5;
 
-    vec3 rad = min(traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng), vec3(16.0));
+    vec3 rad = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng);
 
     float alpha = needsInit ? 1.0 : 0.06;
-    vec3 blended = mix(prevVal.rgb, rad, alpha);
+    vec3 prevSafe = vec3(
+        isnan(prevVal.r) || isinf(prevVal.r) ? 0.0 : clamp(prevVal.r, 0.0, 16.0),
+        isnan(prevVal.g) || isinf(prevVal.g) ? 0.0 : clamp(prevVal.g, 0.0, 16.0),
+        isnan(prevVal.b) || isinf(prevVal.b) ? 0.0 : clamp(prevVal.b, 0.0, 16.0)
+    );
+    vec3 radSafe = vec3(
+        isnan(rad.r) || isinf(rad.r) ? 0.0 : clamp(rad.r, 0.0, 16.0),
+        isnan(rad.g) || isinf(rad.g) ? 0.0 : clamp(rad.g, 0.0, 16.0),
+        isnan(rad.b) || isinf(rad.b) ? 0.0 : clamp(rad.b, 0.0, 16.0)
+    );
+    vec3 blended = mix(prevSafe, radSafe, alpha);
     imageStore(ioIrc, texCoord, vec4(blended, 1.0));
 }

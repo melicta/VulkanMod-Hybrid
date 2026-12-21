@@ -64,6 +64,7 @@ public class GiManager {
     private ImageDescriptor gAlbedoDesc;
     private ImageDescriptor gEmissiveDesc;
     private ImageDescriptor gDirectDesc;
+    private ImageDescriptor gBlockDirectDesc;
     private ImageDescriptor gShadowDesc;
     private ImageDescriptor gVoxelOccDesc;
     private ImageDescriptor gVoxelAlbedoDesc;
@@ -172,6 +173,7 @@ public class GiManager {
         this.gAlbedoDesc = new ImageDescriptor(5, "sampler2D", "gAlbedo", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gEmissiveDesc = new ImageDescriptor(6, "sampler2D", "gEmissive", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gDirectDesc = new ImageDescriptor(7, "sampler2D", "directIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.gBlockDirectDesc = new ImageDescriptor(14, "sampler2D", "blockIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gShadowDesc = new ImageDescriptor(8, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gVoxelOccDesc = new ImageDescriptor(9, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gVoxelAlbedoDesc = new ImageDescriptor(10, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -189,6 +191,7 @@ public class GiManager {
                 .addImageDescriptor(this.gAlbedoDesc)
                 .addImageDescriptor(this.gEmissiveDesc)
                 .addImageDescriptor(this.gDirectDesc)
+                .addImageDescriptor(this.gBlockDirectDesc)
                 .addImageDescriptor(this.gShadowDesc)
                 .addImageDescriptor(this.gVoxelOccDesc)
                 .addImageDescriptor(this.gVoxelAlbedoDesc)
@@ -237,6 +240,7 @@ public class GiManager {
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
             VulkanImage directIrradiance,
+            VulkanImage blockIrradiance,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
             double camX, double camY, double camZ,
@@ -292,6 +296,7 @@ public class GiManager {
             this.gAlbedoDesc.setImage(gbuffer.getAlbedo());
             this.gEmissiveDesc.setImage(gbuffer.getEmissive());
             this.gDirectDesc.setImage(directIrradiance);
+            this.gBlockDirectDesc.setImage(blockIrradiance);
             this.gShadowDesc.setImage(shadowMap.getDepthImage());
             this.gVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.gVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());

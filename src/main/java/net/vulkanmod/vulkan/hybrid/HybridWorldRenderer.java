@@ -498,6 +498,7 @@ public class HybridWorldRenderer {
                     this.voxelWorldManager,
                     this.lightGridManager,
                     this.directLightManager.getSunIrradiance(),
+                    this.directLightManager.getBlockIrradiance(),
                     this.invCurrMVP,
                     this.currJitteredVP,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,

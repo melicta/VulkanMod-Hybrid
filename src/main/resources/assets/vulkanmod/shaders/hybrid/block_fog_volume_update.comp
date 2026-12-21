@@ -83,7 +83,7 @@ const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
 const float EMA_ALPHA = 0.25;
 const float MAX_CELL_LUMINANCE = 6.0;
 const int MAX_CANDIDATES = 4;
-const int MAX_VIS_STEPS = 32;
+const int MAX_VIS_STEPS = 48;
 // A cell is refreshed every 16 frames; allow some slack before treating history as stale.
 const int MAX_HISTORY_AGE = 26;
 
@@ -182,7 +182,7 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
 
     for (int iter = 0; iter < MAX_VIS_STEPS; ++iter) {
         if (t >= targetDist) {
-            break;
+            return transmittance;
         }
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
             break;
@@ -204,6 +204,9 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
             float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
             p += rayDir * dt;
             t += dt;
+            if (t >= targetDist) {
+                return transmittance;
+            }
             continue;
         }
 
@@ -237,9 +240,12 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
         float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
         p += rayDir * dt;
         t += dt;
+        if (t >= targetDist) {
+            return transmittance;
+        }
     }
 
-    return transmittance;
+    return vec3(0.0);
 }
 
 // Deterministic top-4 emitter selection by contribution score (no stochastic picks).

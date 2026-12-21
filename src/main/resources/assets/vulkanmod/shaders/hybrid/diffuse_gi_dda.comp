@@ -42,6 +42,7 @@ layout (binding = 11) uniform usampler3D voxelSupermask;
 layout (binding = 12) uniform sampler3D inIrc;
 
 layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outGiDiffuseHalf;
+layout (binding = 14) uniform sampler2D blockIrradiance;
 
 const float SST_STEPS[6] = float[](0.12, 0.26, 0.46, 0.72, 1.05, 1.45);
 
@@ -105,7 +106,7 @@ vec3 bounceReflectance(vec3 albedo) {
     return clamp(neutralTint * 0.96 + vec3(0.025), vec3(0.04), vec3(0.78));
 }
 
-bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT, out vec3 hitN) {
+bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, vec3 fallbackNormal, out float hitT, out vec3 hitN) {
     vec3 bmin = vec3(vCoord) + vec3(
         float(occ & 0xFu),
         float((occ >> 4u) & 0xFu),
@@ -128,7 +129,7 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out floa
     }
     hitT = max(tEnter, 0.0);
     if (tEnter <= 0.0) {
-        hitN = vec3(0.0, 1.0, 0.0);
+        hitN = fallbackNormal;
     } else if (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) {
         hitN = vec3(invDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
     } else if (tSmall.y >= tSmall.z) {
@@ -159,7 +160,7 @@ vec3 safeInvDir(vec3 d) {
 vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
     vec3 delta = lightPosWin - startWin;
     float totalDist = length(delta);
-    if (totalDist <= 1.15) {
+    if (totalDist <= 0.35) {
         return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
@@ -176,9 +177,9 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
 
     float t = 0.0;
     vec3 transmittance = vec3(1.0);
-    for (int iter = 0; iter < 8; ++iter) {
+    for (int iter = 0; iter < 16; ++iter) {
         if (t >= targetDist) {
-            break;
+            return transmittance;
         }
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
             break;
@@ -197,6 +198,9 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
             float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
             p += rayDir * dt;
             t += dt;
+            if (t >= targetDist) {
+                return transmittance;
+            }
             continue;
         }
         if (vCoord != startVoxel) {
@@ -218,7 +222,7 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
                 } else if (vtype == 5u) {
                     float subT;
                     vec3 subN;
-                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN) && (t + subT < targetDist)) {
+                    if (intersectSubVoxelAabb(p, invDir, vCoord, occ, -rayDir, subT, subN) && (t + subT < targetDist)) {
                         return vec3(0.0);
                     }
                 } else if (vtype != 3u && vtype != 6u) {
@@ -230,8 +234,11 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
         float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
         p += rayDir * dt;
         t += dt;
+        if (t >= targetDist) {
+            return transmittance;
+        }
     }
-    return transmittance;
+    return vec3(0.0);
 }
 
 vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint rng) {
@@ -285,8 +292,8 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float window = clamp(1.0 - r4, 0.0, 1.0);
         window *= window;
-        float atten = window / max(dist2, 0.5);
-        vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.75 * ndotl * atten);
+        float atten = window / (dist2 + 0.65);
+        vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.65 * ndotl * atten);
         float w = max(dot(contrib, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         wSum += w;
         if (nextRand(rng) * wSum < w) {
@@ -298,7 +305,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     if (selW <= 0.0 || wSum <= 0.02) {
         return vec3(0.0);
     }
-    float energyScale = min(float(count), 4.0) / float(checks);
+    float energyScale = min(float(count), 15.0) / float(checks);
     ivec3 startVoxel = ivec3(floor(winPos - hitNormal * 0.02));
     vec3 vis = traceWinVisibility(winPos + hitNormal * 0.08, startVoxel, selPosWin);
     return selRad * ((wSum / selW) * energyScale * vis);
@@ -338,7 +345,7 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
 
 vec3 traceDiffuseRay(
         vec3 camRelPos, vec3 N, uint matId, float skyLight,
-        ivec2 renderSize, int frameCounter,
+        ivec2 fullPx, ivec2 renderSize, int frameCounter,
         float u1, float u2, float subPick, inout uint rng
 ) {
     vec3 rayOrigin = camRelPos + N * 0.06;
@@ -363,6 +370,9 @@ vec3 traceDiffuseRay(
         }
 
         ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+        if (sPx == fullPx) {
+            continue;
+        }
         float sDepth = texelFetch(gDepth, sPx, 0).r;
         if (sDepth >= 0.999999) {
             continue;
@@ -372,7 +382,7 @@ vec3 traceDiffuseRay(
             float thickness = length(sp) - length(hitPos);
             if (thickness > 0.01 && thickness < 0.65) {
                 vec3 hitAlbedo = pow(max(texelFetch(gAlbedo, sPx, 0).rgb, vec3(0.0)), vec3(2.2));
-                vec3 hitDirect = texelFetch(directIrradiance, sPx, 0).rgb;
+                vec3 hitDirect = texelFetch(directIrradiance, sPx, 0).rgb + texelFetch(blockIrradiance, sPx, 0).rgb;
                 vec3 hitEmit = texelFetch(gEmissive, sPx, 0).rgb;
                 vec3 hitWin = clamp(hitPos + params.voxelCamOffset.xyz - rayDir * 0.15, vec3(0.5), vec3(127.5));
                 vec3 hitIrc = sampleIrcAirOnly(hitWin, params.voxelOriginMod.xyz) * 0.95;
@@ -438,7 +448,7 @@ vec3 traceDiffuseRay(
                 if (vType == 5u || vType == 6u) {
                     float subT;
                     vec3 subN;
-                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, subT, subN);
+                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
                     if (subHit) {
                         hitP = p + rayDir * subT;
                         surfN = subN;
@@ -521,7 +531,7 @@ void main() {
 
     // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (64-frame R2 + blue-noise,
     // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
-    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, renderSize, frameCounter, u1, u2, nextRand(rng), rng);
+    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, fullPx, renderSize, frameCounter, u1, u2, nextRand(rng), rng);
     float maxComp = max(avgRad.r, max(avgRad.g, avgRad.b));
     avgRad = avgRad / (1.0 + maxComp * 0.08);
     imageStore(outGiDiffuseHalf, giPx, vec4(min(avgRad, vec3(10.0)), 1.0));
