@@ -29,6 +29,7 @@ import net.vulkanmod.vulkan.shader.PipelineState;
 import net.vulkanmod.vulkan.shader.Uniforms;
 import net.vulkanmod.vulkan.shader.layout.PushConstants;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
+import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.VUtil;
 import net.vulkanmod.vulkan.util.VkResult;
 import org.lwjgl.PointerBuffer;
@@ -113,6 +114,7 @@ public class Renderer {
     private MrtGbuffer activeMrtGbuffer;
     private boolean mrtBound = false;
     private boolean hybridWorldPassActive = false;
+    private boolean dynamicRenderingActive = false;
 
     private final List<Runnable> onResizeCallbacks = new ObjectArrayList<>();
 
@@ -350,9 +352,9 @@ public class Renderer {
         if (hybridWorldRenderer != null) {
             hybridWorldRenderer.finishTonemapHudProfile();
         }
-        this.hybridWorldPassActive = false;
-        this.mrtBound = false;
-        this.activeTargetSignature = 0;
+        // End any active MRT dynamic rendering pass before resetting tracking flags,
+        // recording screenshot transfer commands, or ending the main pass.
+        this.endMrtPass(currentCmdBuffer);
 
         boolean capturingScreenshot = hybridWorldRenderer != null && hybridWorldRenderer.shouldCaptureScreenshot();
         if (capturingScreenshot) {
@@ -373,6 +375,7 @@ public class Renderer {
         recordingCmds = false;
         this.boundRenderPass = null;
         this.boundFramebuffer = null;
+        this.dynamicRenderingActive = false;
 
         p.pop();
         p.push("Post_rendering");
@@ -466,48 +469,98 @@ public class Renderer {
         if (!this.recordingCmds)
             return;
 
+        boolean wasMrtBound = this.mrtBound;
+        MrtGbuffer prevMrtGbuffer = this.activeMrtGbuffer;
+        boolean wasHybridWorldPassActive = this.hybridWorldPassActive;
+        int prevTargetSignature = this.activeTargetSignature;
+        RenderPass prevRenderPass = this.boundRenderPass;
+        Framebuffer prevFramebuffer = this.boundFramebuffer;
+
         try (MemoryStack stack = stackPush()) {
             int vkResult;
 
             this.endRenderPass(currentCmdBuffer);
-            vkEndCommandBuffer(currentCmdBuffer);
-
-            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
-            submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-
-            submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
-
-            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-
-            LongBuffer waitSemaphores = stack.mallocLong(waitSemaphoreCount);
-            IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
-
-            Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
-
-            for (int i = 0; i < waitSemaphoreCount; i++) {
-                waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+            vkResult = vkEndCommandBuffer(currentCmdBuffer);
+            if (vkResult != VK_SUCCESS) {
+                throw new RuntimeException("Failed to end command buffer during flush: %s".formatted(VkResult.decode(vkResult)));
             }
 
-            waitSemaphores.position(0);
-            waitSemaphores.limit(waitSemaphoreCount);
-
-            submitInfo.pWaitSemaphores(waitSemaphores);
-            submitInfo.waitSemaphoreCount(waitSemaphores.limit());
-            submitInfo.pWaitDstStageMask(waitDstStageMask);
-
+            // Submit pending uploads before collecting wait semaphores so any semaphore
+            // produced by submitUploads() is awaited by this submit rather than left dangling.
             submitUploads();
             waitFences();
 
+            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
+            submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+            submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
+
+            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
+            if (waitSemaphoreCount > 0) {
+                LongBuffer waitSemaphores = stack.mallocLong(waitSemaphoreCount);
+                IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
+
+                Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
+                for (int i = 0; i < waitSemaphoreCount; i++) {
+                    waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                }
+                waitSemaphores.position(0);
+                waitSemaphores.limit(waitSemaphoreCount);
+
+                submitInfo.waitSemaphoreCount(waitSemaphoreCount);
+                submitInfo.pWaitSemaphores(waitSemaphores);
+                submitInfo.pWaitDstStageMask(waitDstStageMask);
+            }
+
             vkResetFences(device, inFlightFences.get(currentFrame));
             if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
-                vkResetFences(device, inFlightFences.get(currentFrame));
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
             }
 
-            vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
-            gpuPassProfiler.onFrameFenceCompleted(currentFrame);
+            Synchronization.INSTANCE.scheduleCbReset();
 
-            this.beginMainRenderPass(stack);
+            vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+
+            // Re-open the command buffer without resetting GpuPassProfiler's query slice
+            // so pre-flush and post-flush timestamps remain coherent across the frame.
+            vkResetCommandBuffer(currentCmdBuffer, 0);
+
+            VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack);
+            beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+            beginInfo.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+
+            vkResult = vkBeginCommandBuffer(currentCmdBuffer, beginInfo);
+            if (vkResult != VK_SUCCESS) {
+                recordingCmds = false;
+                throw new RuntimeException("Failed to begin recording command buffer after flush: %s".formatted(VkResult.decode(vkResult)));
+            }
+
+            recordingCmds = true;
+            this.boundPipeline = null;
+            this.boundPipelineHandle = 0;
+            resetDynamicState(currentCmdBuffer);
+
+            // Restore the previous target with LOAD_OP_LOAD rather than wiping it with mainRenderPass.
+            this.hybridWorldPassActive = wasHybridWorldPassActive;
+            if (wasMrtBound && prevMrtGbuffer != null) {
+                this.beginMrtRenderPass(prevMrtGbuffer, false);
+                this.activeTargetSignature = prevTargetSignature;
+            } else if (prevFramebuffer != null && prevFramebuffer == mainPass.getMainFramebuffer()) {
+                VulkanImage colorAttachment = prevFramebuffer.getColorAttachment();
+                if (colorAttachment != null) {
+                    colorAttachment.transitionImageLayout(stack, currentCmdBuffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                }
+                // Temporarily clear hybridWorldPassActive so DefaultMainPass.rebindMainTarget()
+                // binds auxRenderPass (LOAD_OP_LOAD) instead of unexpectedly resuming MRT.
+                this.hybridWorldPassActive = false;
+                mainPass.rebindMainTarget();
+                this.hybridWorldPassActive = wasHybridWorldPassActive;
+                this.activeTargetSignature = prevTargetSignature;
+            } else if (prevFramebuffer != null && prevRenderPass != null) {
+                this.beginRenderPass(prevRenderPass, prevFramebuffer);
+                this.activeTargetSignature = prevTargetSignature;
+            } else {
+                this.activeTargetSignature = prevTargetSignature;
+            }
         }
     }
 
@@ -537,13 +590,19 @@ public class Renderer {
             return;
         }
 
-        if (this.mrtBound && this.activeMrtGbuffer != null) {
-            this.activeMrtGbuffer.endDynamicRendering(commandBuffer);
-            this.mrtBound = false;
-            this.activeTargetSignature = 0;
-            this.boundRenderPass = null;
-            this.boundFramebuffer = null;
-            VkGlFramebuffer.resetBoundFramebuffer();
+        if (this.mrtBound) {
+            try {
+                if (this.activeMrtGbuffer != null) {
+                    this.activeMrtGbuffer.endDynamicRendering(commandBuffer);
+                }
+            } finally {
+                this.mrtBound = false;
+                this.activeTargetSignature = 0;
+                this.boundRenderPass = null;
+                this.boundFramebuffer = null;
+                this.dynamicRenderingActive = false;
+                VkGlFramebuffer.resetBoundFramebuffer();
+            }
             return;
         }
 
@@ -647,6 +706,14 @@ public class Renderer {
 
     public void setHybridWorldPassActive(boolean active) {
         this.hybridWorldPassActive = active;
+    }
+
+    public boolean isDynamicRenderingActive() {
+        return this.dynamicRenderingActive;
+    }
+
+    public void setDynamicRenderingActive(boolean active) {
+        this.dynamicRenderingActive = active;
     }
 
     public HybridWorldRenderer getHybridWorldRenderer() {

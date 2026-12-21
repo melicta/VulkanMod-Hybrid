@@ -184,6 +184,9 @@ public class TranslucentPassManager {
         long prevAtlasSampler = atlasImg.getSampler();
 
         try (MemoryStack stack = stackPush()) {
+            // Transition sampled images before entering dynamic rendering (never inside vkCmdBeginRenderingKHR).
+            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum);
+
             // Snapshot opaque HDR before forward translucent blending; sample gDepth directly
             // in DEPTH_STENCIL_READ_ONLY_OPTIMAL alongside read-only depth testing.
             copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
@@ -191,22 +194,36 @@ public class TranslucentPassManager {
             transitionDepthForReadOnlyTest(stack, cmd, gbuffer.getDepth());
             transitionColorForAttachment(stack, cmd, hdrColor);
 
+            boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
-
-            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
-            drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+            try {
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
+                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+            } finally {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    renderer.setDynamicRenderingActive(prevDyn);
+                }
+            }
 
             // Always run Pass 2 so stained glass beyond shadow range still renders and tints portals/water/gels.
-            vkCmdEndRenderingKHR(cmd);
             copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
             transitionColorForAttachment(stack, cmd, hdrColor);
 
+            prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
-            updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 1.0f);
-            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
-            drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
-
-            vkCmdEndRenderingKHR(cmd);
+            try {
+                updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 1.0f);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
+                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+            } finally {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    renderer.setDynamicRenderingActive(prevDyn);
+                }
+            }
 
             // Restore hdrColor and gDepth to SHADER_READ_ONLY_OPTIMAL for UpscalerManager / Bloom.
             hdrColor.transitionLayout2(
@@ -313,21 +330,68 @@ public class TranslucentPassManager {
         info.pColorAttachments(colorAtt);
         info.pDepthAttachment(depthAtt);
 
+        Renderer renderer = Renderer.getInstance();
+        boolean prevDyn = renderer != null && renderer.isDynamicRenderingActive();
         vkCmdBeginRenderingKHR(cmd, info);
+        if (renderer != null) {
+            renderer.setDynamicRenderingActive(true);
+        }
 
-        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
-        viewport.x(0.0f);
-        viewport.y(this.height);
-        viewport.width(this.width);
-        viewport.height(-this.height);
-        viewport.minDepth(0.0f);
-        viewport.maxDepth(1.0f);
-        vkCmdSetViewport(cmd, 0, viewport);
+        boolean needsCleanup = true;
+        try {
+            VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+            viewport.x(0.0f);
+            viewport.y(this.height);
+            viewport.width(this.width);
+            viewport.height(-this.height);
+            viewport.minDepth(0.0f);
+            viewport.maxDepth(1.0f);
+            vkCmdSetViewport(cmd, 0, viewport);
 
-        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
-        scissor.offset().set(0, 0);
-        scissor.extent().set(this.width, this.height);
-        vkCmdSetScissor(cmd, 0, scissor);
+            VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+            scissor.offset().set(0, 0);
+            scissor.extent().set(this.width, this.height);
+            vkCmdSetScissor(cmd, 0, scissor);
+            needsCleanup = false;
+        } finally {
+            if (needsCleanup) {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    if (renderer != null) {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void transitionSampledImagesBeforeRendering(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager, VulkanImage froxelAccum
+    ) {
+        if (atlasImg != null) {
+            atlasImg.readOnlyLayout(stack, cmd);
+        }
+        if (shadowMap != null) {
+            VulkanImage shadowDepth = shadowMap.getDepthImage();
+            if (shadowDepth != null) {
+                shadowDepth.readOnlyLayout(stack, cmd);
+            }
+            VulkanImage coloredShadow = shadowMap.getColoredShadowImage();
+            if (coloredShadow != null) {
+                coloredShadow.readOnlyLayout(stack, cmd);
+            }
+        }
+        if (giManager != null) {
+            VulkanImage irc = giManager.getIrcReadImage();
+            if (irc != null) {
+                irc.readOnlyLayout(stack, cmd);
+            }
+        }
+        if (froxelAccum != null) {
+            froxelAccum.readOnlyLayout(stack, cmd);
+        }
     }
 
     private void updateUniformBuffers(

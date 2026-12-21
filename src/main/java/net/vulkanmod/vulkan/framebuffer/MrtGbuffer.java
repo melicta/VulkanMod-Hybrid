@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.framebuffer;
 
+import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.texture.VulkanImage;
@@ -154,25 +155,50 @@ public class MrtGbuffer {
         renderingInfo.pColorAttachments(colorAttachments);
         renderingInfo.pDepthAttachment(depthAttachment);
 
+        Renderer renderer = Renderer.getInstance();
         KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, renderingInfo);
+        if (renderer != null) {
+            renderer.setDynamicRenderingActive(true);
+        }
 
-        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
-        viewport.x(0.0f);
-        viewport.y(this.height);
-        viewport.width(this.width);
-        viewport.height(-this.height);
-        viewport.minDepth(0.0f);
-        viewport.maxDepth(1.0f);
-        vkCmdSetViewport(cmd, 0, viewport);
+        boolean needsCleanup = true;
+        try {
+            VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+            viewport.x(0.0f);
+            viewport.y(this.height);
+            viewport.width(this.width);
+            viewport.height(-this.height);
+            viewport.minDepth(0.0f);
+            viewport.maxDepth(1.0f);
+            vkCmdSetViewport(cmd, 0, viewport);
 
-        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
-        scissor.offset().set(0, 0);
-        scissor.extent().set(this.width, this.height);
-        vkCmdSetScissor(cmd, 0, scissor);
+            VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+            scissor.offset().set(0, 0);
+            scissor.extent().set(this.width, this.height);
+            vkCmdSetScissor(cmd, 0, scissor);
+            needsCleanup = false;
+        } finally {
+            if (needsCleanup) {
+                try {
+                    KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    if (renderer != null) {
+                        renderer.setDynamicRenderingActive(false);
+                    }
+                }
+            }
+        }
     }
 
     public void endDynamicRendering(VkCommandBuffer cmd) {
-        KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+        try {
+            KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
+        } finally {
+            Renderer renderer = Renderer.getInstance();
+            if (renderer != null) {
+                renderer.setDynamicRenderingActive(false);
+            }
+        }
     }
 
     public void resize(int newWidth, int newHeight) {
@@ -329,6 +355,17 @@ public class MrtGbuffer {
             int targetLayout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             int current = image.getCurrentLayout();
             if (!clear && current == targetLayout) {
+                // Same-layout execution/memory barrier so resumed draws observe prior writes.
+                long srcStage = isDepth
+                        ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
+                        : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                long srcAccess = isDepth
+                        ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
+                        : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+                long dstAccess = isDepth
+                        ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR)
+                        : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+                fillBarrier(barriers.get(count++), image, srcStage, srcAccess, srcStage, dstAccess, targetLayout, targetLayout);
                 continue;
             }
 

@@ -204,13 +204,31 @@ public class ShadowMap {
                 renderer.setActiveTargetSignature(2);
                 try (MemoryStack stack = stackPush()) {
                     if (needDepthClear) {
+                        boolean prevDyn = renderer.isDynamicRenderingActive();
                         beginDynamicRendering(cmd, stack);
-                        vkCmdEndRenderingKHR(cmd);
+                        try {
+                            // Clear-only pass
+                        } finally {
+                            try {
+                                vkCmdEndRenderingKHR(cmd);
+                            } finally {
+                                renderer.setDynamicRenderingActive(prevDyn);
+                            }
+                        }
                         transitionToShaderRead(cmd, stack);
                     }
                     if (needColorClear) {
+                        boolean prevDyn = renderer.isDynamicRenderingActive();
                         beginColoredDynamicRendering(cmd, stack);
-                        vkCmdEndRenderingKHR(cmd);
+                        try {
+                            // Clear-only pass
+                        } finally {
+                            try {
+                                vkCmdEndRenderingKHR(cmd);
+                            } finally {
+                                renderer.setDynamicRenderingActive(prevDyn);
+                            }
+                        }
                         transitionColoredToShaderRead(cmd, stack);
                         this.coloredClearedOnce = true;
                         this.prevHasColoredGlass = false;
@@ -234,9 +252,17 @@ public class ShadowMap {
         Renderer.pushDebugSection("Hybrid_ShadowMap");
 
         try (MemoryStack stack = stackPush()) {
+            boolean prevDyn = renderer.isDynamicRenderingActive();
             beginDynamicRendering(cmd, stack);
-            drawShadowGeometry(renderer, cmd, camX, camY, camZ);
-            vkCmdEndRenderingKHR(cmd);
+            try {
+                drawShadowGeometry(renderer, cmd, camX, camY, camZ);
+            } finally {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    renderer.setDynamicRenderingActive(prevDyn);
+                }
+            }
             transitionToShaderRead(cmd, stack);
 
             boolean needColoredClear = this.hasColoredGlassInRange
@@ -244,11 +270,19 @@ public class ShadowMap {
                     || !this.coloredClearedOnce
                     || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
             if (needColoredClear) {
+                prevDyn = renderer.isDynamicRenderingActive();
                 beginColoredDynamicRendering(cmd, stack);
-                if (this.hasColoredGlassInRange) {
-                    drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
+                try {
+                    if (this.hasColoredGlassInRange) {
+                        drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
+                    }
+                } finally {
+                    try {
+                        vkCmdEndRenderingKHR(cmd);
+                    } finally {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
                 }
-                vkCmdEndRenderingKHR(cmd);
                 transitionColoredToShaderRead(cmd, stack);
                 this.coloredClearedOnce = true;
             }
@@ -623,21 +657,40 @@ public class ShadowMap {
         renderingInfo.layerCount(1);
         renderingInfo.pDepthAttachment(depthAttachment);
 
+        Renderer renderer = Renderer.getInstance();
+        boolean prevDyn = renderer != null && renderer.isDynamicRenderingActive();
         vkCmdBeginRenderingKHR(cmd, renderingInfo);
+        if (renderer != null) {
+            renderer.setDynamicRenderingActive(true);
+        }
 
-        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
-        viewport.x(0.0f);
-        viewport.y(RESOLUTION);
-        viewport.width(RESOLUTION);
-        viewport.height(-RESOLUTION);
-        viewport.minDepth(0.0f);
-        viewport.maxDepth(1.0f);
-        vkCmdSetViewport(cmd, 0, viewport);
+        boolean needsCleanup = true;
+        try {
+            VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+            viewport.x(0.0f);
+            viewport.y(RESOLUTION);
+            viewport.width(RESOLUTION);
+            viewport.height(-RESOLUTION);
+            viewport.minDepth(0.0f);
+            viewport.maxDepth(1.0f);
+            vkCmdSetViewport(cmd, 0, viewport);
 
-        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
-        scissor.offset().set(0, 0);
-        scissor.extent().set(RESOLUTION, RESOLUTION);
-        vkCmdSetScissor(cmd, 0, scissor);
+            VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+            scissor.offset().set(0, 0);
+            scissor.extent().set(RESOLUTION, RESOLUTION);
+            vkCmdSetScissor(cmd, 0, scissor);
+            needsCleanup = false;
+        } finally {
+            if (needsCleanup) {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    if (renderer != null) {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+            }
+        }
     }
 
     private void drawShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ) {
@@ -795,21 +848,40 @@ public class ShadowMap {
         renderingInfo.layerCount(1);
         renderingInfo.pColorAttachments(colorAttachment);
 
+        Renderer renderer = Renderer.getInstance();
+        boolean prevDyn = renderer != null && renderer.isDynamicRenderingActive();
         vkCmdBeginRenderingKHR(cmd, renderingInfo);
+        if (renderer != null) {
+            renderer.setDynamicRenderingActive(true);
+        }
 
-        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
-        viewport.x(0.0f);
-        viewport.y(COLORED_RESOLUTION);
-        viewport.width(COLORED_RESOLUTION);
-        viewport.height(-COLORED_RESOLUTION);
-        viewport.minDepth(0.0f);
-        viewport.maxDepth(1.0f);
-        vkCmdSetViewport(cmd, 0, viewport);
+        boolean needsCleanup = true;
+        try {
+            VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+            viewport.x(0.0f);
+            viewport.y(COLORED_RESOLUTION);
+            viewport.width(COLORED_RESOLUTION);
+            viewport.height(-COLORED_RESOLUTION);
+            viewport.minDepth(0.0f);
+            viewport.maxDepth(1.0f);
+            vkCmdSetViewport(cmd, 0, viewport);
 
-        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
-        scissor.offset().set(0, 0);
-        scissor.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
-        vkCmdSetScissor(cmd, 0, scissor);
+            VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+            scissor.offset().set(0, 0);
+            scissor.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
+            vkCmdSetScissor(cmd, 0, scissor);
+            needsCleanup = false;
+        } finally {
+            if (needsCleanup) {
+                try {
+                    vkCmdEndRenderingKHR(cmd);
+                } finally {
+                    if (renderer != null) {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+            }
+        }
     }
 
     private void drawColoredShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ) {
