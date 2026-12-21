@@ -376,6 +376,13 @@ public class HybridWorldRenderer {
                 .put(1, this.cameraDelta.y)
                 .put(2, this.cameraDelta.z)
                 .put(3, 0.0f);
+        float invW = 1.0f / Math.max(1, this.renderWidth);
+        float invH = 1.0f / Math.max(1, this.renderHeight);
+        hybridRenderSize4Buffer.buffer.asFloatBuffer()
+                .put(0, (float) this.renderWidth)
+                .put(1, (float) this.renderHeight)
+                .put(2, this.currJitterX * invW)
+                .put(3, this.currJitterY * invH);
     }
 
     public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {

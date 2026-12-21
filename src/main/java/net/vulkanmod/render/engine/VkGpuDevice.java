@@ -547,7 +547,12 @@ public class VkGpuDevice implements GpuDevice {
                     fragColor = vec4(0.0);
                     _orig_main();
                 #ifdef HYBRID_DISCARD_SHADOW
-                    if (HybridRenderSize4.x < -1.0) { _mrtAlbedo = fragColor; }
+                    if (HybridRenderSize4.x < -1.0) {
+                        _mrtAlbedo = fragColor;
+                        _mrtNormalMat = vec4(0.0);
+                        _mrtMotion = vec2(0.0);
+                        _mrtEmissive = vec4(0.0);
+                    }
                     discard;
                 #else
                     vec2 _uv = gl_FragCoord.xy / max(HybridRenderSize4.xy, vec2(1.0));
@@ -566,9 +571,8 @@ public class VkGpuDevice implements GpuDevice {
                         _N = -_N;
                     }
 
-                    vec4 _currClip = CurrUnjitteredVP * vec4(_camRel, 1.0);
                     vec4 _prevClip = PrevUnjitteredVP * vec4(_camRel + HybridCamDelta4.xyz, 1.0);
-                    vec2 _currUV = vec2(_currClip.x, -_currClip.y) / max(abs(_currClip.w), 1e-6) * 0.5 + 0.5;
+                    vec2 _currUV = _uv + HybridRenderSize4.zw;
                     vec2 _prevUV = vec2(_prevClip.x, -_prevClip.y) / max(abs(_prevClip.w), 1e-6) * 0.5 + 0.5;
 
                     uint _matId = 1u;
