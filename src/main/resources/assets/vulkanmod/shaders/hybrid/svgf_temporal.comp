@@ -8,6 +8,7 @@ layout (binding = 0, std430) readonly buffer SvgfParams {
     ivec4 flags; // x = stepSize, y = hasPrevHistory, z = frameCounter
     vec4 cameraDelta;
     mat4 invCurrMVP;
+    vec4 jitterDelta; // xy = currJitterPx - prevJitterPx
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -22,15 +23,24 @@ layout (binding = 9) uniform sampler2D svgfHistoryPrev;
 layout (binding = 10) uniform sampler2D svgfMomentsPrev;
 
 layout (binding = 11, rgba16f) uniform writeonly image2D outHistoryCurr;
-layout (binding = 12, rg16f) uniform writeonly image2D outMomentsCurr;
+layout (binding = 12, rg32f) uniform writeonly image2D outMomentsCurr;
 layout (binding = 13, rgba16f) uniform writeonly image2D outAtrousInit;
 
 float16_t luminance16(f16vec3 c) {
     return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
 }
 
-f16vec3 jointBilateralUpsampleGi(vec2 uv, float centerDist, f16vec3 centerN, ivec2 renderSize, ivec2 giSize) {
-    vec2 giCoord = uv * vec2(giSize) - 0.5;
+float sanitizeFloat(float v) {
+    return (isnan(v) || isinf(v)) ? 0.0 : v;
+}
+
+vec3 sanitizeVec3(vec3 v) {
+    return vec3(sanitizeFloat(v.x), sanitizeFloat(v.y), sanitizeFloat(v.z));
+}
+
+f16vec3 jointBilateralUpsampleGi(ivec2 px, float centerDist, f16vec3 centerN, ivec2 renderSize, ivec2 giSize) {
+    // Half-res texel gPx is anchored at full-res pixel gPx * 2 (matches gi_prefilter.comp)
+    vec2 giCoord = vec2(px) * 0.5;
     ivec2 baseGi = ivec2(floor(giCoord));
     f16vec2 f = f16vec2(giCoord - vec2(baseGi));
 
@@ -94,10 +104,11 @@ void main() {
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 N = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
-    f16vec3 direct = f16vec3(texelFetch(directIrradiance, px, 0).rgb);
-    f16vec3 gi = jointBilateralUpsampleGi(uv, currDist, N, renderSize, giSize);
-    f16vec3 currIrrad = direct + gi;
-    float currLum = float(luminance16(currIrrad));
+    f16vec3 direct = f16vec3(max(sanitizeVec3(texelFetch(directIrradiance, px, 0).rgb), vec3(0.0)));
+    f16vec3 gi = jointBilateralUpsampleGi(px, currDist, N, renderSize, giSize);
+    vec3 currIrradF = max(sanitizeVec3(vec3(direct) + vec3(gi)), vec3(0.0));
+    f16vec3 currIrrad = f16vec3(min(currIrradF, vec3(65504.0)));
+    float currLum = min(max(dot(currIrradF, vec3(0.2126, 0.7152, 0.0722)), 0.0), 256.0);
 
     // 5-tap stride-2 cross statistical variance clamp (FP32 second moments avoid overflow)
     vec3 currF = vec3(currIrrad);
@@ -107,18 +118,28 @@ void main() {
     float lumM2 = currLum * currLum;
     float sampleCount = 1.0;
 
+    float clampDistTol = max(currDist * 0.10, 0.15);
     const ivec2 CLAMP_OFFSETS[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
     for (int i = 0; i < 4; ++i) {
         ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), renderSize - 1);
-        if (texelFetch(currDistHistory, np, 0).r > 1e8) {
+        float nbDist = texelFetch(currDistHistory, np, 0).r;
+        if (nbDist > 1e8 || abs(nbDist - currDist) > clampDistTol) {
             continue;
         }
-        f16vec3 nIrrad16 = f16vec3(texelFetch(directIrradiance, np, 0).rgb)
-                + f16vec3(texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb);
-        vec3 nIrrad = vec3(nIrrad16);
+        f16vec3 nbNRaw = f16vec3(texelFetch(gNormalMat, np, 0).rgb);
+        float16_t nbNLen2 = dot(nbNRaw, nbNRaw);
+        f16vec3 nbN = (nbNLen2 > 1e-4hf) ? (nbNRaw * inversesqrt(nbNLen2)) : f16vec3(0.0hf);
+        if (dot(N, nbN) <= 0.80hf) {
+            continue;
+        }
+        vec3 nIrrad = max(sanitizeVec3(
+                texelFetch(directIrradiance, np, 0).rgb
+                + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb
+        ), vec3(0.0));
+        nIrrad = min(nIrrad, vec3(65504.0));
         sumM1 += nIrrad;
         sumM2 += nIrrad * nIrrad;
-        float nLum = float(luminance16(nIrrad16));
+        float nLum = min(max(dot(nIrrad, vec3(0.2126, 0.7152, 0.0722)), 0.0), 256.0);
         lumM1 += nLum;
         lumM2 += nLum * nLum;
         sampleCount += 1.0;
@@ -127,7 +148,8 @@ void main() {
     vec3 meanIrrad = sumM1 * invCount;
     vec3 stdIrrad = sqrt(max(vec3(0.0), sumM2 * invCount - meanIrrad * meanIrrad));
     f16vec3 clampLow = f16vec3(max(vec3(0.0), meanIrrad - stdIrrad * 3.2 - vec3(0.05)));
-    f16vec3 clampHigh = f16vec3(meanIrrad + stdIrrad * 3.2 + vec3(0.05));
+    f16vec3 clampHigh = f16vec3(min(meanIrrad + stdIrrad * 3.2 + vec3(0.05), vec3(65504.0)));
+    float clampHighLum = dot(vec3(clampHigh), vec3(0.2126, 0.7152, 0.0722));
     float meanLum = lumM1 * invCount;
     float spatialLumVar = max(0.0, lumM2 * invCount - meanLum * meanLum);
 
@@ -138,7 +160,12 @@ void main() {
 
     if (params.flags.y != 0) {
         vec2 motion = texelFetch(gMotion, px, 0).xy;
-        vec2 prevUV = uv - motion;
+        // HybridWorldRenderer applies ndcJitter = (-2*jx/W, +2*jy/H) with inverted-Y viewport
+        // (uv.x = 0.5*ndc.x + 0.5, uv.y = 0.5 - 0.5*ndc.y), so jittered screen UV is shifted by
+        // (-j/size): s_curr = u_curr - j_curr/size, s_prev = u_prev - j_prev/size.
+        // With motion = u_curr - u_prev and params.jitterDelta.xy = currJitterPx - prevJitterPx:
+        // s_prev = s_curr - motion + params.jitterDelta.xy / vec2(renderSize).
+        vec2 prevUV = uv - motion + params.jitterDelta.xy / vec2(renderSize);
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
             vec2 prevPos = prevUV * vec2(renderSize) - 0.5;
             ivec2 prevBase = ivec2(floor(prevPos));
@@ -177,9 +204,12 @@ void main() {
                     float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
                     float bwf = float(bw);
                     vec4 hPrev = texelFetch(svgfHistoryPrev, pp, 0);
-                    vec2 mPrev = texelFetch(svgfMomentsPrev, pp, 0).rg;
-                    prevIrradSum += f16vec3(hPrev.rgb) * bw;
-                    prevLenSum += hPrev.a * bwf;
+                    vec3 hPrevRgb = max(sanitizeVec3(hPrev.rgb), vec3(0.0));
+                    float hPrevLen = max(sanitizeFloat(hPrev.a), 0.0);
+                    vec2 mPrevRaw = texelFetch(svgfMomentsPrev, pp, 0).rg;
+                    vec2 mPrev = vec2(max(sanitizeFloat(mPrevRaw.x), 0.0), max(sanitizeFloat(mPrevRaw.y), 0.0));
+                    prevIrradSum += f16vec3(min(hPrevRgb, vec3(65504.0))) * bw;
+                    prevLenSum += hPrevLen * bwf;
                     prevMomSum += mPrev * bwf;
                     validWeightSum += bw;
                 }
@@ -188,13 +218,19 @@ void main() {
             if (validWeightSum > 0.01hf) {
                 float16_t invValid16 = 1.0hf / validWeightSum;
                 float invValid = float(invValid16);
-                f16vec3 prevIrrad = clamp(prevIrradSum * invValid16, clampLow, clampHigh);
+                vec3 prevIrradF = max(sanitizeVec3(vec3(prevIrradSum * invValid16)), vec3(0.0));
+                f16vec3 prevIrrad = clamp(f16vec3(min(prevIrradF, vec3(65504.0))), clampLow, clampHigh);
                 vec2 prevMoments = prevMomSum * invValid;
+                float maxPrevMom1 = min(max(clampHighLum * 1.5, 0.5), 256.0);
+                float pm1 = clamp(sanitizeFloat(prevMoments.x), 0.0, maxPrevMom1);
+                float pm2 = sanitizeFloat(prevMoments.y);
+                pm2 = clamp(pm2, pm1 * pm1, maxPrevMom1 * maxPrevMom1);
+                prevMoments = vec2(pm1, pm2);
                 float prevLen = prevLenSum * invValid;
 
                 historyLen = min(prevLen + 1.0, 64.0);
                 float motionPx = length(motion) * float(max(renderSize.x, renderSize.y));
-                float minAlpha = (motionPx < 0.25 && historyLen >= 8.0) ? 0.015 : 0.06;
+                float minAlpha = (motionPx < 0.25 && historyLen >= 8.0) ? 0.04 : 0.06;
                 float16_t alpha = float16_t(max(1.0 / historyLen, minAlpha));
                 float alphaMom = max(1.0 / historyLen, 0.04);
 

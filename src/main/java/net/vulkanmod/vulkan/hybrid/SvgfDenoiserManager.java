@@ -32,8 +32,8 @@ import static org.lwjgl.vulkan.VK10.*;
 public class SvgfDenoiserManager {
 
     private static final int[] ATROUS_STEPS = {1, 2, 4};
-    // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111]
-    private static final int PARAMS_BYTES = 112;
+    // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111] + vec4 jitterDelta [112..127]
+    private static final int PARAMS_BYTES = 128;
 
     private int width;
     private int height;
@@ -90,7 +90,7 @@ public class SvgfDenoiserManager {
     private void createImages() {
         for (int i = 0; i < 2; i++) {
             this.history[i] = createTarget("Hybrid SvgfHistory_" + i, VK_FORMAT_R16G16B16A16_SFLOAT, false);
-            this.moments[i] = createTarget("Hybrid SvgfMoments_" + i, VK_FORMAT_R16G16_SFLOAT, false);
+            this.moments[i] = createTarget("Hybrid SvgfMoments_" + i, VK_FORMAT_R32G32_SFLOAT, false);
             this.atrous[i] = createTarget("Hybrid SvgfAtrous_" + i, VK_FORMAT_R16G16B16A16_SFLOAT, true);
         }
         this.histPing = 0;
@@ -198,7 +198,9 @@ public class SvgfDenoiserManager {
             DirectLightManager directLight,
             GiManager giManager,
             Matrix4f invCurrMVP,
-            Vector3f cameraDelta
+            Vector3f cameraDelta,
+            float jitterDeltaX,
+            float jitterDeltaY
     ) {
         if (this.temporalParamsBuffers == null || frameIndex < 0 || frameIndex >= this.temporalParamsBuffers.length) {
             return;
@@ -214,9 +216,9 @@ public class SvgfDenoiserManager {
         int giW = giManager.getGiWidth();
         int giH = giManager.getGiHeight();
 
-        writeParams(this.temporalParamsBuffers[frameIndex], giW, giH, 0, validPrev, invCurrMVP, cameraDelta);
+        writeParams(this.temporalParamsBuffers[frameIndex], giW, giH, 0, validPrev, invCurrMVP, cameraDelta, jitterDeltaX, jitterDeltaY);
         for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            writeParams(this.atrousParamsBuffers[s][frameIndex], giW, giH, ATROUS_STEPS[s], validPrev, null, null);
+            writeParams(this.atrousParamsBuffers[s][frameIndex], giW, giH, ATROUS_STEPS[s], validPrev, null, null, 0.0f, 0.0f);
         }
 
         int gx = (this.width + 7) / 8;
@@ -287,7 +289,8 @@ public class SvgfDenoiserManager {
 
     private void writeParams(
             StorageBuffer buf, int giW, int giH, int stepSize, boolean validPrev,
-            Matrix4f invCurrMVP, Vector3f cameraDelta
+            Matrix4f invCurrMVP, Vector3f cameraDelta,
+            float jitterDeltaX, float jitterDeltaY
     ) {
         long ptr = buf.getDataPtr();
         MemoryUtil.memPutInt(ptr, this.width);
@@ -308,6 +311,10 @@ public class SvgfDenoiserManager {
             FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr + 48L, 16);
             invCurrMVP.get(0, fb);
         }
+        MemoryUtil.memPutFloat(ptr + 112L, jitterDeltaX);
+        MemoryUtil.memPutFloat(ptr + 116L, jitterDeltaY);
+        MemoryUtil.memPutFloat(ptr + 120L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 124L, 0.0f);
     }
 
     private void freeImages() {

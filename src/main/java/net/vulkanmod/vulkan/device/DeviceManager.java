@@ -4,6 +4,7 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.queue.*;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -334,6 +335,18 @@ public abstract class DeviceManager {
 
             VkPhysicalDeviceFeatures supportedFeatures = device.availableFeatures.features();
             boolean anisotropicFilterSupported = supportedFeatures.samplerAnisotropy();
+
+            if (HybridConfig.ENABLED) {
+                boolean extendedFormats = supportedFeatures.shaderStorageImageExtendedFormats();
+                boolean float16 = device.availableFeatures12.shaderFloat16();
+                if (!extendedFormats || !float16) {
+                    Initializer.LOGGER.warn(
+                            "Skipping GPU '{}' for hybrid pipeline: missing required features (shaderStorageImageExtendedFormats={}, shaderFloat16={})",
+                            device.deviceName, extendedFormats, float16
+                    );
+                    return false;
+                }
+            }
 
             return indices.isSuitable() && extensionsSupported && swapChainAdequate;
         }

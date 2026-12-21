@@ -507,6 +507,8 @@ public class HybridWorldRenderer {
         }
 
         if (this.svgfDenoiserManager != null && this.directLightManager != null && this.giManager != null) {
+            float jitterDeltaX = this.hasPrevFrame ? (this.currJitterX - this.prevJitterX) : 0.0f;
+            float jitterDeltaY = this.hasPrevFrame ? (this.currJitterY - this.prevJitterY) : 0.0f;
             this.svgfDenoiserManager.render(
                     cmd,
                     currentFrame,
@@ -514,7 +516,9 @@ public class HybridWorldRenderer {
                     this.directLightManager,
                     this.giManager,
                     this.invCurrMVP,
-                    this.cameraDelta
+                    this.cameraDelta,
+                    jitterDeltaX,
+                    jitterDeltaY
             );
         }
 
