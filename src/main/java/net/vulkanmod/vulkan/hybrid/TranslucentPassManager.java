@@ -56,7 +56,6 @@ public class TranslucentPassManager {
     private int height;
 
     private VulkanImage hdrOpaqueBg;
-    private VulkanImage depthOpaqueCopy;
     private GraphicsPipeline translucentPipeline;
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
@@ -81,14 +80,6 @@ public class TranslucentPassManager {
                 .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
                 .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
-
-        this.depthOpaqueCopy = VulkanImage.builder(this.width, this.height)
-                .setName("Hybrid TranslucentDepthCopy")
-                .setFormat(MrtGbuffer.DEPTH_FORMAT)
-                .setUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-                .setLinearFiltering(false)
                 .setClamp(true)
                 .createVulkanImage();
     }
@@ -133,6 +124,11 @@ public class TranslucentPassManager {
                 this.lightsDesc,
                 this.lightGridDesc
         );
+        for (var desc : this.translucentPipeline.getImageDescriptors()) {
+            if (desc.getBinding() == 5) {
+                desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            }
+        }
     }
 
     public void resize(int newWidth, int newHeight) {
@@ -178,9 +174,9 @@ public class TranslucentPassManager {
         renderer.endRenderPass(cmd);
 
         try (MemoryStack stack = stackPush()) {
-            // Snapshot opaque HDR and opaque depth before forward translucent blending.
-            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg, false);
-            copyImageToTarget(stack, cmd, gbuffer.getDepth(), this.depthOpaqueCopy, true);
+            // Snapshot opaque HDR before forward translucent blending; sample gDepth directly
+            // in DEPTH_STENCIL_READ_ONLY_OPTIMAL alongside read-only depth testing.
+            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
 
             transitionDepthForReadOnlyTest(stack, cmd, gbuffer.getDepth());
             transitionColorForAttachment(stack, cmd, hdrColor);
@@ -193,13 +189,7 @@ public class TranslucentPassManager {
             if (hasColoredGlass) {
                 vkCmdEndRenderingKHR(cmd);
                 // Re-snapshot hdrColor (which now includes portals/water/gels) so stained glass tints them accurately.
-                hdrColor.transitionLayout2(
-                        stack, cmd,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                );
-                copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg, false);
+                copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
                 transitionColorForAttachment(stack, cmd, hdrColor);
 
                 beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
@@ -220,11 +210,13 @@ public class TranslucentPassManager {
             );
             gbuffer.getDepth().transitionLayout2(
                     stack, cmd,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                     VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             );
         } finally {
             GlStateManager._disableBlend();
@@ -255,7 +247,7 @@ public class TranslucentPassManager {
         VTextureSelector.bindShaderTextures(this.translucentPipeline);
 
         VTextureSelector.bindTexture(1, this.hdrOpaqueBg);
-        VTextureSelector.bindTexture(2, this.depthOpaqueCopy);
+        VTextureSelector.bindTexture(2, gbuffer.getDepth());
         VTextureSelector.bindTexture(3, shadowMap.getDepthImage());
         VTextureSelector.bindTexture(4, shadowMap.getColoredShadowImage());
         VTextureSelector.bindTexture(5, giManager.getIrcReadImage());
@@ -294,7 +286,7 @@ public class TranslucentPassManager {
         VkRenderingAttachmentInfo depthAtt = VkRenderingAttachmentInfo.calloc(stack);
         depthAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
         depthAtt.imageView(depthImage.getImageView());
-        depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         depthAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
         depthAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
 
@@ -356,16 +348,27 @@ public class TranslucentPassManager {
                 .put(3, passMode);
     }
 
-    private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst, boolean isDepth) {
+    private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {
         int srcLayout = src.getCurrentLayout();
         if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            long srcStage = srcLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                    : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
-            long srcAccess = srcLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                    ? 0L
-                    : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                       | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR);
+            long srcStage;
+            long srcAccess;
+            if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (srcLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                srcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            } else if (srcLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            } else if (srcLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            } else {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            }
             src.transitionLayout2(
                     stack, cmd,
                     srcStage, srcAccess,
@@ -387,9 +390,9 @@ public class TranslucentPassManager {
         );
 
         VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
-        region.srcSubresource().aspectMask(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        region.srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
         region.srcSubresource().layerCount(1);
-        region.dstSubresource().aspectMask(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        region.dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
         region.dstSubresource().layerCount(1);
         region.extent().set(this.width, this.height, 1);
 
@@ -413,12 +416,18 @@ public class TranslucentPassManager {
         if (cur == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
             return;
         }
-        long srcStage = cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                ? VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
-                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
-        long srcAccess = cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                ? VK_ACCESS_2_TRANSFER_READ_BIT_KHR
-                : VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+        long srcStage;
+        long srcAccess;
+        if (cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            srcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_TRANSFER_READ_BIT_KHR;
+        } else if (cur == VK_IMAGE_LAYOUT_GENERAL) {
+            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+        } else {
+            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        }
         img.transitionLayout2(
                 stack, cmd,
                 srcStage, srcAccess,
@@ -430,12 +439,21 @@ public class TranslucentPassManager {
 
     private static void transitionDepthForReadOnlyTest(MemoryStack stack, VkCommandBuffer cmd, VulkanImage depth) {
         int cur = depth.getCurrentLayout();
+        if (cur == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+            return;
+        }
+        long srcStage = cur == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
+        long srcAccess = cur == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
         depth.transitionLayout2(
                 stack, cmd,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
-                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                cur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
         );
     }
 
@@ -443,10 +461,6 @@ public class TranslucentPassManager {
         if (this.hdrOpaqueBg != null) {
             this.hdrOpaqueBg.free();
             this.hdrOpaqueBg = null;
-        }
-        if (this.depthOpaqueCopy != null) {
-            this.depthOpaqueCopy.free();
-            this.depthOpaqueCopy = null;
         }
     }
 
