@@ -1,12 +1,12 @@
 package net.vulkanmod.vulkan.hybrid;
 
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.AbstractCandleBlock;
 import net.minecraft.world.level.block.BeaconBeamBlock;
 import net.minecraft.world.level.block.Block;
@@ -26,8 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Thread-safe block classification and quantized RGB24 color lookup for worker-thread CPU voxelization.
- * Uses {@link BlockState#getMapColor}, {@link BiomeColors}, {@link net.minecraft.client.color.block.BlockColors},
- * and emissive overrides without touching OpenGL or blocking the render thread.
+ * Uses {@link BlockState#getMapColor}, {@link BiomeColors},
+ * and emissive overrides without touching OpenGL, {@code Minecraft.getInstance().getBlockColors()},
+ * or the live {@code Level}.
  */
 public final class VoxelBlockClassifier {
 
@@ -300,28 +301,18 @@ public final class VoxelBlockClassifier {
         }
 
         if (type == HybridConfig.VOXEL_TYPE_LEAVES || isBiomeTintedBlock(state)) {
-            try {
-                int tint = Minecraft.getInstance().getBlockColors().getColor(state, region, pos, 0);
-                if (tint != -1) {
-                    int rgb = tint & 0x00FFFFFF;
-                    // Blend slightly toward block map color so birch/spruce/oak retain tonal variety.
-                    int mapCol = state.getMapColor(region, pos).col & 0x00FFFFFF;
-                    if (mapCol != 0) {
-                        rgb = lerpRgb24(rgb, mapCol, 0.25f);
-                    }
-                    if (state.is(Blocks.GRASS_BLOCK)) {
-                        return lerpRgb24(rgb, 0x79553A, 0.55f);
-                    }
-                    return rgb;
+            int tint = resolveBiomeTint(state, region, pos, type);
+            if (tint != -1) {
+                int rgb = tint & 0x00FFFFFF;
+                // Blend slightly toward block map color so birch/spruce/oak retain tonal variety.
+                int mapCol = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+                if (mapCol != 0) {
+                    rgb = lerpRgb24(rgb, mapCol, 0.25f);
                 }
-            } catch (Exception ignored) {
-            }
-            if (type == HybridConfig.VOXEL_TYPE_LEAVES) {
-                try {
-                    return BiomeColors.getAverageFoliageColor(region, pos) & 0x00FFFFFF;
-                } catch (Exception ignored) {
-                    return 0x489030;
+                if (state.is(Blocks.GRASS_BLOCK)) {
+                    return lerpRgb24(rgb, 0x79553A, 0.55f);
                 }
+                return rgb;
             }
         }
 
@@ -330,13 +321,52 @@ public final class VoxelBlockClassifier {
             return cached;
         }
 
-        int col = state.getMapColor(region, pos).col & 0x00FFFFFF;
+        int col = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
         if (col == 0) {
             col = (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) ? 0xFFCC77
                     : (type == HybridConfig.VOXEL_TYPE_TRANSPARENT ? 0xA8D8EA : 0x989898);
         }
         STATIC_COLOR_CACHE.putIfAbsent(state, col);
         return col;
+    }
+
+    private static int resolveBiomeTint(BlockState state, RenderRegion region, BlockPos pos, int type) {
+        if (type == HybridConfig.VOXEL_TYPE_LEAVES) {
+            if (state.is(Blocks.SPRUCE_LEAVES)) {
+                return 0x619961;
+            }
+            if (state.is(Blocks.BIRCH_LEAVES)) {
+                return 0x80A755;
+            }
+            if (state.is(Blocks.MANGROVE_LEAVES)) {
+                return 0x92C648;
+            }
+            if (state.is(Blocks.CHERRY_LEAVES)
+                    || state.is(Blocks.AZALEA_LEAVES)
+                    || state.is(Blocks.FLOWERING_AZALEA_LEAVES)) {
+                return -1;
+            }
+            try {
+                return BiomeColors.getAverageFoliageColor(region, pos) & 0x00FFFFFF;
+            } catch (Exception ignored) {
+                return 0x489030;
+            }
+        }
+        if (state.is(Blocks.VINE)) {
+            try {
+                return BiomeColors.getAverageFoliageColor(region, pos) & 0x00FFFFFF;
+            } catch (Exception ignored) {
+                return 0x489030;
+            }
+        }
+        if (state.is(Blocks.LILY_PAD)) {
+            return 0x208030;
+        }
+        try {
+            return BiomeColors.getAverageGrassColor(region, pos) & 0x00FFFFFF;
+        } catch (Exception ignored) {
+            return 0x7CBD6B;
+        }
     }
 
     private static boolean isSeeThroughTransparent(BlockState state) {

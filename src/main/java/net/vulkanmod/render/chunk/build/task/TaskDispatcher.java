@@ -24,7 +24,7 @@ public class TaskDispatcher {
     private volatile boolean stopThreads;
     private Thread[] threads;
     private BuilderResources[] resources;
-    private int idleThreads;
+    private volatile int idleThreads;
     private final Queue<ChunkTask> highPriorityTasks = Queues.newConcurrentLinkedQueue();
     private final Queue<ChunkTask> lowPriorityTasks = Queues.newConcurrentLinkedQueue();
 
@@ -130,11 +130,13 @@ public class TaskDispatcher {
             this.notifyAll();
         }
 
-        for (Thread thread : this.threads) {
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
+        if (this.threads != null) {
+            for (Thread thread : this.threads) {
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         }
 
@@ -163,14 +165,21 @@ public class TaskDispatcher {
 
     private void doSectionUpdate(CompileResult compileResult) {
         RenderSection section = compileResult.renderSection;
-        ChunkArea renderArea = section.getChunkArea();
-        DrawBuffers drawBuffers = renderArea.getDrawBuffers();
+        if (section == null || !compileResult.matchesOrigin(section)) {
+            compileResult.free();
+            return;
+        }
 
-        // Check if area has been dismissed before uploading
+        ChunkArea renderArea = section.getChunkArea();
         ChunkAreaManager chunkAreaManager = WorldRenderer.getInstance().getChunkAreaManager();
-        if (chunkAreaManager.getChunkArea(renderArea.index) != renderArea) {
-            compileResult.renderedLayers.values()
-                                        .forEach(UploadBuffer::release);
+        if (renderArea == null || chunkAreaManager == null || chunkAreaManager.getChunkArea(renderArea.index) != renderArea) {
+            compileResult.free();
+            return;
+        }
+
+        DrawBuffers drawBuffers = renderArea.getDrawBuffers();
+        if (drawBuffers == null) {
+            compileResult.free();
             return;
         }
 
@@ -191,12 +200,27 @@ public class TaskDispatcher {
         }
         else {
             UploadBuffer uploadBuffer = compileResult.renderedLayers.get(TerrainRenderType.TRANSLUCENT);
-            drawBuffers.upload(section, uploadBuffer, TerrainRenderType.TRANSLUCENT);
+            if (uploadBuffer != null) {
+                drawBuffers.upload(section, uploadBuffer, TerrainRenderType.TRANSLUCENT);
+            }
         }
     }
 
-    public boolean isIdle() {
-        return this.idleThreads == this.threads.length && this.compileResults.isEmpty();
+    public synchronized boolean isIdle() {
+        if (this.stopThreads || this.threads == null) {
+            return this.compileResults.isEmpty();
+        }
+        return this.idleThreads == this.threads.length
+                && this.highPriorityTasks.isEmpty()
+                && this.lowPriorityTasks.isEmpty()
+                && this.compileResults.isEmpty();
+    }
+
+    public void clearCompileResults() {
+        CompileResult result;
+        while ((result = this.compileResults.poll()) != null) {
+            result.free();
+        }
     }
 
     public void clearBatchQueue() {
@@ -213,6 +237,8 @@ public class TaskDispatcher {
                 chunkTask.cancel();
             }
         }
+
+        this.clearCompileResults();
     }
 
     public String getStats() {

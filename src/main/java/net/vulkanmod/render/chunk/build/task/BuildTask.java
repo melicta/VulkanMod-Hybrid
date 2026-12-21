@@ -33,11 +33,19 @@ import org.joml.Vector3f;
 public class BuildTask extends ChunkTask {
     @Nullable
     protected RenderRegion region;
+    private final int originX;
+    private final int originY;
+    private final int originZ;
+    private final int originGeneration;
 
     public BuildTask(RenderSection renderSection, RenderRegion renderRegion, Vector3d cameraPos, boolean highPriority) {
         super(renderSection, cameraPos);
         this.region = renderRegion;
         this.highPriority = highPriority;
+        this.originX = renderSection.xOffset();
+        this.originY = renderSection.yOffset();
+        this.originZ = renderSection.zOffset();
+        this.originGeneration = renderSection.getOriginGeneration();
     }
 
     public String name() {
@@ -47,7 +55,7 @@ public class BuildTask extends ChunkTask {
     public Result runTask(BuilderResources builderResources) {
         long startTime = System.nanoTime();
 
-        if (this.cancelled.get()) {
+        if (this.cancelled.get() || this.section.getOriginGeneration() != this.originGeneration) {
             return Result.CANCELLED;
         }
 
@@ -62,8 +70,8 @@ public class BuildTask extends ChunkTask {
         compiledSection.isCompletelyEmpty = compileResult.renderedLayers.isEmpty();
         compileResult.compiledSection = compiledSection;
 
-        if (this.cancelled.get()) {
-            compileResult.renderedLayers.values().forEach(UploadBuffer::release);
+        if (this.cancelled.get() || this.section.getOriginGeneration() != this.originGeneration) {
+            compileResult.free();
             return Result.CANCELLED;
         }
 
@@ -78,9 +86,9 @@ public class BuildTask extends ChunkTask {
     }
 
     private CompileResult compile(float camX, float camY, float camZ, BuilderResources builderResources) {
-        CompileResult compileResult = new CompileResult(this.section, true);
+        CompileResult compileResult = new CompileResult(this.section, true, this.originX, this.originY, this.originZ, this.originGeneration);
 
-        BlockPos startBlockPos = new BlockPos(section.xOffset(), section.yOffset(), section.zOffset()).immutable();
+        BlockPos startBlockPos = new BlockPos(this.originX, this.originY, this.originZ).immutable();
         VisGraph visGraph = new VisGraph();
 
         if (this.region == null) {
@@ -116,7 +124,7 @@ public class BuildTask extends ChunkTask {
         for (int y = 0; y < 16; ++y) {
             for (int z = 0; z < 16; ++z) {
                 for (int x = 0; x < 16; ++x) {
-                    blockPos.set(section.xOffset() + x, section.yOffset() + y, section.zOffset() + z);
+                    blockPos.set(this.originX + x, this.originY + y, this.originZ + z);
 
                     BlockState blockState = this.region.getBlockState(blockPos);
                     if (blockState.isSolidRender()) {

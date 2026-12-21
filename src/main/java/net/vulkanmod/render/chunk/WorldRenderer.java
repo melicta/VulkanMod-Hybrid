@@ -261,11 +261,12 @@ public class WorldRenderer {
             this.graphNeedsUpdate = true;
 
             this.renderDistance = this.minecraft.options.getEffectiveRenderDistance();
+            this.taskDispatcher.clearBatchQueue();
+            this.taskDispatcher.clearCompileResults();
             if (this.sectionGrid != null) {
                 this.sectionGrid.freeAllBuffers();
             }
 
-            this.taskDispatcher.clearBatchQueue();
             synchronized (this.globalBlockEntities) {
                 this.globalBlockEntities.clear();
             }
@@ -297,12 +298,14 @@ public class WorldRenderer {
         if (level != null) {
             this.allChanged();
         } else {
+            this.taskDispatcher.stopThreads();
+            this.taskDispatcher.clearBatchQueue();
+            this.taskDispatcher.clearCompileResults();
+
             if (this.sectionGrid != null) {
                 this.sectionGrid.freeAllBuffers();
                 this.sectionGrid = null;
             }
-
-            this.taskDispatcher.stopThreads();
 
             this.graphNeedsUpdate = true;
         }

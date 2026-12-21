@@ -23,6 +23,7 @@ import org.joml.Vector3d;
 
 import java.util.Collection;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class RenderSection {
     private ChunkArea chunkArea;
@@ -46,7 +47,8 @@ public class RenderSection {
 
     public long visibility;
 
-    public int xOffset, yOffset, zOffset;
+    public volatile int xOffset, yOffset, zOffset;
+    private final AtomicInteger originGeneration = new AtomicInteger();
 
     private volatile VoxelSectionData voxelSectionData;
 
@@ -69,6 +71,11 @@ public class RenderSection {
         this.xOffset = x;
         this.yOffset = y;
         this.zOffset = z;
+        this.originGeneration.incrementAndGet();
+    }
+
+    public int getOriginGeneration() {
+        return this.originGeneration.get();
     }
 
     public void addDir(int direction) {
@@ -387,6 +394,7 @@ public class RenderSection {
     }
 
     private void reset() {
+        this.originGeneration.incrementAndGet();
         this.cancelTasks();
         this.compileStatus.compiledSection = CompiledSection.UNCOMPILED;
         this.dirty = true;
