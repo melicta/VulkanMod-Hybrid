@@ -14,9 +14,11 @@ import net.vulkanmod.render.chunk.build.light.LightMode;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.IntStream;
 
 public abstract class Options {
@@ -52,6 +54,12 @@ public abstract class Options {
         page = new OptionPage(
                 Component.translatable("vulkanmod.options.pages.other").getString(),
                 Options.getOtherOpts()
+        );
+        optionPages.add(page);
+
+        page = new OptionPage(
+                Component.translatable("vulkanmod.options.pages.pathTracing").getString(),
+                Options.getPathTracingOpts()
         );
         optionPages.add(page);
 
@@ -454,6 +462,104 @@ public abstract class Options {
                                 .setTooltip(v -> Component.literal(
                                 Component.translatable("vulkanmod.options.deviceSelector.tooltip").getString() + ": " +
                                         DeviceManager.device.deviceName))
+                })
+        };
+    }
+
+    public static OptionBlock[] getPathTracingOpts() {
+        var upscalerOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.upscaler"),
+                HybridConfig.UpscalerMode.values(),
+                value -> config.hybridUpscaler = value.name().toLowerCase(Locale.ROOT),
+                () -> HybridConfig.UpscalerMode.parse(config.hybridUpscaler))
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case FSR3 -> "vulkanmod.options.hybrid.upscaler.fsr3";
+                    case DLSS -> "vulkanmod.options.hybrid.upscaler.dlss";
+                    case NONE -> "vulkanmod.options.hybrid.upscaler.none";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.upscaler.tooltip"));
+
+        var dlssPresetOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.dlssPreset"),
+                new String[]{"auto", "c", "e", "f", "j", "k"},
+                value -> config.hybridDlssPreset = value,
+                () -> {
+                    String current = config.hybridDlssPreset != null
+                            ? config.hybridDlssPreset.trim().toLowerCase(Locale.ROOT)
+                            : "auto";
+                    return switch (current) {
+                        case "c", "e", "f", "j", "k" -> current;
+                        default -> "auto";
+                    };
+                })
+                .setTranslator(v -> Component.literal(v.equals("auto")
+                        ? Component.translatable("vulkanmod.options.hybrid.dlssPreset.auto").getString()
+                        : v.toUpperCase(Locale.ROOT)))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.dlssPreset.tooltip"))
+                .setActivationFn(() -> upscalerOption.getNewValue() == HybridConfig.UpscalerMode.DLSS);
+        upscalerOption.setOnChange(dlssPresetOption::updateActiveState);
+
+        return new OptionBlock[]{
+                new OptionBlock("", new Option<?>[]{
+                        new SwitchOption(Component.translatable("vulkanmod.options.hybrid.enabled"),
+                                v -> config.hybridEnabled = v,
+                                () -> config.hybridEnabled)
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.enabled.tooltip"))
+                                .setImpact(PerformanceImpact.HIGH),
+                        upscalerOption,
+                        dlssPresetOption,
+                        new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.shadowResolution"),
+                                new Integer[]{1024, 2048, 4096},
+                                value -> config.hybridShadowResolution = value,
+                                () -> {
+                                    int res = config.hybridShadowResolution;
+                                    if (res <= 1024) return 1024;
+                                    if (res <= 2048) return 2048;
+                                    return 4096;
+                                })
+                                .setTranslator(v -> Component.literal(v + "x" + v))
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.shadowResolution.tooltip"))
+                                .setImpact(PerformanceImpact.MEDIUM)
+                }),
+                new OptionBlock("", new Option<?>[]{
+                        new RangeOption(Component.translatable("vulkanmod.options.hybrid.renderScale"),
+                                25, 100, 5,
+                                v -> Component.literal(v + "%"),
+                                v -> HybridConfig.setRenderScale(v * 0.01f),
+                                () -> Math.clamp(Math.round(HybridConfig.RENDER_SCALE * 100.0f), 25, 100))
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.renderScale.tooltip"))
+                                .setImpact(PerformanceImpact.HIGH),
+                        new RangeOption(Component.translatable("vulkanmod.options.hybrid.sharpness"),
+                                0, 100, 5,
+                                v -> Component.literal(String.format(Locale.ROOT, "%.2f", v * 0.01f)),
+                                v -> HybridConfig.setSharpness(v * 0.01f),
+                                () -> Math.clamp(Math.round(HybridConfig.SHARPNESS * 100.0f), 0, 100))
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.sharpness.tooltip"))
+                                .setImpact(PerformanceImpact.LOW),
+                        new SwitchOption(Component.translatable("vulkanmod.options.hybrid.jitter"),
+                                HybridConfig::setJitterEnabled,
+                                () -> HybridConfig.JITTER_ENABLED)
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.jitter.tooltip"))
+                                .setImpact(PerformanceImpact.LOW),
+                        new SwitchOption(Component.translatable("vulkanmod.options.hybrid.blockFog"),
+                                HybridConfig::setBlockFogEnabled,
+                                () -> HybridConfig.BLOCK_FOG_ENABLED)
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFog.tooltip"))
+                                .setImpact(PerformanceImpact.MEDIUM),
+                        new RangeOption(Component.translatable("vulkanmod.options.hybrid.blockFogCalibration"),
+                                0, 200, 5,
+                                v -> Component.literal(String.valueOf(v)),
+                                v -> HybridConfig.setBlockFogCalibration((float) v),
+                                () -> Math.clamp(Math.round(HybridConfig.BLOCK_FOG_CALIBRATION), 0, 200))
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFogCalibration.tooltip"))
+                                .setImpact(PerformanceImpact.LOW),
+                        new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.debugView"),
+                                HybridConfig.DebugView.values(),
+                                HybridConfig::setDebugView,
+                                () -> HybridConfig.DEBUG_VIEW)
+                                .setTranslator(v -> Component.literal(v.name()))
+                                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.debugView.tooltip"))
+                                .setImpact(PerformanceImpact.LOW)
                 })
         };
     }

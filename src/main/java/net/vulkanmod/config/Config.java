@@ -30,6 +30,17 @@ public class Config {
     public boolean backFaceCulling = true;
     public boolean textureAnimations = true;
 
+    public boolean hybridEnabled = false;
+    public float hybridRenderScale = 0.5f;
+    public String hybridUpscaler = "fsr3";
+    public String hybridDlssPreset = "auto";
+    public float hybridSharpness = 0.2f;
+    public boolean hybridJitter = true;
+    public int hybridShadowResolution = 4096;
+    public boolean hybridBlockFog = true;
+    public float hybridBlockFogCalibration = 40.0f;
+    public String hybridDebugView = "LIT";
+
     public void write() {
         if (!Files.exists(CONFIG_PATH.getParent())) {
             try {

@@ -2,11 +2,14 @@ package net.vulkanmod.vulkan.hybrid;
 
 import java.util.Locale;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.config.Config;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.framebuffer.SwapChain;
 
 /**
  * Runtime configuration for the hybrid G-Buffer / path-tracer pipeline.
- * Disabled by default so standard VulkanMod behavior is preserved unless
- * {@code -Dvulkanmod.hybrid=true} is provided (forwarded from Gradle CLI via {@code build.gradle}).
+ * Values load from {@link Initializer#CONFIG} (when available) and are always
+ * overridden by {@code -Dvulkanmod.hybrid.*} JVM system properties.
  */
 public final class HybridConfig {
 
@@ -58,33 +61,47 @@ public final class HybridConfig {
 		}
 	}
 
+	private static final Config STARTUP_CONFIG = Initializer.CONFIG;
+
 	public static final boolean ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid",
-		true
+		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridEnabled
 	);
-	public static final float RENDER_SCALE = parseScale(
-		System.getProperty("vulkanmod.hybrid.scale", "0.5")
+	public static float RENDER_SCALE = parseScale(
+		"vulkanmod.hybrid.scale",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRenderScale : 0.5f
 	);
-	public static final DebugView DEBUG_VIEW = DebugView.parse(
-		System.getProperty("vulkanmod.hybrid.debugView", "lit")
+	public static DebugView DEBUG_VIEW = DebugView.parse(
+		resolveString(
+			"vulkanmod.hybrid.debugView",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDebugView : "LIT",
+			"LIT"
+		)
 	);
 	public static final UpscalerMode UPSCALER_MODE = UpscalerMode.parse(
-		System.getProperty("vulkanmod.hybrid.upscaler", "fsr3")
+		resolveString(
+			"vulkanmod.hybrid.upscaler",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridUpscaler : "fsr3",
+			"fsr3"
+		)
 	);
-	public static final String DLSS_PRESET = System.getProperty(
+	public static final String DLSS_PRESET = resolveString(
 		"vulkanmod.hybrid.dlssPreset",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDlssPreset : "auto",
 		"auto"
 	);
 	public static final String DLSS_LIB_DIR = System.getProperty(
 		"vulkanmod.hybrid.dlssLibDir",
 		""
 	);
-	public static final float SHARPNESS = parseFloatClamped(
-		System.getProperty("vulkanmod.hybrid.sharpness", "0.2"),
+	public static float SHARPNESS = parseFloatProperty(
+		"vulkanmod.hybrid.sharpness",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridSharpness : 0.2f,
+		0.2f,
 		0.0f,
 		1.0f
 	);
-	public static final boolean JITTER_ENABLED = parseJitterEnabled();
+	public static boolean JITTER_ENABLED = parseJitterEnabled(STARTUP_CONFIG);
 	public static final String AUTO_SCREENSHOT = System.getProperty(
 		"vulkanmod.hybrid.autoScreenshot",
 		""
@@ -146,22 +163,25 @@ public final class HybridConfig {
 	 * block scattering). {@code -Dvulkanmod.hybrid.blockFog=false} disables the update/march
 	 * passes entirely and contributes zero to the final image.
 	 */
-	public static final boolean BLOCK_FOG_ENABLED = parseBooleanProperty(
+	public static boolean BLOCK_FOG_ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid.blockFog",
-		true
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridBlockFog
 	);
 	/**
 	 * Single global calibration scalar for the block-fog in-scatter (radiance per unit density).
 	 * Clear air stays visually clean; raise for a stronger lamp glow, lower to fade it out.
 	 */
-	public static final float BLOCK_FOG_CALIBRATION = parseFloatClamped(
-		System.getProperty("vulkanmod.hybrid.blockFogCalibration", "40.0"),
+	public static float BLOCK_FOG_CALIBRATION = parseFloatProperty(
+		"vulkanmod.hybrid.blockFogCalibration",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridBlockFogCalibration : 40.0f,
 		40.0f,
 		0.0f,
 		1024.0f
 	);
 
-	public static final int SHADOW_RESOLUTION = 4096;
+	public static final int SHADOW_RESOLUTION = parseShadowResolution(
+		STARTUP_CONFIG
+	);
 	public static final float SHADOW_DISTANCE = 96.0f;
 
 	public static final int MAT_SOLID = 1;
@@ -197,6 +217,70 @@ public final class HybridConfig {
 	public static final int MAX_EMISSIVE_LIGHTS = 4096;
 
 	private HybridConfig() {}
+
+	public static void setRenderScale(float scale) {
+		float clamped = Float.isFinite(scale)
+			? Math.max(0.25f, Math.min(1.0f, scale))
+			: 0.5f;
+		RENDER_SCALE = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRenderScale = clamped;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		Renderer renderer = Renderer.getInstance();
+		if (hwr != null && renderer != null) {
+			SwapChain swapChain = renderer.getSwapChain();
+			if (swapChain != null) {
+				int swapW = swapChain.getWidth();
+				int swapH = swapChain.getHeight();
+				if (swapW > 0 && swapH > 0) {
+					hwr.onResize(swapW, swapH);
+				}
+			}
+		}
+	}
+
+	public static void setSharpness(float sharpness) {
+		float clamped = Float.isFinite(sharpness)
+			? Math.max(0.0f, Math.min(1.0f, sharpness))
+			: 0.2f;
+		SHARPNESS = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridSharpness = clamped;
+		}
+	}
+
+	public static void setDebugView(DebugView view) {
+		DebugView resolved = view != null ? view : DebugView.LIT;
+		DEBUG_VIEW = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridDebugView = resolved.name();
+		}
+	}
+
+	public static void setJitterEnabled(boolean enabled) {
+		JITTER_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridJitter = enabled;
+		}
+	}
+
+	public static void setBlockFogEnabled(boolean enabled) {
+		BLOCK_FOG_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridBlockFog = enabled;
+		}
+	}
+
+	public static void setBlockFogCalibration(float calibration) {
+		float clamped = Float.isFinite(calibration)
+			? Math.max(0.0f, Math.min(1024.0f, calibration))
+			: 40.0f;
+		BLOCK_FOG_CALIBRATION = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridBlockFogCalibration = clamped;
+		}
+	}
 
 	public static void logStartupConfig() {
 		if (ENABLED) {
@@ -277,9 +361,27 @@ public final class HybridConfig {
 		}
 	}
 
-	private static float parseScale(String raw) {
+	private static String resolveString(
+		String key,
+		String cfgValue,
+		String fallback
+	) {
+		String raw = System.getProperty(key);
+		if (raw != null && !raw.isBlank()) {
+			return raw.trim();
+		}
+		if (cfgValue != null && !cfgValue.isBlank()) {
+			return cfgValue.trim();
+		}
+		return fallback;
+	}
+
+	private static float parseScale(String key, float cfgValue) {
+		String raw = System.getProperty(key);
 		if (raw == null || raw.isBlank()) {
-			return 0.5f;
+			return Float.isFinite(cfgValue)
+				? Math.max(0.25f, Math.min(1.0f, cfgValue))
+				: 0.5f;
 		}
 		try {
 			float scale = Float.parseFloat(raw.trim());
@@ -300,11 +402,31 @@ public final class HybridConfig {
 		}
 	}
 
-	private static boolean parseJitterEnabled() {
+	private static boolean parseJitterEnabled(Config cfg) {
 		if (System.getProperty("vulkanmod.hybrid.jitter") != null) {
 			return Boolean.getBoolean("vulkanmod.hybrid.jitter");
 		}
-		return UPSCALER_MODE != UpscalerMode.NONE;
+		if (UPSCALER_MODE == UpscalerMode.NONE) {
+			return false;
+		}
+		return cfg == null || cfg.hybridJitter;
+	}
+
+	private static int parseShadowResolution(Config cfg) {
+		String raw = System.getProperty("vulkanmod.hybrid.shadowResolution");
+		int res = cfg != null ? cfg.hybridShadowResolution : 4096;
+		if (raw != null && !raw.isBlank()) {
+			try {
+				res = Integer.parseInt(raw.trim());
+			} catch (NumberFormatException ignored) {
+				Initializer.LOGGER.warn(
+					"[HybridConfig] Invalid shadowResolution '{}'; using {}",
+					raw,
+					res
+				);
+			}
+		}
+		return Math.clamp(res, 1024, 8192);
 	}
 
 	private static boolean parseBooleanProperty(String key, boolean fallback) {
@@ -319,12 +441,19 @@ public final class HybridConfig {
 		};
 	}
 
-	private static float parseFloatClamped(
-		String raw,
+	private static float parseFloatProperty(
+		String key,
+		float cfgValue,
+		float fallback,
 		float minVal,
 		float maxVal
 	) {
-		return parseFloatClamped(raw, minVal, minVal, maxVal);
+		String raw = System.getProperty(key);
+		if (raw == null || raw.isBlank()) {
+			float base = Float.isFinite(cfgValue) ? cfgValue : fallback;
+			return Math.max(minVal, Math.min(maxVal, base));
+		}
+		return parseFloatClamped(raw, fallback, minVal, maxVal);
 	}
 
 	private static float parseFloatClamped(

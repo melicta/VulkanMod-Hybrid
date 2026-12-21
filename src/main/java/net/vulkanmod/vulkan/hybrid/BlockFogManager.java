@@ -87,6 +87,7 @@ public class BlockFogManager {
 
     private boolean pendingClear = true;
     private boolean halfFogInitialized = false;
+    private boolean wasBlockFogEnabled = false;
     private boolean hasPrevCell = false;
     private int prevCamCellX;
     private int prevCamCellY;
@@ -105,6 +106,17 @@ public class BlockFogManager {
 
     private void createImages() {
         if (HybridConfig.BLOCK_FOG_ENABLED) {
+            ensureVolumeImages();
+        }
+        this.halfFog = createHalfFog();
+        this.pendingClear = true;
+        this.halfFogInitialized = false;
+        this.wasBlockFogEnabled = HybridConfig.BLOCK_FOG_ENABLED;
+        this.hasPrevCell = false;
+    }
+
+    private void ensureVolumeImages() {
+        if (this.volume == null) {
             this.volume = VulkanImage.builder(EXTENT_X, EXTENT_Y, EXTENT_Z)
                     .setName("Hybrid BlockFogVolume")
                     .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
@@ -113,6 +125,10 @@ public class BlockFogManager {
                     .setLinearFiltering(true)
                     .setClamp(false)
                     .createVulkanImage();
+            this.pendingClear = true;
+            this.hasPrevCell = false;
+        }
+        if (this.meta == null) {
             this.meta = VulkanImage.builder(EXTENT_X, EXTENT_Y, EXTENT_Z)
                     .setName("Hybrid BlockFogMeta")
                     .setFormat(VK_FORMAT_R32_UINT)
@@ -120,11 +136,9 @@ public class BlockFogManager {
                     .setLinearFiltering(false)
                     .setClamp(true)
                     .createVulkanImage();
+            this.pendingClear = true;
+            this.hasPrevCell = false;
         }
-        this.halfFog = createHalfFog();
-        this.pendingClear = true;
-        this.halfFogInitialized = false;
-        this.hasPrevCell = false;
     }
 
     private VulkanImage createHalfFog() {
@@ -230,6 +244,10 @@ public class BlockFogManager {
             return;
         }
         if (!HybridConfig.BLOCK_FOG_ENABLED) {
+            if (this.wasBlockFogEnabled) {
+                this.halfFogInitialized = false;
+                this.wasBlockFogEnabled = false;
+            }
             if (!this.halfFogInitialized) {
                 try (MemoryStack stack = stackPush()) {
                     batchTransitionToGeneral(cmd, stack,
@@ -248,6 +266,8 @@ public class BlockFogManager {
             }
             return;
         }
+        this.wasBlockFogEnabled = true;
+        ensureVolumeImages();
         if (!isVolumeActive()) {
             return;
         }

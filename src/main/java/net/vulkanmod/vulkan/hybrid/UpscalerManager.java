@@ -140,15 +140,14 @@ public class UpscalerManager {
                 .setClamp(true)
                 .createVulkanImage();
 
-        if (HybridConfig.DEBUG_VIEW != HybridConfig.DebugView.LIT) {
-            this.ldrDisplay = VulkanImage.builder(1, 1)
-                    .setName("Hybrid LdrDisplayDummy")
-                    .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(true)
-                    .createVulkanImage();
-        }
+        // Always allocate the 1x1 dummy so toggling DEBUG_VIEW away from LIT at runtime never binds null.
+        this.ldrDisplay = VulkanImage.builder(1, 1)
+                .setName("Hybrid LdrDisplayDummy")
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
 
         int bw0 = Math.max(1, this.renderWidth / 2);
         int bh0 = Math.max(1, this.renderHeight / 2);

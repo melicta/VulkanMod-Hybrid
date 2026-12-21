@@ -7,10 +7,19 @@ import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.AreaEffectCloud;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
@@ -18,10 +27,12 @@ import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.DrawBuffers;
+import net.vulkanmod.render.chunk.build.task.CompiledSection;
 import net.vulkanmod.render.chunk.util.StaticQueue;
 import net.vulkanmod.render.shader.PipelineConfigs;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.engine.VkGpuTexture;
+import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
@@ -29,9 +40,11 @@ import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
+import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
+import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
 import net.vulkanmod.vulkan.texture.SamplerManager;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
@@ -49,6 +62,7 @@ import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkViewport;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -72,6 +86,9 @@ public class ShadowMap {
     private static final float SHADOW_Z_NEAR = -192.0f;
     private static final float SHADOW_Z_FAR = 112.0f;
     private static final long TICK_IDLE_THRESHOLD_NS = 250_000_000L;
+    private static final int MAX_PROXIES = 512;
+    private static final int PROXY_STRIDE_BYTES = 32; // vec4 minCamRel + vec4 maxCamRel
+    private static final float ENTITY_PROXY_XZ_INSET = 0.045f;
 
     private static final MappedBuffer shadowVPBuffer = new MappedBuffer(16 * Float.BYTES);
     private static final MappedBuffer sunDirectionBuffer = new MappedBuffer(3 * Float.BYTES);
@@ -96,6 +113,9 @@ public class ShadowMap {
     private long atlasCutoutSampler;
     private GraphicsPipeline shadowPipeline;
     private GraphicsPipeline shadowSolidPipeline;
+    private GraphicsPipeline shadowProxyPipeline;
+    private StorageBufferDescriptor proxyBufferDesc;
+    private StorageBuffer[] proxyBuffers;
     private GraphicsPipeline coloredShadowPipeline;
     private IndirectBuffer[] indirectBuffers;
 
@@ -261,6 +281,25 @@ public class ShadowMap {
                 DEPTH_FORMAT
         );
 
+        // Depth-only instanced entity / block-entity proxy shadow pipeline.
+        this.proxyBufferDesc = new StorageBufferDescriptor(1, "ShadowProxiesBuf", VK_SHADER_STAGE_VERTEX_BIT);
+        PipelineConfig proxyConfig = PipelineConfig.builder()
+                .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_proxy")
+                .addUB(PipelineConfig.UB.builder(0, VK_SHADER_STAGE_VERTEX_BIT)
+                        .addUniform("mat4", "ShadowVP")
+                        .build())
+                .build();
+
+        this.shadowProxyPipeline = PipelineManager.createHybridPipeline(
+                "shadow_proxy",
+                "hybrid",
+                proxyConfig,
+                CustomVertexFormat.NONE,
+                new int[0],
+                DEPTH_FORMAT,
+                this.proxyBufferDesc
+        );
+
         this.coloredShadowImage = VulkanImage.builder(COLORED_RESOLUTION, COLORED_RESOLUTION)
                 .setName("Hybrid ColoredShadowMap")
                 .setFormat(COLORED_FORMAT)
@@ -321,6 +360,8 @@ public class ShadowMap {
 
         Renderer renderer = Renderer.getInstance();
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
+        int frameIndex = Renderer.getCurrentFrame();
+        int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
 
         renderer.endRenderPass(cmd);
         renderer.setActiveTargetSignature(2);
@@ -333,6 +374,7 @@ public class ShadowMap {
             beginDynamicRendering(cmd, stack);
             try {
                 drawShadowGeometry(renderer, cmd, camX, camY, camZ);
+                drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
             } finally {
                 try {
                     vkCmdEndRenderingKHR(cmd);
@@ -1099,6 +1141,244 @@ public class ShadowMap {
         );
     }
 
+    private int gatherShadowProxies(ClientLevel level, int frameIndex, double camX, double camY, double camZ, float partialTick) {
+        if (level == null || !this.skyLightActive || this.shadowProxyPipeline == null) {
+            return 0;
+        }
+        StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
+        if (proxyBuf == null) {
+            return 0;
+        }
+        long basePtr = proxyBuf.getDataPtr();
+        final double maxDistSq = (double) DISTANCE * (double) DISTANCE;
+
+        final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
+        final float m01 = this.shadowVP.m01(), m11 = this.shadowVP.m11(), m21 = this.shadowVP.m21(), m31 = this.shadowVP.m31();
+        final float m02 = this.shadowVP.m02(), m12 = this.shadowVP.m12(), m22 = this.shadowVP.m22(), m32 = this.shadowVP.m32();
+        final float absM00 = Math.abs(m00), absM10 = Math.abs(m10), absM20 = Math.abs(m20);
+        final float absM01 = Math.abs(m01), absM11 = Math.abs(m11), absM21 = Math.abs(m21);
+        final float absM02 = Math.abs(m02), absM12 = Math.abs(m12), absM22 = Math.abs(m22);
+
+        int count = 0;
+
+        Minecraft mc = Minecraft.getInstance();
+        boolean firstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+        Entity cameraEntity = mc != null ? mc.getCameraEntity() : null;
+
+        for (Entity entity : level.entitiesForRendering()) {
+            if (count >= MAX_PROXIES) {
+                break;
+            }
+            if (entity == null || entity.isRemoved() || entity.isInvisible()) {
+                continue;
+            }
+            if (entity instanceof ExperienceOrb || entity instanceof AreaEffectCloud || entity instanceof Display) {
+                continue;
+            }
+            if (firstPerson && entity == cameraEntity) {
+                continue;
+            }
+
+            double ix = Mth.lerp(partialTick, entity.xo, entity.getX());
+            double iy = Mth.lerp(partialTick, entity.yo, entity.getY());
+            double iz = Mth.lerp(partialTick, entity.zo, entity.getZ());
+            double dx = ix - camX;
+            double dy = iy - camY;
+            double dz = iz - camZ;
+            if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
+                continue;
+            }
+
+            AABB bb = entity.getBoundingBox();
+            double shiftX = (ix - entity.getX()) - camX;
+            double shiftY = (iy - entity.getY()) - camY;
+            double shiftZ = (iz - entity.getZ()) - camZ;
+            float minX = (float) (bb.minX + shiftX);
+            float minY = (float) (bb.minY + shiftY);
+            float minZ = (float) (bb.minZ + shiftZ);
+            float maxX = (float) (bb.maxX + shiftX);
+            float maxY = (float) (bb.maxY + shiftY);
+            float maxZ = (float) (bb.maxZ + shiftZ);
+
+            float wx = maxX - minX;
+            float wz = maxZ - minZ;
+            float insetX = Math.min(ENTITY_PROXY_XZ_INSET, wx * 0.35f);
+            float insetZ = Math.min(ENTITY_PROXY_XZ_INSET, wz * 0.35f);
+            minX += insetX;
+            maxX -= insetX;
+            minZ += insetZ;
+            maxZ -= insetZ;
+
+            if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
+                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
+                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
+                count++;
+            }
+        }
+
+        for (int i = 0; i < this.activeAreaCount && count < MAX_PROXIES; i++) {
+            ChunkArea area = this.activeAreas[i];
+            if (area == null || area.index >= this.areaQueues.length) {
+                continue;
+            }
+            StaticQueue<RenderSection> queue = this.areaQueues[area.index];
+            if (queue == null || queue.size() == 0) {
+                continue;
+            }
+            for (RenderSection section : queue) {
+                if (count >= MAX_PROXIES) {
+                    break;
+                }
+                CompiledSection compiled = section.getCompiledSection();
+                if (compiled == null || compiled == CompiledSection.UNCOMPILED) {
+                    continue;
+                }
+                List<BlockEntity> blockEntities = compiled.getBlockEntities();
+                for (BlockEntity be : blockEntities) {
+                    if (count >= MAX_PROXIES) {
+                        break;
+                    }
+                    if (be == null || be.isRemoved()) {
+                        continue;
+                    }
+                    BlockPos pos = be.getBlockPos();
+                    double dx = (pos.getX() + 0.5) - camX;
+                    double dy = (pos.getY() + 0.5) - camY;
+                    double dz = (pos.getZ() + 0.5) - camZ;
+                    if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
+                        continue;
+                    }
+                    BlockState state = be.getBlockState();
+                    if (state.isSolidRender()) {
+                        continue;
+                    }
+                    VoxelShape shape = state.getShape(level, pos);
+                    if (shape.isEmpty()) {
+                        continue;
+                    }
+                    AABB bb = shape.bounds();
+                    double shiftX = pos.getX() - camX;
+                    double shiftY = pos.getY() - camY;
+                    double shiftZ = pos.getZ() - camZ;
+                    float minX = (float) (bb.minX + shiftX);
+                    float minY = (float) (bb.minY + shiftY);
+                    float minZ = (float) (bb.minZ + shiftZ);
+                    float maxX = (float) (bb.maxX + shiftX);
+                    float maxY = (float) (bb.maxY + shiftY);
+                    float maxZ = (float) (bb.maxZ + shiftZ);
+
+                    if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
+                            m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
+                            absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
+                        count++;
+                    }
+                }
+            }
+        }
+
+        return count;
+    }
+
+    private static boolean writeProxyBoxIfVisible(
+            long basePtr, int index,
+            float minX, float minY, float minZ,
+            float maxX, float maxY, float maxZ,
+            float m00, float m10, float m20, float m30,
+            float m01, float m11, float m21, float m31,
+            float m02, float m12, float m22, float m32,
+            float absM00, float absM10, float absM20,
+            float absM01, float absM11, float absM21,
+            float absM02, float absM12, float absM22
+    ) {
+        if (maxX <= minX || maxY <= minY || maxZ <= minZ) {
+            return false;
+        }
+        float cx = 0.5f * (minX + maxX);
+        float cy = 0.5f * (minY + maxY);
+        float cz = 0.5f * (minZ + maxZ);
+        float hx = 0.5f * (maxX - minX);
+        float hy = 0.5f * (maxY - minY);
+        float hz = 0.5f * (maxZ - minZ);
+
+        float ndcX = m00 * cx + m10 * cy + m20 * cz + m30;
+        float ex = absM00 * hx + absM10 * hy + absM20 * hz + 0.001f;
+        if (ndcX + ex < -1.0f || ndcX - ex > 1.0f) {
+            return false;
+        }
+        float ndcY = m01 * cx + m11 * cy + m21 * cz + m31;
+        float ey = absM01 * hx + absM11 * hy + absM21 * hz + 0.001f;
+        if (ndcY + ey < -1.0f || ndcY - ey > 1.0f) {
+            return false;
+        }
+        float ndcZ = m02 * cx + m12 * cy + m22 * cz + m32;
+        float ez = absM02 * hx + absM12 * hy + absM22 * hz + 0.001f;
+        if (ndcZ + ez < 0.0f || ndcZ - ez > 1.0f) {
+            return false;
+        }
+
+        long ptr = basePtr + (long) index * PROXY_STRIDE_BYTES;
+        MemoryUtil.memPutFloat(ptr, minX);
+        MemoryUtil.memPutFloat(ptr + 4L, minY);
+        MemoryUtil.memPutFloat(ptr + 8L, minZ);
+        MemoryUtil.memPutFloat(ptr + 12L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 16L, maxX);
+        MemoryUtil.memPutFloat(ptr + 20L, maxY);
+        MemoryUtil.memPutFloat(ptr + 24L, maxZ);
+        MemoryUtil.memPutFloat(ptr + 28L, 0.0f);
+        return true;
+    }
+
+    private void drawShadowProxies(Renderer renderer, VkCommandBuffer cmd, int frameIndex, int proxyCount) {
+        if (proxyCount <= 0 || this.shadowProxyPipeline == null || this.proxyBufferDesc == null) {
+            return;
+        }
+        StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
+        if (proxyBuf == null) {
+            return;
+        }
+
+        GlStateManager._disableBlend();
+        VRenderSystem.enableCull();
+        VRenderSystem.setDepthFun(VK_COMPARE_OP_LESS_OR_EQUAL);
+        GlStateManager._enableDepthTest();
+        GlStateManager._depthMask(true);
+        VRenderSystem.colorMask(false, false, false, false);
+        GlStateManager._disablePolygonOffset();
+        VRenderSystem.setPrimitiveTopologyGL(org.lwjgl.opengl.GL11.GL_TRIANGLES);
+        VRenderSystem.setPolygonModeGL(org.lwjgl.opengl.GL11.GL_FILL);
+
+        try {
+            this.proxyBufferDesc.setBuffer(proxyBuf);
+            renderer.bindGraphicsPipeline(this.shadowProxyPipeline);
+            renderer.uploadAndBindUBOs(this.shadowProxyPipeline);
+            vkCmdDraw(cmd, 36, proxyCount, 0, 0);
+        } finally {
+            VRenderSystem.colorMask(true, true, true, true);
+        }
+    }
+
+    private StorageBuffer getProxyBuffer(int frameIndex) {
+        int framesNum = Renderer.getFramesNum();
+        if (framesNum <= 0 || frameIndex < 0 || frameIndex >= framesNum) {
+            return null;
+        }
+        if (this.proxyBuffers == null || this.proxyBuffers.length != framesNum) {
+            if (this.proxyBuffers != null) {
+                for (StorageBuffer buf : this.proxyBuffers) {
+                    if (buf != null) {
+                        buf.scheduleFree();
+                    }
+                }
+            }
+            this.proxyBuffers = new StorageBuffer[framesNum];
+            long bufferBytes = (long) MAX_PROXIES * PROXY_STRIDE_BYTES;
+            for (int i = 0; i < framesNum; i++) {
+                this.proxyBuffers[i] = new StorageBuffer("Hybrid ShadowProxies_" + i, bufferBytes, MemoryTypes.HOST_MEM);
+            }
+        }
+        return this.proxyBuffers[frameIndex];
+    }
+
     private IndirectBuffer getIndirectBuffer(int frameIndex) {
         int framesNum = Renderer.getFramesNum();
         if (this.indirectBuffers == null || this.indirectBuffers.length != framesNum) {
@@ -1126,6 +1406,14 @@ public class ShadowMap {
             }
             this.indirectBuffers = null;
         }
+        if (this.proxyBuffers != null) {
+            for (StorageBuffer buf : this.proxyBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.proxyBuffers = null;
+        }
         if (this.shadowPipeline != null) {
             this.shadowPipeline.cleanUp();
             this.shadowPipeline = null;
@@ -1134,6 +1422,11 @@ public class ShadowMap {
             this.shadowSolidPipeline.cleanUp();
             this.shadowSolidPipeline = null;
         }
+        if (this.shadowProxyPipeline != null) {
+            this.shadowProxyPipeline.cleanUp();
+            this.shadowProxyPipeline = null;
+        }
+        this.proxyBufferDesc = null;
         if (this.coloredShadowPipeline != null) {
             this.coloredShadowPipeline.cleanUp();
             this.coloredShadowPipeline = null;
