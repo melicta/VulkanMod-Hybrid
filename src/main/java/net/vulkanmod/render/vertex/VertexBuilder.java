@@ -20,6 +20,9 @@ public interface VertexBuilder {
 
     void normal(long ptr, int normal);
 
+    default void initMaterialAttr(long ptr, int materialAttr) {
+    }
+
     int getStride();
 
     class DefaultVertexBuilder implements VertexBuilder {
@@ -88,7 +91,13 @@ public interface VertexBuilder {
 
         @Override
         public void normal(long ptr, int normal) {
-            MemoryUtil.memPutInt(ptr + 16, normal);
+            int existing = MemoryUtil.memGetInt(ptr + 16);
+            MemoryUtil.memPutInt(ptr + 16, (existing & 0xFF000000) | (normal & 0x00FFFFFF));
+        }
+
+        @Override
+        public void initMaterialAttr(long ptr, int materialAttr) {
+            MemoryUtil.memPutInt(ptr + 16, (materialAttr & 0xFF) << 24);
         }
 
         @Override

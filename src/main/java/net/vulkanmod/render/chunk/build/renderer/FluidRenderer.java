@@ -66,7 +66,7 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
         TerrainRenderType renderType = TerrainRenderType.get(ItemBlockRenderTypes.getRenderLayer(fluidState));
         renderType = TerrainRenderType.getRemapped(renderType);
         TerrainBuilder terrainBuilder = this.resources.builderPack.builder(renderType);
-        terrainBuilder.setBlockAttributes(blockState);
+        terrainBuilder.setFluidAttributes(fluidState);
         TerrainBufferBuilder bufferBuilder = terrainBuilder.getBufferBuilder(QuadFacing.UNDEFINED.ordinal());
 
         // Fallback to water/lava in case there's no handler
@@ -425,13 +425,13 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
     }
 
     private int calculateNormal(ModelQuad quad, boolean flip) {
-        float ax = quad.getX(1) - quad.getX(0);
-        float ay = quad.getY(1) - quad.getY(0);
-        float az = quad.getZ(1) - quad.getZ(0);
+        float ax = quad.getX(2) - quad.getX(0);
+        float ay = quad.getY(2) - quad.getY(0);
+        float az = quad.getZ(2) - quad.getZ(0);
 
-        float bx = quad.getX(3) - quad.getX(0);
-        float by = quad.getY(3) - quad.getY(0);
-        float bz = quad.getZ(3) - quad.getZ(0);
+        float bx = quad.getX(3) - quad.getX(1);
+        float by = quad.getY(3) - quad.getY(1);
+        float bz = quad.getZ(3) - quad.getZ(1);
 
         float nx = ay * bz - az * by;
         float ny = az * bx - ax * bz;

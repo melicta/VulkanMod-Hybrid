@@ -24,6 +24,7 @@ import net.vulkanmod.render.chunk.build.color.BlockColorRegistry;
 import net.vulkanmod.render.chunk.build.frapi.VulkanModRenderer;
 import net.vulkanmod.render.chunk.build.light.LightPipeline;
 import net.vulkanmod.render.chunk.build.light.data.QuadLightData;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jetbrains.annotations.Nullable;
 import net.vulkanmod.render.chunk.build.frapi.helper.ColorHelper;
 import net.vulkanmod.render.chunk.build.frapi.mesh.EncodingFormat;
@@ -231,7 +232,9 @@ public abstract class AbstractBlockRenderContext extends AbstractRenderContext {
 			for (int i = 0; i < 4; i++) {
 				quad.color(i, ColorHelper.multiplyRGB(quad.color(i), data.br[i]));
 //				quad.lightmap(i, LightTexture.FULL_BRIGHT);
-				data.lm[i] = LightTexture.FULL_BRIGHT;
+				data.lm[i] = HybridConfig.ENABLED
+						? ((data.lm[i] & 0xFFFF0000) | 0x000000F0)
+						: LightTexture.FULL_BRIGHT;
 			}
 		} else {
 			for (int i = 0; i < 4; i++) {

@@ -39,7 +39,7 @@ layout (location = 1) in vec2 texCoord0;
 layout (location = 2) in vec3 worldNormal;
 layout (location = 3) in vec3 camRelPos;
 layout (location = 4) in flat uint materialAttr;
-layout (location = 5) in flat uint skyLightRaw;
+layout (location = 5) in float skyLightNorm;
 layout (location = 6) in flat float fadeFactor;
 
 layout (location = 0) out vec4 outHdrColor;
@@ -202,7 +202,7 @@ void main() {
     if (dot(N, V) < 0.0) {
         N = -N;
     }
-    float skyLight = float(skyLightRaw & 0xFu) / 15.0;
+    float skyLight = clamp(skyLightNorm, 0.0, 1.0);
     vec3 sunDir = normalize(TranslucentSunDir4.xyz);
     float timeSec = TranslucentCamTime4.w;
     vec3 worldPos = TranslucentCamTime4.xyz + camRelPos;

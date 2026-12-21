@@ -33,7 +33,7 @@ layout (location = 1) out vec2 texCoord0;
 layout (location = 2) out vec3 worldNormal;
 layout (location = 3) out vec3 camRelPos;
 layout (location = 4) out flat uint materialAttr;
-layout (location = 5) out flat uint skyLightRaw;
+layout (location = 5) out float skyLightNorm;
 layout (location = 6) out flat float fadeFactor;
 
 const float UV_INV = 1.0 / 32768.0;
@@ -58,6 +58,6 @@ void main() {
     worldNormal = normalLen > 0.001 ? (decodedNormal / normalLen) : vec3(0.0, 1.0, 0.0);
 
     materialAttr = (PackedAttr >> 24) & 0xFFu;
-    skyLightRaw = (uint(Position.a) >> 12) & 0xFu;
+    skyLightNorm = clamp(float((uint(Position.a) >> 8) & 0xFFu) * (1.0 / 240.0), 0.0, 1.0);
     fadeFactor = SectionFadeFactors[gl_InstanceIndex >> 2][gl_InstanceIndex & 3];
 }

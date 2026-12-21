@@ -11,7 +11,7 @@ layout (binding = 1) uniform UB1 {
     float FogSkyEnd;
     float FogCloudsEnd;
     float AlphaCutout;
-    ivec2 TextureSize;
+    vec2 TextureSize;
     vec2 TexelSize;
     int UseRgss;
 };

@@ -113,6 +113,30 @@ public final class VoxelBlockClassifier {
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.BLUE_CANDLE, 0x4878FF);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.GREEN_CANDLE, 0x58C048);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.RED_CANDLE, 0xFF4438);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.FURNACE, 0xFF8828);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.BLAST_FURNACE, 0xFF9830);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SMOKER, 0xFF7A24);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.LAVA_CAULDRON, 0xFF5A10);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.REDSTONE_ORE, 0xFF2818);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.DEEPSLATE_REDSTONE_ORE, 0xFF2818);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.FIRE, 0xFF8C24);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SOUL_FIRE, 0x38D8E8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES, 0xFFD060);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES_PLANT, 0xFFD060);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.EXPOSED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WEATHERED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.OXIDIZED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WAXED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WAXED_EXPOSED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WAXED_WEATHERED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WAXED_OXIDIZED_COPPER_BULB, 0xFFAA44);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SEA_PICKLE, 0xB8F8B8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.GLOW_LICHEN, 0x80B090);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CONDUIT, 0x60F0F8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.ENCHANTING_TABLE, 0x60C8FF);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.BREWING_STAND, 0xFFB858);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.ENDER_CHEST, 0x5A2E88);
     }
 
     private VoxelBlockClassifier() {
@@ -144,7 +168,16 @@ public final class VoxelBlockClassifier {
         int emission = isLava ? 15 : Math.min(15, Math.max(0, state.getLightEmission()));
 
         int type;
-        if (emission > 0) {
+        if (state.is(Blocks.LIGHT)) {
+            if (emission <= 0 && !hasFluid) {
+                return 0;
+            }
+            // Do not emit solid occupancy for invisible light blocks.
+            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
+            if (emission > 0) {
+                return VoxelSectionData.packVoxel(type, emission, 0xFFF4DC);
+            }
+        } else if (emission > 0) {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
             if (outExtra != null && outExtra.length >= 3) {
                 outExtra[2] = resolveFogParams(state, isLava);
@@ -175,8 +208,13 @@ public final class VoxelBlockClassifier {
                     }
                 }
             }
-        } else if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid) {
+        } else if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid
+                && (state.is(Blocks.BARRIER)
+                        || state.is(Blocks.STRUCTURE_VOID)
+                        || (state.getCollisionShape(region, pos).isEmpty() && state.getShape(region, pos).isEmpty()))) {
             return 0;
+        } else if (state.is(Blocks.POWDER_SNOW)) {
+            type = HybridConfig.VOXEL_TYPE_SOLID;
         } else if (!hasFluid && state.isSolidRender()) {
             // Fast path for ~95% of opaque full cubes (stone, deepslate, dirt, planks, ores):
             // skips tag checks, ItemBlockRenderTypes HashMap lookup, collision shape, and AABB allocation.
@@ -187,7 +225,10 @@ public final class VoxelBlockClassifier {
                 || state.getBlock() instanceof StainedGlassPaneBlock
                 || state.is(Blocks.TINTED_GLASS)) {
             type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
-        } else if (hasFluid || ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT) {
+        } else if (isSeeThroughTransparent(state)) {
+            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
+        } else if (ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT
+                || (hasFluid && state.getCollisionShape(region, pos).isEmpty())) {
             type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
         } else if (!state.is(Blocks.SNOW) && state.getCollisionShape(region, pos).isEmpty()) {
             // Non-solid cross foliage (short grass, ferns, flowers, rails) should not cast 1m solid voxel shadows.
@@ -250,7 +291,7 @@ public final class VoxelBlockClassifier {
             return 0xF2F6FC;
         }
 
-        if (!fluidState.isEmpty() && fluidState.is(FluidTags.WATER)) {
+        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && !fluidState.isEmpty() && fluidState.is(FluidTags.WATER)) {
             try {
                 return BiomeColors.getAverageWaterColor(region, pos) & 0x00FFFFFF;
             } catch (Exception ignored) {
@@ -296,6 +337,25 @@ public final class VoxelBlockClassifier {
         }
         STATIC_COLOR_CACHE.putIfAbsent(state, col);
         return col;
+    }
+
+    private static boolean isSeeThroughTransparent(BlockState state) {
+        if (state.getLightBlock() != 0 || state.canOcclude()) {
+            return false;
+        }
+        return state.is(Blocks.GLASS)
+                || state.is(Blocks.GLASS_PANE)
+                || state.is(Blocks.IRON_BARS)
+                || state.is(Blocks.SPAWNER)
+                || state.is(Blocks.TRIAL_SPAWNER)
+                || state.is(Blocks.COPPER_GRATE)
+                || state.is(Blocks.EXPOSED_COPPER_GRATE)
+                || state.is(Blocks.WEATHERED_COPPER_GRATE)
+                || state.is(Blocks.OXIDIZED_COPPER_GRATE)
+                || state.is(Blocks.WAXED_COPPER_GRATE)
+                || state.is(Blocks.WAXED_EXPOSED_COPPER_GRATE)
+                || state.is(Blocks.WAXED_WEATHERED_COPPER_GRATE)
+                || state.is(Blocks.WAXED_OXIDIZED_COPPER_GRATE);
     }
 
     private static int clampNibble(int v) {

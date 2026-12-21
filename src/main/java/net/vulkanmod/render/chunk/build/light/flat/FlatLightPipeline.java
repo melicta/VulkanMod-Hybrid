@@ -9,6 +9,7 @@ import net.vulkanmod.render.chunk.build.light.data.LightDataAccess;
 import net.vulkanmod.render.chunk.build.light.LightPipeline;
 import net.vulkanmod.render.chunk.build.light.data.QuadLightData;
 import net.vulkanmod.render.model.quad.ModelQuadFlags;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 
 import java.util.Arrays;
 
@@ -42,7 +43,13 @@ public class FlatLightPipeline implements LightPipeline {
             if ((flags & ModelQuadFlags.IS_ALIGNED) != 0 || ((flags & ModelQuadFlags.IS_PARALLEL) != 0 && unpackFC(this.lightCache.get(pos)))) {
                 lightmap = getLightmap(pos, lightFace);
             } else {
-                lightmap = getEmissiveLightmap(this.lightCache.get(pos));
+                int word = this.lightCache.get(pos);
+                if (HybridConfig.ENABLED && unpackEM(word)) {
+                    int lm = LightDataAccess.getLightmap(word);
+                    lightmap = (lm & 0xFFFF0000) | 0x000000F0;
+                } else {
+                    lightmap = getEmissiveLightmap(word);
+                }
             }
         }
 
@@ -55,6 +62,11 @@ public class FlatLightPipeline implements LightPipeline {
 
         // Check emissivity of the origin state
         if (unpackEM(word)) {
+            if (HybridConfig.ENABLED) {
+                int adjWord = this.lightCache.get(pos, SimpleDirection.of(face));
+                int lm = LightDataAccess.getLightmap(adjWord);
+                return (lm & 0xFFFF0000) | 0x000000F0;
+            }
             return LightTexture.FULL_BRIGHT;
         }
 

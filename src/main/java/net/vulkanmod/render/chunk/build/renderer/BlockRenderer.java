@@ -83,47 +83,53 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         final boolean emissive = quad.emissive();
         final boolean vanillaShade = quad.shadeMode() == ShadeMode.VANILLA;
 
-        TerrainBuilder terrainBuilder = getBufferBuilder(quad.renderLayer());
+        TerrainRenderType effectiveRenderType = effectiveQuadRenderType(quad.renderLayer());
+        TerrainBuilder terrainBuilder = getBufferBuilder(quad.renderLayer(), effectiveRenderType);
 
         LightPipeline lightPipeline = ao ? this.smoothLightPipeline : this.flatLightPipeline;
 
         tintQuad(quad);
         shadeQuad(quad, lightPipeline, emissive, vanillaShade);
 
+        TerrainBufferBuilder bb = null;
         int prevAttr = -1;
         if (emissive) {
-            TerrainBufferBuilder bb = terrainBuilder.getBufferBuilder(
-                    (renderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
+            bb = terrainBuilder.getBufferBuilder(
+                    (effectiveRenderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
                             ? QuadFacing.UNDEFINED.ordinal()
                             : quad.getQuadFacing().ordinal()
             );
             prevAttr = bb.getMaterialAttr();
-            if ((prevAttr & 0xF) != HybridConfig.MAT_EMISSIVE) {
-                bb.setMaterialAttr((15 << 4) | HybridConfig.MAT_EMISSIVE);
+            int currentEmission = (prevAttr >>> 4) & 0xF;
+            int quadEmission = 15;
+            if (quadEmission > currentEmission || (prevAttr & 0xF) != HybridConfig.MAT_EMISSIVE) {
+                bb.setMaterialAttr((quadEmission << 4) | HybridConfig.MAT_EMISSIVE);
             } else {
                 prevAttr = -1;
             }
         }
 
-        bufferQuad(terrainBuilder, this.pos, quad, this.quadLightData);
-
-        if (prevAttr != -1) {
-            TerrainBufferBuilder bb = terrainBuilder.getBufferBuilder(
-                    (renderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
-                            ? QuadFacing.UNDEFINED.ordinal()
-                            : quad.getQuadFacing().ordinal()
-            );
-            bb.setMaterialAttr(prevAttr);
+        try {
+            bufferQuad(terrainBuilder, effectiveRenderType, this.pos, quad, this.quadLightData);
+        } finally {
+            if (prevAttr != -1) {
+                bb.setMaterialAttr(prevAttr);
+            }
         }
     }
 
-    private TerrainBuilder getBufferBuilder(ChunkSectionLayer layer) {
+    private TerrainRenderType effectiveQuadRenderType(ChunkSectionLayer layer) {
+        if (layer == null) {
+            return this.renderType;
+        }
+        return TerrainRenderType.getRemapped(TerrainRenderType.get(layer));
+    }
+
+    private TerrainBuilder getBufferBuilder(ChunkSectionLayer layer, TerrainRenderType effectiveRenderType) {
         if (layer == null) {
             return this.terrainBuilder;
         } else {
-            TerrainRenderType renderType = TerrainRenderType.get(layer);
-            renderType = TerrainRenderType.getRemapped(renderType);
-            TerrainBuilder bufferBuilder = this.resources.builderPack.builder(renderType);
+            TerrainBuilder bufferBuilder = this.resources.builderPack.builder(effectiveRenderType);
             bufferBuilder.setBlockAttributes(this.blockState);
 
             return bufferBuilder;
@@ -131,9 +137,13 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     }
 
     public void bufferQuad(TerrainBuilder terrainBuilder, Vector3f pos, ModelQuadView quad, QuadLightData quadLightData) {
+        bufferQuad(terrainBuilder, this.renderType, pos, quad, quadLightData);
+    }
+
+    private void bufferQuad(TerrainBuilder terrainBuilder, TerrainRenderType effectiveRenderType, Vector3f pos, ModelQuadView quad, QuadLightData quadLightData) {
         QuadFacing quadFacing = quad.getQuadFacing();
 
-        if (renderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling) {
+        if (effectiveRenderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling) {
             quadFacing = QuadFacing.UNDEFINED;
         }
 

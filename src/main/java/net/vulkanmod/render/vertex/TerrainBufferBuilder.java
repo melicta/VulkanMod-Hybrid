@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.vertex.format.I32_SNorm;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.util.ColorUtil;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.system.MemoryUtil;
 
@@ -104,10 +105,12 @@ public class TerrainBufferBuilder implements VertexConsumer {
 
 	@Override
 	public VertexConsumer addVertex(float x, float y, float z) {
+		this.ensureCapacity(this.vertexSize);
 		this.elementPtr = this.bufferPtr + this.nextElementByte;
 		this.endVertex();
 
 		this.vertexBuilder.position(this.elementPtr, x, y, z);
+		this.vertexBuilder.initMaterialAttr(this.elementPtr, this.materialAttr);
 
 		return this;
 	}
@@ -123,7 +126,7 @@ public class TerrainBufferBuilder implements VertexConsumer {
 
     @Override
     public VertexConsumer setColor(int color) {
-        this.vertexBuilder.color(this.elementPtr, color);
+        this.vertexBuilder.color(this.elementPtr, ColorUtil.ARGB.toRGBA(color));
 
         return this;
     }
@@ -162,6 +165,9 @@ public class TerrainBufferBuilder implements VertexConsumer {
 
 	@Override
 	public VertexConsumer setUv2(int i, int j) {
+		int packedLight = (i & 0xFFFF) | ((j & 0xFFFF) << 16);
+		this.vertexBuilder.light(this.elementPtr, packedLight);
+
 		return this;
 	}
 }

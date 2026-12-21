@@ -13,7 +13,7 @@ layout (binding = 1) uniform UB1 {
     float FogSkyEnd;
     float FogCloudsEnd;
     float AlphaCutout;
-    ivec2 TextureSize;
+    vec2 TextureSize;
     vec2 TexelSize;
     int UseRgss;
 };
@@ -24,7 +24,7 @@ layout (location = 2) in vec3 worldNormal;
 layout (location = 3) in vec4 currUnjitteredClip;
 layout (location = 4) in vec4 prevUnjitteredClip;
 layout (location = 5) in flat uint materialAttr;
-layout (location = 6) in flat uint skyLightRaw;
+layout (location = 6) in float skyLightNorm;
 layout (location = 7) in flat float fadeFactor;
 
 layout (location = 0) out vec4 gAlbedo;
@@ -35,13 +35,14 @@ layout (location = 3) out vec4 gEmissive;
 const uint MAT_EMISSIVE = 4u;
 
 vec2 sampleNearestUV(vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {
-    vec2 uvTexelCoords = uv / pixelSize;
+    vec2 safePixelSize = max(pixelSize, vec2(1e-6));
+    vec2 uvTexelCoords = uv / safePixelSize;
     vec2 texelCenter = round(uvTexelCoords) - 0.5;
     vec2 texelOffset = uvTexelCoords - texelCenter;
 
-    texelOffset = (texelOffset - 0.5) * pixelSize / max(texelScreenSize, vec2(1e-6)) + 0.5;
+    texelOffset = (texelOffset - 0.5) * safePixelSize / max(texelScreenSize, vec2(1e-6)) + 0.5;
     texelOffset = clamp(texelOffset, 0.0, 1.0);
-    return (texelCenter + texelOffset) * pixelSize;
+    return (texelCenter + texelOffset) * safePixelSize;
 }
 
 vec4 sampleTerrainAlbedo(vec2 uv) {
@@ -55,7 +56,7 @@ vec4 sampleTerrainAlbedo(vec2 uv) {
 void main() {
     vec4 albedo = sampleTerrainAlbedo(texCoord0);
 
-    vec3 normal = normalize(worldNormal);
+    vec3 normal = length(worldNormal) > 1e-6 ? normalize(worldNormal) : vec3(0.0, 1.0, 0.0);
 
     uint materialId = materialAttr & 0xFu;
     if (materialId == 0u) {
@@ -64,13 +65,18 @@ void main() {
     uint emissionLevel = (materialAttr >> 4) & 0xFu;
 
     float currW = abs(currUnjitteredClip.w) > 1e-6 ? currUnjitteredClip.w : 1e-6;
-    float prevW = abs(prevUnjitteredClip.w) > 1e-6 ? prevUnjitteredClip.w : 1e-6;
-    vec2 currNdc = currUnjitteredClip.xy / currW;
-    vec2 prevNdc = prevUnjitteredClip.xy / prevW;
-    vec2 currUV = vec2(currNdc.x, -currNdc.y) * 0.5 + 0.5;
-    vec2 prevUV = vec2(prevNdc.x, -prevNdc.y) * 0.5 + 0.5;
+    vec2 currNDC = currUnjitteredClip.xy / currW;
+    vec2 currUV = vec2(currNDC.x * 0.5 + 0.5, 0.5 - currNDC.y * 0.5);
+    vec2 motion;
+    if (prevUnjitteredClip.w > 1e-4) {
+        vec2 prevNDC = prevUnjitteredClip.xy / prevUnjitteredClip.w;
+        vec2 prevUV = vec2(prevNDC.x * 0.5 + 0.5, 0.5 - prevNDC.y * 0.5);
+        motion = clamp(currUV - prevUV, vec2(-16.0), vec2(16.0));
+    } else {
+        motion = vec2(2.0, 2.0); // off-screen sentinel for behind-camera vertices
+    }
 
-    float packedMatSky = float(materialId) + float(skyLightRaw & 0xFu) * (1.0 / 16.0);
+    float packedMatSky = float(materialId) + clamp(skyLightNorm, 0.0, 1.0) * (15.0 / 16.0);
 
     float emissionStrength = float(emissionLevel) / 15.0;
     if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
@@ -85,6 +91,6 @@ void main() {
 
     gAlbedo = vec4(albedo.rgb, albedo.a * fadeFactor);
     gNormalMat = vec4(normal, packedMatSky);
-    gMotion = currUV - prevUV;
+    gMotion = motion;
     gEmissive = vec4(emissiveColor, emissionStrength);
 }

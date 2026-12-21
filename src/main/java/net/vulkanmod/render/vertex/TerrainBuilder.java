@@ -184,28 +184,33 @@ public class TerrainBuilder {
     }
 
     public void setBlockAttributes(BlockState blockState) {
-        int attr = classifyBlockAttributes(blockState);
+        int attr = classifyBlockGeometryAttributes(blockState);
+        for (TerrainBufferBuilder bufferBuilder : this.bufferBuilders) {
+            bufferBuilder.setMaterialAttr(attr);
+        }
+    }
+
+    public void setFluidAttributes(FluidState fluidState) {
+        int attr = classifyFluidAttributes(fluidState);
         for (TerrainBufferBuilder bufferBuilder : this.bufferBuilders) {
             bufferBuilder.setMaterialAttr(attr);
         }
     }
 
     public static int classifyBlockAttributes(BlockState blockState) {
+        return classifyBlockGeometryAttributes(blockState);
+    }
+
+    public static int classifyBlockGeometryAttributes(BlockState blockState) {
         if (blockState == null) {
             return HybridConfig.MAT_SOLID;
         }
 
         int lightEmission = Math.min(15, Math.max(0, blockState.getLightEmission()));
-        FluidState fluidState = blockState.getFluidState();
 
         int materialId;
-        if (lightEmission > 0 || fluidState.is(FluidTags.LAVA)) {
+        if (lightEmission > 0) {
             materialId = HybridConfig.MAT_EMISSIVE;
-            if (lightEmission == 0) {
-                lightEmission = 15;
-            }
-        } else if (fluidState.is(FluidTags.WATER)) {
-            materialId = HybridConfig.MAT_WATER;
         } else if (blockState.getBlock() instanceof StainedGlassBlock
                 || blockState.getBlock() instanceof StainedGlassPaneBlock
                 || blockState.is(Blocks.TINTED_GLASS)) {
@@ -228,6 +233,26 @@ public class TerrainBuilder {
         }
 
         return ((lightEmission & 0xF) << 4) | (materialId & 0xF);
+    }
+
+    public static int classifyFluidAttributes(FluidState fluidState) {
+        if (fluidState == null || fluidState.isEmpty()) {
+            return HybridConfig.MAT_SOLID;
+        }
+
+        if (fluidState.is(FluidTags.LAVA)) {
+            int lightEmission = Math.min(15, Math.max(0, fluidState.createLegacyBlock().getLightEmission()));
+            if (lightEmission == 0) {
+                lightEmission = 15;
+            }
+            return ((lightEmission & 0xF) << 4) | (HybridConfig.MAT_EMISSIVE & 0xF);
+        }
+
+        if (fluidState.is(FluidTags.WATER)) {
+            return HybridConfig.MAT_WATER;
+        }
+
+        return HybridConfig.MAT_SOLID;
     }
 
     public record DrawState(int vertexSize, int indexCount, VertexFormat.IndexType indexType,
