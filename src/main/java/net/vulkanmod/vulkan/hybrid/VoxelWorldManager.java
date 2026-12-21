@@ -67,6 +67,7 @@ public class VoxelWorldManager {
     private final long[] slotRevision = new long[TOTAL_SLOTS];
 
     private final VulkanImage[] uploadWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] supermaskReadBatch = new VulkanImage[1];
     private final VulkanImage[] supermaskWriteBatch = new VulkanImage[1];
     private final VulkanImage[] postSupermaskReadBatch = new VulkanImage[2];
 
@@ -275,12 +276,11 @@ public class VoxelWorldManager {
 
             this.uploadPipeline.dispatch(cmd, frameIndex, 2, 2, batchCount * 2);
 
-            // Transition voxelOccupancy GENERAL -> SHADER_READ_ONLY_OPTIMAL: acts as both the
-            // compute-write -> compute-read barrier for dirty supermask rebuild and leaves it ready
-            // for downstream GI/DirectLight/Froxel sampling.
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.voxelOccupancy);
+            // Transition voxelOccupancy GENERAL -> SHADER_READ_ONLY_OPTIMAL (keeping fragment visibility)
+            // batched with voxelSupermask -> GENERAL for dirty supermask rebuild.
+            this.supermaskReadBatch[0] = this.voxelOccupancy;
             this.supermaskWriteBatch[0] = this.voxelSupermask;
-            VulkanImage.batchTransitionToCompute(stack, cmd, null, this.supermaskWriteBatch);
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.supermaskReadBatch, this.supermaskWriteBatch, true);
 
             this.supermaskHeaderDesc.setBuffer(headerBuf);
             this.supermaskOccDesc.setImage(this.voxelOccupancy);

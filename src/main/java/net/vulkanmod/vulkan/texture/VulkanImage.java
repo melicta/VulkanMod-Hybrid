@@ -350,6 +350,17 @@ public class VulkanImage {
      */
     public static void batchTransitionToCompute(MemoryStack stack, VkCommandBuffer cmd,
                                                 VulkanImage[] readImages, VulkanImage[] writeImages) {
+        batchTransitionToCompute(stack, cmd, readImages, writeImages, false);
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} preparing {@code readImages} for
+     * {@code SHADER_READ_ONLY_OPTIMAL} reads (optionally also visible to fragment shaders) and
+     * {@code writeImages} for {@code GENERAL} compute writes.
+     */
+    public static void batchTransitionToCompute(MemoryStack stack, VkCommandBuffer cmd,
+                                                VulkanImage[] readImages, VulkanImage[] writeImages,
+                                                boolean readInFragment) {
         int maxCount = (readImages != null ? readImages.length : 0)
                 + (writeImages != null ? writeImages.length : 0);
         if (maxCount == 0) {
@@ -357,6 +368,10 @@ public class VulkanImage {
         }
         VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(maxCount, stack);
         int count = 0;
+
+        long readDstStage = readInFragment
+                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
+                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
 
         if (readImages != null) {
             for (VulkanImage image : readImages) {
@@ -381,7 +396,7 @@ public class VulkanImage {
                 }
                 fillBarrier2(barriers.get(count++), image,
                         srcStage, srcAccess,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        readDstStage, VK_ACCESS_2_SHADER_READ_BIT_KHR,
                         oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 image.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
@@ -411,6 +426,52 @@ public class VulkanImage {
                         oldLayout, VK_IMAGE_LAYOUT_GENERAL);
                 image.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
             }
+        }
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+            dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dependencyInfo.pImageMemoryBarriers(barriers);
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+        }
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} preparing images for
+     * {@code GENERAL} compute read-write access.
+     */
+    public static void batchTransitionToComputeReadWrite(MemoryStack stack, VkCommandBuffer cmd,
+                                                         VulkanImage... images) {
+        if (images == null || images.length == 0) {
+            return;
+        }
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(images.length, stack);
+        int count = 0;
+
+        for (VulkanImage image : images) {
+            if (image == null) {
+                continue;
+            }
+            int oldLayout = image.currentLayout;
+            long srcStage;
+            long srcAccess;
+            if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            } else {
+                srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            }
+            fillBarrier2(barriers.get(count++), image,
+                    srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                    oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+            image.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
 
         if (count > 0) {

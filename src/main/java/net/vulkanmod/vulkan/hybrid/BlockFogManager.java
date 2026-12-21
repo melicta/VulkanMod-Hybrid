@@ -9,6 +9,8 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -79,6 +81,9 @@ public class BlockFogManager {
     private ImageDescriptor mDepthDesc;
     private ImageDescriptor mVolumeDesc;
     private ImageDescriptor mOutFogDesc;
+
+    private final VulkanImage[] marchReadBatch = new VulkanImage[1];
+    private final VulkanImage[] marchWriteBatch = new VulkanImage[1];
 
     private boolean pendingClear = true;
     private boolean halfFogInitialized = false;
@@ -211,8 +216,9 @@ public class BlockFogManager {
                 // Keep the half-res target in a valid sampled layout (zero-filled once) so the
                 // composite descriptor can always reference it without a layout hazard.
                 if (!this.halfFogInitialized) {
-                    transitionToGeneral(cmd, stack, this.halfFog,
-                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                    batchTransitionToGeneral(cmd, stack,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                            this.halfFog);
                     clearImage(cmd, stack, this.halfFog, 0.0f);
                     this.halfFog.transitionLayout2(
                             stack, cmd,
@@ -247,22 +253,14 @@ public class BlockFogManager {
             if (this.pendingClear) {
                 long dstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
                 long dstAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-                transitionToGeneral(cmd, stack, this.volume, dstStage, dstAccess);
-                transitionToGeneral(cmd, stack, this.meta, dstStage, dstAccess);
+                batchTransitionToGeneral(cmd, stack, dstStage, dstAccess, this.volume, this.meta);
                 clearImage(cmd, stack, this.volume, 0.0f);
                 clearImage(cmd, stack, this.meta, 0);
                 // Make the transfer clears visible to the update dispatch.
-                long computeStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                long computeAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-                clearDoneBarrier(cmd, stack, this.volume, computeStage, computeAccess);
-                clearDoneBarrier(cmd, stack, this.meta, computeStage, computeAccess);
+                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
                 this.pendingClear = false;
             } else {
-                long computeRw = VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-                transitionToGeneral(cmd, stack, this.volume,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, computeRw);
-                transitionToGeneral(cmd, stack, this.meta,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, computeRw);
+                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
             }
 
             this.uParamsDesc.setBuffer(paramsBuf);
@@ -279,9 +277,9 @@ public class BlockFogManager {
             this.updatePipeline.dispatch(cmd, frameIndex,
                     (EXTENT_X / 2) / LOCAL_X, (EXTENT_Y / 2) / LOCAL_Y, (EXTENT_Z / 4) / LOCAL_Z);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.volume);
-            transitionToGeneral(cmd, stack, this.halfFog,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+            this.marchReadBatch[0] = this.volume;
+            this.marchWriteBatch[0] = this.halfFog;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.marchReadBatch, this.marchWriteBatch);
 
             this.mParamsDesc.setBuffer(paramsBuf);
             this.mDepthDesc.setImage(gbuffer.getDepth());
@@ -292,7 +290,7 @@ public class BlockFogManager {
             int gy = (this.giHeight + 7) / 8;
             this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.halfFog);
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.halfFog);
             this.halfFogInitialized = true;
         }
     }
@@ -325,49 +323,47 @@ public class BlockFogManager {
         vkCmdClearColorImage(cmd, image.getId(), VK_IMAGE_LAYOUT_GENERAL, clear, range);
     }
 
-    /** Layout transition to GENERAL, with configurable destination stage/access. */
-    private static void transitionToGeneral(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image,
-                                            long dstStage, long dstAccess) {
-        int oldLayout = image.getCurrentLayout();
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+    /** Batched layout transition to GENERAL, with configurable destination stage/access. */
+    private static void batchTransitionToGeneral(VkCommandBuffer cmd, MemoryStack stack,
+                                                 long dstStage, long dstAccess, VulkanImage... images) {
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(images.length, stack);
+        for (int i = 0; i < images.length; i++) {
+            VulkanImage image = images[i];
+            int oldLayout = image.getCurrentLayout();
+            long srcStage;
+            long srcAccess;
+            if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            } else {
+                srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            }
+            org.lwjgl.vulkan.VkImageMemoryBarrier2 barrier = barriers.get(i);
+            barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+            barrier.srcStageMask(srcStage);
+            barrier.srcAccessMask(srcAccess);
+            barrier.dstStageMask(dstStage);
+            barrier.dstAccessMask(dstAccess);
+            barrier.oldLayout(oldLayout);
+            barrier.newLayout(VK_IMAGE_LAYOUT_GENERAL);
+            barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrier.image(image.getId());
+            barrier.subresourceRange().aspectMask(image.aspect);
+            barrier.subresourceRange().baseMipLevel(0);
+            barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+            barrier.subresourceRange().baseArrayLayer(0);
+            barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+            image.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
         }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                dstStage, dstAccess,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    /** Barrier after a transfer clear on a GENERAL image, making the writes visible to compute. */
-    private static void clearDoneBarrier(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image,
-                                         long dstStage, long dstAccess) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                dstStage, dstAccess,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
+        VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+        dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        dependencyInfo.pImageMemoryBarriers(barriers);
+        vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
     }
 
     public VulkanImage getHalfFog() {

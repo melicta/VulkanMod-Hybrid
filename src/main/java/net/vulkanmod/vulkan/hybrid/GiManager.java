@@ -18,7 +18,6 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import java.nio.FloatBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -78,6 +77,11 @@ public class GiManager {
     private ImageDescriptor pNormalDesc;
     private ImageDescriptor pInGiDesc;
     private ImageDescriptor pOutGiPrefDesc;
+
+    private final VulkanImage[] diffuseReadBatch = new VulkanImage[1];
+    private final VulkanImage[] diffuseWriteBatch = new VulkanImage[1];
+    private final VulkanImage[] prefilterReadBatch = new VulkanImage[1];
+    private final VulkanImage[] prefilterWriteBatch = new VulkanImage[1];
 
     private int frameCounter = 0;
     private boolean hasIrcHistory = false;
@@ -254,7 +258,7 @@ public class GiManager {
             GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
             Renderer.pushDebugSection("Hybrid_IrcUpdate");
 
-            transitionToComputeReadWrite(cmd, stack, this.ircVolume);
+            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.ircVolume);
 
             this.iParamsDesc.setBuffer(paramsBuf);
             this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -268,8 +272,6 @@ public class GiManager {
             int ircGz = fullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
             this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.ircVolume);
-
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
 
@@ -277,7 +279,10 @@ public class GiManager {
             GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
             Renderer.pushDebugSection("Hybrid_DiffuseGI");
 
-            transitionToComputeWrite(cmd, stack, this.giDiffuseHalf);
+            // Keep fragment visibility on ircVolume (TranslucentPassManager samples it in fragment).
+            this.diffuseReadBatch[0] = this.ircVolume;
+            this.diffuseWriteBatch[0] = this.giDiffuseHalf;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.diffuseReadBatch, this.diffuseWriteBatch, true);
 
             this.gParamsDesc.setBuffer(paramsBuf);
             this.gLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -298,8 +303,9 @@ public class GiManager {
             int giGy = (this.giHeight + 7) / 8;
             this.diffusePipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.giDiffuseHalf);
-            transitionToComputeWrite(cmd, stack, this.giPrefilteredHalf);
+            this.prefilterReadBatch[0] = this.giDiffuseHalf;
+            this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
 
             StorageBuffer preBuf = this.prefilterParamsBuffers[frameIndex];
             long pPtr = preBuf.getDataPtr();
@@ -319,7 +325,7 @@ public class GiManager {
             this.pOutGiPrefDesc.setImage(this.giPrefilteredHalf);
             this.prefilterPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.giPrefilteredHalf);
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.giPrefilteredHalf);
 
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
@@ -407,61 +413,6 @@ public class GiManager {
         MemoryUtil.memPutInt(ptr + 324L, dSecY);
         MemoryUtil.memPutInt(ptr + 328L, dSecZ);
         MemoryUtil.memPutInt(ptr + 332L, HybridConfig.SHADOW_RESOLUTION);
-    }
-
-    private static void transitionToComputeReadWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionToComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeScreenTargets() {

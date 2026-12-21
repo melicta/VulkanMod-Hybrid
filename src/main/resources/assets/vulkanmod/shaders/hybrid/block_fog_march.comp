@@ -70,15 +70,12 @@ void main() {
 
     vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
     vec2 ndcXY = vec2(fullUV.x * 2.0 - 1.0, 1.0 - fullUV.y * 2.0);
-    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
-    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
-
-    float tEnd = MARCH_RANGE;
-    if (depth < 0.999999) {
-        vec4 worldH = params.invCurrMVP * vec4(ndcXY, depth, 1.0);
-        tEnd = min(length(worldH.xyz / worldH.w), MARCH_RANGE);
-    }
+    bool isSky = (depth >= 0.999999);
+    vec4 worldH = params.invCurrMVP * vec4(ndcXY, isSky ? 0.5 : depth, 1.0);
+    vec3 camRel = worldH.xyz / worldH.w;
+    float camDist = length(camRel);
+    vec3 rayDir = camRel / max(camDist, 1e-6);
+    float tEnd = isSky ? MARCH_RANGE : min(camDist, MARCH_RANGE);
     if (tEnd <= 0.05) {
         imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, 0.0));
         return;
