@@ -104,6 +104,8 @@ public final class VoxelBlockClassifier {
         FOG_PROFILES.put(Blocks.PEARLESCENT_FROGLIGHT, new FogProfile(0.80f, 15.0f));
         FOG_PROFILES.put(Blocks.CAMPFIRE, new FogProfile(0.80f, 13.0f));
         FOG_PROFILES.put(Blocks.SOUL_CAMPFIRE, new FogProfile(0.65f, 12.0f));
+        FOG_PROFILES.put(Blocks.FIRE, new FogProfile(0.75f, 12.0f));
+        FOG_PROFILES.put(Blocks.SOUL_FIRE, new FogProfile(0.60f, 11.0f));
         FOG_PROFILES.put(Blocks.NETHER_PORTAL, new FogProfile(0.55f, 14.0f));
         FOG_PROFILES.put(Blocks.RESPAWN_ANCHOR, new FogProfile(0.75f, 14.0f));
         FOG_PROFILES.put(Blocks.END_PORTAL, new FogProfile(0.55f, 13.0f));

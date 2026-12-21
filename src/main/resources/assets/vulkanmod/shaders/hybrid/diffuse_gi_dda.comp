@@ -415,7 +415,7 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
         return vec3(0.055, 0.018, 0.012);
     }
     if (dimMode == 2) {
-        return vec3(0.022, 0.016, 0.038);
+        return vec3(0.030, 0.024, 0.050);
     }
     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
     vec3 horizon = mix(vec3(0.025, 0.04, 0.09), vec3(0.45, 0.58, 0.78), dayFactor);

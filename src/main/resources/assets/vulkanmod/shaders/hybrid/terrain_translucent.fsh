@@ -19,7 +19,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 LightGridOriginInfo;
     mat4 ModelViewMat;
     vec4 TranslucentEnvFog4;     // rgb = envFogColor (sRGB), w = nightVisionScale
-    vec4 TranslucentEnvMeta4;    // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = 0
+    vec4 TranslucentEnvMeta4;    // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = renderDistBlocks
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -249,7 +249,10 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, out vec3 haze) {
         return exp(-max(dist - 6.0, 0.0) * 0.16);
     }
     if (dimMode == 1 || dimMode == 2) {
-        float horizonStart = (dimMode == 1) ? 110.0 : 165.0;
+        float renderDistBlocks = (TranslucentEnvMeta4.w > 0.0) ? TranslucentEnvMeta4.w : 256.0;
+        float horizonStart = (dimMode == 1)
+                ? max(renderDistBlocks * 0.45, 48.0)
+                : max(renderDistBlocks * 0.65, 64.0);
         float falloff = (dimMode == 1) ? 0.016 : 0.010;
         float farFade = exp(-max(dist - horizonStart, 0.0) * falloff);
         if (farFade >= 0.999) {

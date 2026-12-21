@@ -747,9 +747,10 @@ public class UpscalerManager {
         MemoryUtil.memPutFloat(ptr + 28L, emaAlpha);
         Minecraft mc = Minecraft.getInstance();
         int hasSkyLight = (mc != null && mc.level != null && !mc.level.dimensionType().hasSkyLight()) ? 0 : 1;
+        int dimMode = ShadowMap.getDimensionMode(mc != null ? mc.level : null);
         MemoryUtil.memPutInt(ptr + 32L, isSrgb);
         MemoryUtil.memPutInt(ptr + 36L, hasSkyLight);
-        MemoryUtil.memPutInt(ptr + 40L, 0);
+        MemoryUtil.memPutInt(ptr + 40L, dimMode);
         MemoryUtil.memPutInt(ptr + 44L, 0);
     }
 

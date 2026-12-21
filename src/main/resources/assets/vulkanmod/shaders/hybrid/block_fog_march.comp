@@ -76,6 +76,13 @@ void main() {
     float camDist = length(camRel);
     vec3 rayDir = camRel / max(camDist, 1e-6);
     float tEnd = isSky ? MARCH_RANGE : min(camDist, MARCH_RANGE);
+    int envFlags = params.voxelOriginMod.w;
+    int dimMode = envFlags & 0xF;
+    int fogMode = (envFlags >> 4) & 0xF;
+    if (fogMode >= 2) {
+        imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, tEnd));
+        return;
+    }
     if (tEnd <= 0.05) {
         imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, 0.0));
         return;
@@ -96,6 +103,11 @@ void main() {
         float density;
         if (underwater) {
             density = UNDERWATER_DENSITY;
+        } else if (dimMode == 1) {
+            float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
+            density = 0.0045 + 0.0035 * heightMask;
+        } else if (dimMode == 2) {
+            density = 0.0022;
         } else {
             float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
             density = 0.00065 + 0.0014 * heightMask;

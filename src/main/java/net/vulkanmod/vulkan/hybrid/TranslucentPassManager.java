@@ -445,11 +445,15 @@ public class TranslucentPassManager {
                 .put(2, this.envFogRgbScratch[2])
                 .put(3, nightVisionScale);
 
+        float renderDistBlocks = (mc != null && mc.options != null)
+                ? (mc.options.getEffectiveRenderDistance() * 16.0f)
+                : 256.0f;
+
         envMeta4Buffer.buffer.asFloatBuffer()
                 .put(0, (float) dimMode)
                 .put(1, (float) fogMode)
                 .put(2, hasSkyLight ? 1.0f : 0.0f)
-                .put(3, 0.0f);
+                .put(3, renderDistBlocks);
     }
 
     private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {

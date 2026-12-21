@@ -505,7 +505,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
         return vec3(0.055, 0.016, 0.010) * rayTint;
     }
     if (dimMode == 2) {
-        return vec3(0.018, 0.014, 0.032) * rayTint;
+        return vec3(0.030, 0.024, 0.050) * rayTint;
     }
 
     // Downward or horizontal rays that run out of steps inside a large cave must never inject sky.
