@@ -30,6 +30,7 @@ public class DescriptorSets {
     private long[] sets;
     private long currentSet;
     private int currentIdx = -1;
+    private boolean frameReset = false;
 
     private final long[] boundUBs;
     private final ImageDescriptor.State[] boundTextures;
@@ -170,6 +171,15 @@ public class DescriptorSets {
     }
 
     private void updateDescriptorSet(MemoryStack stack, UniformBuffer uniformBuffer) {
+        if (this.frameReset) {
+            this.frameReset = false;
+            // Reuse sets[0] from the previous use of this frame-in-flight if all bindings still match.
+            if (this.currentIdx == 0 && !needsUpdate(uniformBuffer)) {
+                this.currentSet = this.sets[0];
+                return;
+            }
+            this.currentIdx = -1;
+        }
 
         // Check if update is needed
         if (!needsUpdate(uniformBuffer))
@@ -361,7 +371,12 @@ public class DescriptorSets {
     }
 
     public void resetIdx() {
-        this.currentIdx = -1;
+        if (this.pipeline.buffers.isEmpty() && this.currentIdx >= 0 && this.sets != null && this.sets.length > 0) {
+            this.frameReset = true;
+        } else {
+            this.currentIdx = -1;
+            this.frameReset = false;
+        }
     }
 
     public void cleanUp() {
