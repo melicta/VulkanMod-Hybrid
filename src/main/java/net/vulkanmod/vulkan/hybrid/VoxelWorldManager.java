@@ -18,7 +18,6 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
-import org.lwjgl.vulkan.VkMemoryBarrier2;
 
 import java.util.Arrays;
 
@@ -66,6 +65,10 @@ public class VoxelWorldManager {
     private final int[] slotWorldSecY = new int[TOTAL_SLOTS];
     private final int[] slotWorldSecZ = new int[TOTAL_SLOTS];
     private final long[] slotRevision = new long[TOTAL_SLOTS];
+
+    private final VulkanImage[] uploadWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] supermaskWriteBatch = new VulkanImage[1];
+    private final VulkanImage[] postSupermaskReadBatch = new VulkanImage[2];
 
     private int originSecX;
     private int originSecY;
@@ -159,7 +162,6 @@ public class VoxelWorldManager {
 
         SectionGrid sectionGrid = WorldRenderer.getInstance().getSectionGrid();
         if (sectionGrid == null) {
-            ensureShaderReadLayouts(cmd);
             return;
         }
 
@@ -184,12 +186,14 @@ public class VoxelWorldManager {
 
         int batchCount = 0;
         int dataUploads = 0;
+        int payloadIntOffset = 0;
 
+        scan:
         for (int sy = this.originSecY; sy < this.originSecY + WINDOW_SECTIONS; sy++) {
             for (int sz = this.originSecZ; sz < this.originSecZ + WINDOW_SECTIONS; sz++) {
                 for (int sx = this.originSecX; sx < this.originSecX + WINDOW_SECTIONS; sx++) {
                     if (batchCount >= MAX_BATCH_SECTIONS) {
-                        break;
+                        break scan;
                     }
 
                     int slot = slotIndex(sx, sy, sz);
@@ -218,7 +222,7 @@ public class VoxelWorldManager {
 
                     VoxelSectionData vox = section.getVoxelSectionData();
                     if (vox == null) {
-                        if (!sameCoords || this.slotRevision[slot] == Long.MIN_VALUE) {
+                        if (!sameCoords || this.slotRevision[slot] != REVISION_UNCOMPILED) {
                             writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
                             setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
                         }
@@ -230,16 +234,20 @@ public class VoxelWorldManager {
                             writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
                             setSlotState(slot, sx, sy, sz, vox.revision);
                         } else if (dataUploads < MAX_DATA_UPLOADS_PER_FRAME) {
-                            int payloadIntOffset = dataUploads * VoxelSectionData.VOXELS_PER_SECTION * 2;
-                            long dstAddr = payloadPtr + (long) payloadIntOffset * Integer.BYTES;
                             int[] aabbData = vox.aabbData;
-                            for (int i = 0; i < VoxelSectionData.VOXELS_PER_SECTION; i++) {
-                                long pairAddr = dstAddr + (long) i * 2L * Integer.BYTES;
-                                MemoryUtil.memPutInt(pairAddr, vox.voxelData[i]);
-                                MemoryUtil.memPutInt(pairAddr + Integer.BYTES,
-                                        aabbData != null ? aabbData[i] : VoxelSectionData.FULL_AABB);
+                            long dstAddr = payloadPtr + (long) payloadIntOffset * Integer.BYTES;
+                            MemoryUtil.memIntBuffer(dstAddr, VoxelSectionData.VOXELS_PER_SECTION).put(vox.voxelData);
+                            int headerOffset;
+                            if (aabbData != null) {
+                                MemoryUtil.memIntBuffer(dstAddr + (long) VoxelSectionData.VOXELS_PER_SECTION * Integer.BYTES,
+                                        VoxelSectionData.VOXELS_PER_SECTION).put(aabbData);
+                                headerOffset = payloadIntOffset | 0x40000000;
+                                payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION * 2;
+                            } else {
+                                headerOffset = payloadIntOffset;
+                                payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION;
                             }
-                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, payloadIntOffset);
+                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, headerOffset);
                             setSlotState(slot, sx, sy, sz, vox.revision);
                             dataUploads++;
                         }
@@ -249,7 +257,6 @@ public class VoxelWorldManager {
         }
 
         if (batchCount == 0) {
-            ensureShaderReadLayouts(cmd);
             return;
         }
 
@@ -257,8 +264,9 @@ public class VoxelWorldManager {
         Renderer.pushDebugSection("Hybrid_VoxelUpload");
 
         try (MemoryStack stack = stackPush()) {
-            transitionForComputeWrite(cmd, stack, this.voxelOccupancy);
-            transitionForComputeWrite(cmd, stack, this.voxelAlbedoEmit);
+            this.uploadWriteBatch[0] = this.voxelOccupancy;
+            this.uploadWriteBatch[1] = this.voxelAlbedoEmit;
+            VulkanImage.batchTransitionToCompute(stack, cmd, null, this.uploadWriteBatch);
 
             this.uploadHeaderDesc.setBuffer(headerBuf);
             this.uploadPayloadDesc.setBuffer(payloadBuf);
@@ -270,16 +278,18 @@ public class VoxelWorldManager {
             // Transition voxelOccupancy GENERAL -> SHADER_READ_ONLY_OPTIMAL: acts as both the
             // compute-write -> compute-read barrier for dirty supermask rebuild and leaves it ready
             // for downstream GI/DirectLight/Froxel sampling.
-            transitionFromComputeToShaderRead(cmd, stack, this.voxelOccupancy);
-            transitionForComputeWrite(cmd, stack, this.voxelSupermask);
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.voxelOccupancy);
+            this.supermaskWriteBatch[0] = this.voxelSupermask;
+            VulkanImage.batchTransitionToCompute(stack, cmd, null, this.supermaskWriteBatch);
 
             this.supermaskHeaderDesc.setBuffer(headerBuf);
             this.supermaskOccDesc.setImage(this.voxelOccupancy);
             this.supermaskOutDesc.setImage(this.voxelSupermask);
             this.supermaskPipeline.dispatch(cmd, frameIndex, 1, 1, batchCount);
 
-            transitionFromComputeToShaderRead(cmd, stack, this.voxelAlbedoEmit);
-            transitionFromComputeToShaderRead(cmd, stack, this.voxelSupermask);
+            this.postSupermaskReadBatch[0] = this.voxelAlbedoEmit;
+            this.postSupermaskReadBatch[1] = this.voxelSupermask;
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.postSupermaskReadBatch);
             this.initializedLayouts = true;
         }
 
@@ -340,18 +350,6 @@ public class VoxelWorldManager {
         );
     }
 
-    private void ensureShaderReadLayouts(VkCommandBuffer cmd) {
-        if (this.initializedLayouts) {
-            return;
-        }
-        try (MemoryStack stack = stackPush()) {
-            transitionUndefinedToShaderRead(cmd, stack, this.voxelOccupancy);
-            transitionUndefinedToShaderRead(cmd, stack, this.voxelAlbedoEmit);
-            transitionUndefinedToShaderRead(cmd, stack, this.voxelSupermask);
-            this.initializedLayouts = true;
-        }
-    }
-
     private static void writeBatchHeader(long headerPtr, int index, int sx, int sy, int sz, int payloadOffset) {
         long base = headerPtr + (long) index * 4L * Integer.BYTES;
         MemoryUtil.memPutInt(base, (sx & 7) * 16);
@@ -369,47 +367,6 @@ public class VoxelWorldManager {
 
     private static int slotIndex(int sx, int sy, int sz) {
         return (sx & 7) | ((sy & 7) << 3) | ((sz & 7) << 6);
-    }
-
-    private static void transitionForComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            return;
-        }
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionFromComputeToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
-    }
-
-    private static void transitionUndefinedToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR, 0L,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeStagingBuffers() {
@@ -453,6 +410,7 @@ public class VoxelWorldManager {
             this.voxelSupermask.free();
             this.voxelSupermask = null;
         }
+        this.initializedLayouts = false;
     }
 
     public VulkanImage getVoxelOccupancy() {

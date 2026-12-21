@@ -30,10 +30,10 @@ void main() {
         return;
     }
 
+    bool hasAabb = (header.w & 0x40000000) != 0;
+    int baseOffset = header.w & 0x3FFFFFFF;
     int localIdx = (localPos.y << 8) | (localPos.z << 4) | localPos.x;
-    int base = header.w + localIdx * 2;
-    uint packed = voxelPayload[base];
-    uint aabb24 = voxelPayload[base + 1];
+    uint packed = voxelPayload[baseOffset + localIdx];
 
     if (packed == 0u) {
         imageStore(uVoxelOccupancy, dstCoord, uvec4(0u));
@@ -42,6 +42,7 @@ void main() {
     }
 
     uint vtype = packed >> 28u;
+    uint aabb24 = hasAabb ? voxelPayload[baseOffset + 4096 + localIdx] : 0x00FFF000u;
     uint occVal = (vtype == 5u || vtype == 6u)
         ? ((packed & 0xFF000000u) | (aabb24 & 0x00FFFFFFu))
         : packed;
