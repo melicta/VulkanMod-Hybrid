@@ -18,6 +18,8 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 LightGridCamOffset;
     vec4 LightGridOriginInfo;
     mat4 ModelViewMat;
+    vec4 TranslucentEnvFog4;     // rgb = envFogColor (sRGB), w = nightVisionScale
+    vec4 TranslucentEnvMeta4;    // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = 0
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -59,6 +61,9 @@ vec3 reconstructCamRel(vec2 uv, float depth) {
 
 float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) {
     colorTint = vec3(1.0);
+    if (TranslucentEnvMeta4.z < 0.5) {
+        return 0.0;
+    }
     float fallback = (skyLight <= 0.01) ? 0.0 : smoothstep(0.08, 0.65, skyLight);
     vec4 sc = ShadowVP * vec4(posCamRel + N * 0.05, 1.0);
     vec3 ndc = sc.xyz / sc.w;
@@ -138,7 +143,30 @@ vec3 sampleIrcAir(vec3 posCamRel, vec3 N) {
     return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
 }
 
+vec3 getEnvFogLinear() {
+    return pow(clamp(TranslucentEnvFog4.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+}
+
+vec3 getDimBackdrop(int dimMode) {
+    vec3 envFogLin = getEnvFogLinear();
+    if (dimMode == 1) {
+        return max(envFogLin * 1.15, vec3(0.085, 0.018, 0.012));
+    }
+    if (dimMode == 2) {
+        return max(envFogLin * 0.85, vec3(0.018, 0.012, 0.032));
+    }
+    return vec3(0.0);
+}
+
 vec3 sampleSkyReflection(vec3 R, float skyLight, float sunVis) {
+    int dimMode = int(floor(TranslucentEnvMeta4.x + 0.5));
+    if (dimMode == 1) {
+        float vGrad = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+        return getDimBackdrop(1) * mix(1.05, 0.55, vGrad);
+    }
+    if (dimMode == 2) {
+        return getDimBackdrop(2) * 0.85;
+    }
     float rawElev = SunColorAndElev.w;
     float dayFactor = clamp((rawElev + 0.08) * 2.5, 0.0, 1.0);
     vec3 horizon = mix(vec3(0.03, 0.05, 0.12), vec3(0.58, 0.72, 0.90), dayFactor);
@@ -183,6 +211,41 @@ vec4 sampleFroxelFog(vec2 uv, float dist, out int froxelZ) {
 }
 
 vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ) {
+    int dimMode = int(floor(TranslucentEnvMeta4.x + 0.5));
+    int fogMode = int(floor(TranslucentEnvMeta4.y + 0.5));
+    vec3 envFogLin = getEnvFogLinear();
+
+    if (fogMode == 2) {
+        vec3 lavaCol = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
+        float t = exp(-max(dist - 1.5, 0.0) * 0.45);
+        return mix(lavaCol, col, t);
+    }
+    if (fogMode == 3) {
+        vec3 snowCol = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
+        float t = exp(-max(dist - 2.0, 0.0) * 0.30);
+        return mix(snowCol, col, t);
+    }
+    if (fogMode == 4) {
+        float t = exp(-max(dist - 2.5, 0.0) * 0.42);
+        return mix(vec3(0.002, 0.002, 0.003), col, t);
+    }
+    if (fogMode == 5) {
+        float t = exp(-max(dist - 6.0, 0.0) * 0.16);
+        return mix(vec3(0.004, 0.005, 0.008), col, t);
+    }
+    if (dimMode == 1 || dimMode == 2) {
+        float horizonStart = (dimMode == 1) ? 110.0 : 165.0;
+        float falloff = (dimMode == 1) ? 0.016 : 0.010;
+        float farFade = exp(-max(dist - horizonStart, 0.0) * falloff);
+        if (farFade >= 0.999) {
+            return col;
+        }
+        float maxW = 1.0 - 0.5 / float(max(froxelZ, 1));
+        vec4 skyFog = texture(FroxelAccum, vec3(uv, maxW));
+        vec3 horizonHaze = getDimBackdrop(dimMode) * skyFog.a + skyFog.rgb;
+        return mix(horizonHaze, col, farFade);
+    }
+
     float farFade = exp(-max(dist - 210.0, 0.0) * 0.0055);
     if (farFade >= 0.999) {
         return col;
@@ -296,7 +359,7 @@ void main() {
         vec3 waterAbs = exp(-vec3(0.26, 0.09, 0.045) * refrThickness);
         bg = bg * waterAbs + surfFog.rgb * (vec3(1.0) - waterAbs);
 
-        if (refrDepth < 0.999999 && refrThickness > 0.05 && SunColorAndElev.w > -0.02) {
+        if (refrDepth < 0.999999 && refrThickness > 0.05 && TranslucentEnvMeta4.z > 0.5 && SunColorAndElev.w > -0.02) {
             vec3 bgTint;
             float bgSun = evalSunShadow(refrBgCamRel, vec3(0.0, 1.0, 0.0), skyLight, bgTint);
             if (bgSun > 0.001) {

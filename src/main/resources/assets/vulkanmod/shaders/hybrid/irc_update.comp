@@ -58,7 +58,14 @@ vec3 sampleUniformSphere(inout uint rng) {
     return vec3(r * cos(phi), u, r * sin(phi));
 }
 
+int getDimMode() {
+    return int(floor(params.worldPhase.w + 0.001));
+}
+
 float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal) {
+    if (getDimMode() != 0) {
+        return 0.0;
+    }
     float sunElev = params.sunDirAndElev.w;
     if (sunElev <= -0.05) {
         return 0.0;
@@ -363,7 +370,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                     vec3 camRelPos = hitP - params.voxelCamOffset.xyz;
 
                     vec3 directSun = vec3(0.0);
-                    if (params.sunColorAndIntensity.w > 0.001) {
+                    if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
                         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
                         float ndotl = (vType == 2u)
                             ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
@@ -396,6 +403,15 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
             hitNormal = vec3(0.0, 0.0, -sign(rayDir.z));
         }
         p += rayDir * (max(dt, 0.001) + 1e-3);
+    }
+
+    // Suppress sky dome bounce in Nether/End; provide subtle dimension-appropriate floor
+    int dimMode = getDimMode();
+    if (dimMode == 1) {
+        return vec3(0.055, 0.016, 0.010) * rayTint;
+    }
+    if (dimMode == 2) {
+        return vec3(0.018, 0.014, 0.032) * rayTint;
     }
 
     // Downward or horizontal rays that run out of steps inside a large cave must never inject sky.

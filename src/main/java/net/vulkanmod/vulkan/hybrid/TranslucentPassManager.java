@@ -2,10 +2,10 @@ package net.vulkanmod.vulkan.hybrid;
 
 import com.mojang.blaze3d.opengl.GlStateManager;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
-import net.minecraft.world.level.material.FogType;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.engine.VkGpuTexture;
@@ -51,6 +51,9 @@ public class TranslucentPassManager {
     private static final MappedBuffer sunDir4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer camTime4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer renderSize4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer envFog4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer envMeta4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private final float[] envFogRgbScratch = new float[3];
 
     private int width;
     private int height;
@@ -65,6 +68,8 @@ public class TranslucentPassManager {
         Uniforms.vec4f_uniformMap.put("TranslucentSunDir4", () -> sunDir4Buffer);
         Uniforms.vec4f_uniformMap.put("TranslucentCamTime4", () -> camTime4Buffer);
         Uniforms.vec4f_uniformMap.put("TranslucentRenderSize4", () -> renderSize4Buffer);
+        Uniforms.vec4f_uniformMap.put("TranslucentEnvFog4", () -> envFog4Buffer);
+        Uniforms.vec4f_uniformMap.put("TranslucentEnvMeta4", () -> envMeta4Buffer);
     }
 
     public void init(int renderWidth, int renderHeight) {
@@ -101,6 +106,8 @@ public class TranslucentPassManager {
                         .addUniform("vec4", "LightGridCamOffset")
                         .addUniform("vec4", "LightGridOriginInfo")
                         .addUniform("mat4", "ModelViewMat")
+                        .addUniform("vec4", "TranslucentEnvFog4")
+                        .addUniform("vec4", "TranslucentEnvMeta4")
                         .build())
                 .addUB(PipelineConfigs.TERRAIN_UB2)
                 .setPushConstants(PipelineConfigs.TERRAIN_PC)
@@ -399,12 +406,16 @@ public class TranslucentPassManager {
             double camX, double camY, double camZ, float timeSec, float passMode
     ) {
         Vector3f sunDir = shadowMap != null ? shadowMap.getSunDirection() : new Vector3f(0.3f, 0.9f, 0.2f);
-        boolean isUnderwater = false;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
-            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
-        }
+        ClientLevel level = mc != null ? mc.level : null;
+        int dimMode = ShadowMap.getDimensionMode(level);
+        boolean hasSkyLight = level == null || level.dimensionType().hasSkyLight();
+        int fogMode = ShadowMap.getFogMode(mc);
+        boolean isUnderwater = (fogMode == ShadowMap.FOG_WATER);
+        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
+        ShadowMap.readEnvFogColor(dimMode, this.envFogRgbScratch);
 
+        // Preserve Round 7.8 Snell's window flag in TranslucentSunDir4.w
         sunDir4Buffer.buffer.asFloatBuffer()
                 .put(0, sunDir.x)
                 .put(1, sunDir.y)
@@ -422,6 +433,18 @@ public class TranslucentPassManager {
                 .put(1, (float) this.height)
                 .put(2, hasColoredGlass ? 1.0f : 0.0f)
                 .put(3, passMode);
+
+        envFog4Buffer.buffer.asFloatBuffer()
+                .put(0, this.envFogRgbScratch[0])
+                .put(1, this.envFogRgbScratch[1])
+                .put(2, this.envFogRgbScratch[2])
+                .put(3, nightVisionScale);
+
+        envMeta4Buffer.buffer.asFloatBuffer()
+                .put(0, (float) dimMode)
+                .put(1, (float) fogMode)
+                .put(2, hasSkyLight ? 1.0f : 0.0f)
+                .put(3, 0.0f);
     }
 
     private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {

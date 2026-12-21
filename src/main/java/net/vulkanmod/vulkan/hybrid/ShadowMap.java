@@ -3,10 +3,14 @@ package net.vulkanmod.vulkan.hybrid;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.material.FogType;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
@@ -99,9 +103,110 @@ public class ShadowMap {
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
+    public static final int DIM_OVERWORLD = 0;
+    public static final int DIM_NETHER = 1;
+    public static final int DIM_END = 2;
+
+    public static final int FOG_NONE = 0;
+    public static final int FOG_WATER = 1;
+    public static final int FOG_LAVA = 2;
+    public static final int FOG_POWDER_SNOW = 3;
+    public static final int FOG_BLINDNESS = 4;
+    public static final int FOG_DARKNESS = 5;
+
     private boolean hasColoredGlassInRange = false;
     private boolean prevHasColoredGlass = false;
     private boolean coloredClearedOnce = false;
+    private boolean skyLightActive = true;
+    private boolean clearedForNoSky = false;
+
+    public static int getDimensionMode(ClientLevel level) {
+        if (level == null || level.dimensionType().hasSkyLight()) {
+            return DIM_OVERWORLD;
+        }
+        if (level.dimension() == Level.NETHER || level.dimensionType().hasCeiling()) {
+            return DIM_NETHER;
+        }
+        return DIM_END;
+    }
+
+    public static int getFogMode(Minecraft mc) {
+        if (mc == null) {
+            return FOG_NONE;
+        }
+        FogType fluid = FogType.NONE;
+        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
+            fluid = mc.gameRenderer.getMainCamera().getFluidInCamera();
+        }
+        if (fluid == FogType.LAVA) {
+            return FOG_LAVA;
+        }
+        if (fluid == FogType.POWDER_SNOW) {
+            return FOG_POWDER_SNOW;
+        }
+        if (mc.player != null) {
+            if (mc.player.hasEffect(MobEffects.BLINDNESS)) {
+                return FOG_BLINDNESS;
+            }
+            if (mc.player.hasEffect(MobEffects.DARKNESS)) {
+                return FOG_DARKNESS;
+            }
+        }
+        if (fluid == FogType.WATER) {
+            return FOG_WATER;
+        }
+        return FOG_NONE;
+    }
+
+    public static float getNightVisionScale(Minecraft mc) {
+        if (mc == null || mc.player == null || !mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
+            return 0.0f;
+        }
+        float partialTick = mc.getDeltaTracker() != null
+                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
+                : 0.0f;
+        float scale = GameRenderer.getNightVisionScale(mc.player, partialTick);
+        if (!Float.isFinite(scale)) {
+            return 0.0f;
+        }
+        return Math.clamp(scale, 0.0f, 1.0f);
+    }
+
+    public static void readEnvFogColor(int dimMode, float[] outRgb) {
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        if (VRenderSystem.shaderFogColor != null && VRenderSystem.shaderFogColor.buffer != null) {
+            var fb = VRenderSystem.shaderFogColor.buffer.asFloatBuffer();
+            if (fb.capacity() >= 3) {
+                r = fb.get(0);
+                g = fb.get(1);
+                b = fb.get(2);
+            }
+        }
+        if (!Float.isFinite(r) || !Float.isFinite(g) || !Float.isFinite(b)) {
+            r = 0.0f;
+            g = 0.0f;
+            b = 0.0f;
+        }
+        r = Math.clamp(r, 0.0f, 1.0f);
+        g = Math.clamp(g, 0.0f, 1.0f);
+        b = Math.clamp(b, 0.0f, 1.0f);
+        if ((r + g + b) < 0.005f) {
+            if (dimMode == DIM_NETHER) {
+                r = 0.24f;
+                g = 0.055f;
+                b = 0.04f;
+            } else if (dimMode == DIM_END) {
+                r = 0.09f;
+                g = 0.07f;
+                b = 0.13f;
+            }
+        }
+        outRgb[0] = r;
+        outRgb[1] = g;
+        outRgb[2] = b;
+    }
 
     public void init() {
         this.depthImage = VulkanImage.builder(RESOLUTION, RESOLUTION)
@@ -187,55 +292,27 @@ public class ShadowMap {
     }
 
     public void render(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
-        if (this.depthImage == null || this.shadowPipeline == null || level == null) {
+        if (this.depthImage == null || this.shadowPipeline == null) {
             return;
         }
+
+        boolean hasSkyLight = level != null && level.dimensionType().hasSkyLight();
+        this.skyLightActive = hasSkyLight;
+        if (!hasSkyLight) {
+            this.sunColor.set(0.0f, 0.0f, 0.0f);
+            this.sunIntensity = 0.0f;
+            this.rawSunElevation = -1.0f;
+            this.hasColoredGlassInRange = false;
+            clearShadowImagesIfNeeded(!this.clearedForNoSky);
+            this.clearedForNoSky = true;
+            return;
+        }
+        this.clearedForNoSky = false;
 
         WorldRenderer worldRenderer = WorldRenderer.getInstance();
         SectionGrid sectionGrid = worldRenderer.getSectionGrid();
         if (sectionGrid == null) {
-            boolean needDepthClear = this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED;
-            boolean needColorClear = this.coloredShadowImage != null
-                    && (!this.coloredClearedOnce || this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
-            if (needDepthClear || needColorClear) {
-                Renderer renderer = Renderer.getInstance();
-                VkCommandBuffer cmd = Renderer.getCommandBuffer();
-                renderer.endRenderPass(cmd);
-                renderer.setActiveTargetSignature(2);
-                try (MemoryStack stack = stackPush()) {
-                    if (needDepthClear) {
-                        boolean prevDyn = renderer.isDynamicRenderingActive();
-                        beginDynamicRendering(cmd, stack);
-                        try {
-                            // Clear-only pass
-                        } finally {
-                            try {
-                                vkCmdEndRenderingKHR(cmd);
-                            } finally {
-                                renderer.setDynamicRenderingActive(prevDyn);
-                            }
-                        }
-                        transitionToShaderRead(cmd, stack);
-                    }
-                    if (needColorClear) {
-                        boolean prevDyn = renderer.isDynamicRenderingActive();
-                        beginColoredDynamicRendering(cmd, stack);
-                        try {
-                            // Clear-only pass
-                        } finally {
-                            try {
-                                vkCmdEndRenderingKHR(cmd);
-                            } finally {
-                                renderer.setDynamicRenderingActive(prevDyn);
-                            }
-                        }
-                        transitionColoredToShaderRead(cmd, stack);
-                        this.coloredClearedOnce = true;
-                        this.prevHasColoredGlass = false;
-                    }
-                }
-                renderer.setActiveTargetSignature(0);
-            }
+            clearShadowImagesIfNeeded(false);
             return;
         }
 
@@ -306,6 +383,54 @@ public class ShadowMap {
         this.coloredClearedOnce = false;
         this.prevHasColoredGlass = false;
         this.hasColoredGlassInRange = false;
+        this.skyLightActive = true;
+        this.clearedForNoSky = false;
+    }
+
+    private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
+        boolean needDepthClear = forceDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED;
+        boolean needColorClear = this.coloredShadowImage != null
+                && (!this.coloredClearedOnce || this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+        if (!needDepthClear && !needColorClear) {
+            return;
+        }
+        Renderer renderer = Renderer.getInstance();
+        VkCommandBuffer cmd = Renderer.getCommandBuffer();
+        renderer.endRenderPass(cmd);
+        renderer.setActiveTargetSignature(2);
+        try (MemoryStack stack = stackPush()) {
+            if (needDepthClear) {
+                boolean prevDyn = renderer.isDynamicRenderingActive();
+                beginDynamicRendering(cmd, stack);
+                try {
+                    // Clear-only pass
+                } finally {
+                    try {
+                        vkCmdEndRenderingKHR(cmd);
+                    } finally {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+                transitionToShaderRead(cmd, stack);
+            }
+            if (needColorClear) {
+                boolean prevDyn = renderer.isDynamicRenderingActive();
+                beginColoredDynamicRendering(cmd, stack);
+                try {
+                    // Clear-only pass
+                } finally {
+                    try {
+                        vkCmdEndRenderingKHR(cmd);
+                    } finally {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+                transitionColoredToShaderRead(cmd, stack);
+                this.coloredClearedOnce = true;
+                this.prevHasColoredGlass = false;
+            }
+        }
+        renderer.setActiveTargetSignature(0);
     }
 
     private void updateShadowMatrix(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
@@ -1034,6 +1159,10 @@ public class ShadowMap {
 
     public boolean hasColoredShadow() {
         return this.hasColoredGlassInRange;
+    }
+
+    public boolean isSkyLightActive() {
+        return this.skyLightActive;
     }
 
     public Matrix4f getShadowVPMatrix() {

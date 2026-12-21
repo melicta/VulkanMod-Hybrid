@@ -11,6 +11,10 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.UpscalerManager;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -41,6 +45,29 @@ public class DebugEntrySystemSpecsM {
                 String.format(Locale.ROOT, "%s %s", gpuDevice.getBackendName(), gpuDevice.getVersion()),
                 String.format(Locale.ROOT, "VulkanMod %s", Initializer.getVersion())
         ));
+        if (HybridConfig.ENABLED) {
+            Renderer renderer = Renderer.getInstance();
+            HybridWorldRenderer hybrid = renderer != null ? renderer.getHybridWorldRenderer() : null;
+            UpscalerManager upscaler = hybrid != null ? hybrid.getUpscalerManager() : null;
+            String upscalerLabel = upscaler != null ? upscaler.getActiveInfo() : HybridConfig.UPSCALER_MODE.name();
+            if (hybrid != null && hybrid.getRenderWidth() > 0 && hybrid.getRenderHeight() > 0) {
+                lines.add(String.format(
+                        Locale.ROOT,
+                        "Hybrid: ON | Scale: %.2f (%dx%d) | Upscaler: %s",
+                        HybridConfig.RENDER_SCALE,
+                        hybrid.getRenderWidth(),
+                        hybrid.getRenderHeight(),
+                        upscalerLabel
+                ));
+            } else {
+                lines.add(String.format(
+                        Locale.ROOT,
+                        "Hybrid: ON | Scale: %.2f | Upscaler: %s",
+                        HybridConfig.RENDER_SCALE,
+                        upscalerLabel
+                ));
+            }
+        }
         String gpuPassSummary = GpuPassProfiler.getF3Summary();
         if (gpuPassSummary != null) {
             lines.add(gpuPassSummary);

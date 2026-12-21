@@ -15,6 +15,13 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     ivec4 lightGridOriginCell;
     ivec4 renderAndGiSize;
     ivec4 froxelSize;
+    vec4 voxelCamOffset;
+    ivec4 voxelOriginMod;
+    ivec4 blockFogCamCell;
+    vec4 blockFogAnchor;
+    vec4 blockFogFrac;
+    vec4 blockFogParams;
+    vec4 envFogColorAndStrength;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -56,6 +63,13 @@ void main() {
         return;
     }
 
+    int envFlags = params.voxelOriginMod.w;
+    bool cloudsEnabled = (envFlags & 0x100) != 0;
+    if (!cloudsEnabled) {
+        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
     ivec2 renderSize = params.renderAndGiSize.xy;
     ivec2 fp = giPx * 2;
     float d00 = texelFetch(gDepth, clamp(fp + ivec2(0, 0), ivec2(0), renderSize - 1), 0).r;
@@ -75,7 +89,11 @@ void main() {
     // Reconstruct ray direction safely with z=0.0 and z=0.5 (never z=1.0 due to infinite far plane)
     vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
     vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-    vec3 rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+    vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
+    vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
+    vec3 rayDirRaw = midP - nearP;
+    float rayLen = length(rayDirRaw);
+    vec3 rayDir = (rayLen > 1e-6) ? (rayDirRaw / rayLen) : vec3(0.0, 1.0, 0.0);
 
     float camY = params.camWorldPosAndTime.y;
     float bottomY = params.fogParams.y;
@@ -201,5 +219,11 @@ void main() {
         }
     }
 
+    currCloud = vec4(
+        (isnan(currCloud.r) || isinf(currCloud.r)) ? 0.0 : max(currCloud.r, 0.0),
+        (isnan(currCloud.g) || isinf(currCloud.g)) ? 0.0 : max(currCloud.g, 0.0),
+        (isnan(currCloud.b) || isinf(currCloud.b)) ? 0.0 : max(currCloud.b, 0.0),
+        (isnan(currCloud.a) || isinf(currCloud.a)) ? 1.0 : clamp(currCloud.a, 0.0, 1.0)
+    );
     imageStore(outCloudCurr, giPx, currCloud);
 }

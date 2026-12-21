@@ -22,6 +22,11 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     ivec4 froxelSize;
     vec4 voxelCamOffset;
     ivec4 voxelOriginMod;
+    ivec4 blockFogCamCell;
+    vec4 blockFogAnchor;
+    vec4 blockFogFrac;
+    vec4 blockFogParams;
+    vec4 envFogColorAndStrength;
 } params;
 
 layout (binding = 1) uniform sampler2D shadowMap;
@@ -115,30 +120,70 @@ void main() {
     float t = (float(fCoord.z) + 0.25 + 0.5 * jitterZ) / float(fSize.z);
     float dist = nearD + (farD - nearD) * (t * t);
 
+    int envFlags = params.voxelOriginMod.w;
+    int dimMode = envFlags & 0xF;
+    int fogMode = (envFlags >> 4) & 0xF;
+    float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
+    vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     float isUnderwater = params.fogParams.w;
     vec3 camRelPos = rayDir * dist;
     float worldY = params.camWorldPosAndTime.y + camRelPos.y;
 
-    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    float sunVis = evalShadowSingleTap(camRelPos, sunDir);
-    float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
-    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-
     float density;
-    vec3 sunInscatter;
+    vec3 sunInscatter = vec3(0.0);
     vec3 ambientFog;
-    if (isUnderwater > 0.5) {
+    if (fogMode == 2) {
+        // Lava: dense molten orange-red fog, short extinction distance
+        density = 0.55;
+        ambientFog = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
+    } else if (fogMode == 3) {
+        // Powder snow: dense pale icy blue-white fog
+        density = 0.36;
+        ambientFog = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
+    } else if (fogMode == 4) {
+        // Blindness: tight near-black exponential fog
+        density = 0.48;
+        ambientFog = vec3(0.002, 0.002, 0.003);
+    } else if (fogMode == 5) {
+        // Darkness: soft near-black exponential fog
+        density = 0.24;
+        ambientFog = vec3(0.004, 0.005, 0.008);
+    } else if (fogMode == 1 || isUnderwater > 0.5) {
         density = 0.020;
-        sunInscatter = vec3(0.18, 0.62, 0.82) * params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.24);
-        ambientFog = mix(vec3(0.008, 0.04, 0.09), vec3(0.025, 0.16, 0.28), dayFactor);
+        if (dimMode == 0) {
+            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+            float sunVis = evalShadowSingleTap(camRelPos, sunDir);
+            float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
+            float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+            sunInscatter = vec3(0.18, 0.62, 0.82) * params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.24);
+            ambientFog = mix(vec3(0.008, 0.04, 0.09), vec3(0.025, 0.16, 0.28), dayFactor);
+        } else if (dimMode == 1) {
+            ambientFog = max(envFogLin * 0.45, vec3(0.035, 0.015, 0.012));
+        } else {
+            ambientFog = max(envFogLin * 0.45, vec3(0.012, 0.014, 0.032));
+        }
+    } else if (dimMode == 1) {
+        // Nether: warm crimson/amber haze driven by envFogColor, no sky/sun shafts
+        float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
+        density = 0.010 + 0.005 * heightMask;
+        ambientFog = max(envFogLin * 1.15, vec3(0.085, 0.018, 0.012)) * (0.75 + 0.35 * heightMask);
+    } else if (dimMode == 2) {
+        // End: dark void violet/black ambient, no sun shafts
+        density = 0.0045;
+        ambientFog = max(envFogLin * 0.85, vec3(0.018, 0.012, 0.032));
     } else {
-        // Crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
+        // Overworld: crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
+        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        float sunVis = evalShadowSingleTap(camRelPos, sunDir);
+        float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
+        float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
         density = 0.00065 + 0.0014 * heightMask;
         sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
         ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask);
     }
 
+    ambientFog *= (1.0 + nightVision * 0.12);
     vec3 totalScatter = (sunInscatter + ambientFog) * density;
     vec4 currVal = vec4(totalScatter, density);
 
@@ -162,5 +207,11 @@ void main() {
         }
     }
 
+    currVal = vec4(
+        (isnan(currVal.r) || isinf(currVal.r)) ? 0.0 : max(currVal.r, 0.0),
+        (isnan(currVal.g) || isinf(currVal.g)) ? 0.0 : max(currVal.g, 0.0),
+        (isnan(currVal.b) || isinf(currVal.b)) ? 0.0 : max(currVal.b, 0.0),
+        (isnan(currVal.a) || isinf(currVal.a)) ? 0.0 : max(currVal.a, 0.0)
+    );
     imageStore(outFroxelRaw, fCoord, currVal);
 }

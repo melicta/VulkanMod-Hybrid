@@ -1,7 +1,8 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
-import net.minecraft.world.level.material.FogType;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
@@ -45,8 +46,8 @@ public class VolumetricManager {
     private static final int CLOUD_NOISE_DIM = 64;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
-    // + block-fog tail: ivec4 (16) + 3 vec4 (48) = 432 bytes
-    private static final int PARAMS_BYTES = 432;
+    // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16) = 448 bytes
+    private static final int PARAMS_BYTES = 448;
 
     private int renderWidth;
     private int renderHeight;
@@ -122,6 +123,10 @@ public class VolumetricManager {
     private int frameCounter = 0;
     private boolean hasHistory = false;
     private boolean prevUnderwater = false;
+    private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
+    private int prevFogMode = ShadowMap.FOG_NONE;
+    private boolean prevCloudsEnabled = true;
+    private final float[] envFogRgbScratch = new float[3];
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -303,6 +308,9 @@ public class VolumetricManager {
     public void resetHistory() {
         this.hasHistory = false;
         this.prevUnderwater = false;
+        this.prevDimensionMode = ShadowMap.DIM_OVERWORLD;
+        this.prevFogMode = ShadowMap.FOG_NONE;
+        this.prevCloudsEnabled = true;
         this.ping = 0;
         this.lastCurrPing = 0;
         this.frameCounter = 0;
@@ -333,19 +341,28 @@ public class VolumetricManager {
             return;
         }
 
-        boolean isUnderwater = false;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
-            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
-        }
-        if (cameraCut || isUnderwater != this.prevUnderwater) {
+        ClientLevel level = mc != null ? mc.level : null;
+        int dimMode = ShadowMap.getDimensionMode(level);
+        boolean hasSkyLight = level == null || level.dimensionType().hasSkyLight();
+        int fogMode = ShadowMap.getFogMode(mc);
+        boolean isUnderwater = (fogMode == ShadowMap.FOG_WATER);
+        boolean cloudsEnabled = hasSkyLight && (mc == null || mc.options == null || mc.options.getCloudsType() != CloudStatus.OFF);
+        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
+        ShadowMap.readEnvFogColor(dimMode, this.envFogRgbScratch);
+
+        if (cameraCut || isUnderwater != this.prevUnderwater
+                || dimMode != this.prevDimensionMode
+                || fogMode != this.prevFogMode
+                || cloudsEnabled != this.prevCloudsEnabled) {
             this.hasHistory = false;
         }
 
         updateCameraCells(camX, camY, camZ);
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, isUnderwater);
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta,
+                camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled, nightVisionScale);
 
         int prevPing = 1 - this.ping;
         VulkanImage inCloud = this.cloudHistory[prevPing];
@@ -455,6 +472,9 @@ public class VolumetricManager {
         this.ping = prevPing;
         this.hasHistory = true;
         this.prevUnderwater = isUnderwater;
+        this.prevDimensionMode = dimMode;
+        this.prevFogMode = fogMode;
+        this.prevCloudsEnabled = cloudsEnabled;
         this.frameCounter++;
     }
 
@@ -468,7 +488,11 @@ public class VolumetricManager {
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
             float timeSec,
-            boolean isUnderwater
+            boolean isUnderwater,
+            int dimMode,
+            int fogMode,
+            boolean cloudsEnabled,
+            float nightVisionScale
     ) {
         long ptr = paramsBuf.getDataPtr();
         FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
@@ -543,11 +567,12 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 344L, (float) (camZ - voxelWorld.getOriginBlockZ()));
         MemoryUtil.memPutFloat(ptr + 348L, 0.0f);
 
-        // offset 352: voxelOriginMod
+        // offset 352: voxelOriginMod (w = packed dimMode | (fogMode << 4) | (cloudsEnabled ? 0x100 : 0))
+        int envFlags = (dimMode & 0xF) | ((fogMode & 0xF) << 4) | (cloudsEnabled ? 0x100 : 0);
         MemoryUtil.memPutInt(ptr + 352L, voxelWorld.getOriginBlockX() & 127);
         MemoryUtil.memPutInt(ptr + 356L, voxelWorld.getOriginBlockY() & 127);
         MemoryUtil.memPutInt(ptr + 360L, voxelWorld.getOriginBlockZ() & 127);
-        MemoryUtil.memPutInt(ptr + 364L, 0);
+        MemoryUtil.memPutInt(ptr + 364L, envFlags);
 
         // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, world anchored)
         MemoryUtil.memPutInt(ptr + 368L, this.camCellX);
@@ -572,6 +597,12 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 420L, HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f);
         MemoryUtil.memPutFloat(ptr + 424L, renderDistanceBlocks);
         MemoryUtil.memPutFloat(ptr + 428L, 0.0f);
+
+        // offset 432: envFogColorAndStrength (rgb = VRenderSystem.shaderFogColor, w = nightVisionScale)
+        MemoryUtil.memPutFloat(ptr + 432L, this.envFogRgbScratch[0]);
+        MemoryUtil.memPutFloat(ptr + 436L, this.envFogRgbScratch[1]);
+        MemoryUtil.memPutFloat(ptr + 440L, this.envFogRgbScratch[2]);
+        MemoryUtil.memPutFloat(ptr + 444L, nightVisionScale);
     }
 
     private void updateCameraCells(double camX, double camY, double camZ) {

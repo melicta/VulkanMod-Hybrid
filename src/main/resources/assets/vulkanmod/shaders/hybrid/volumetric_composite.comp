@@ -21,6 +21,7 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     vec4 blockFogAnchor;
     vec4 blockFogFrac;
     vec4 blockFogParams;
+    vec4 envFogColorAndStrength;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -170,19 +171,62 @@ void main() {
     float worldDist = 0.0;
     float extraDist = 0.0;
     bool isSky = (depth >= 0.999999);
-    bool isUnderwater = (params.fogParams.w > 0.5);
+    int envFlags = params.voxelOriginMod.w;
+    int dimMode = envFlags & 0xF;
+    int fogMode = (envFlags >> 4) & 0xF;
+    float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
+    vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+    bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
+
+    vec3 dimBackdrop;
+    if (dimMode == 1) {
+        dimBackdrop = max(envFogLin * 1.15, vec3(0.085, 0.018, 0.012));
+    } else if (dimMode == 2) {
+        dimBackdrop = max(envFogLin * 0.85, vec3(0.018, 0.012, 0.032));
+    } else {
+        dimBackdrop = vec3(0.0);
+    }
 
     if (isSky) {
         vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
         vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-        rayDir = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
-        if (isUnderwater) {
-            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-            float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-            hdr = mix(vec3(0.012, 0.07, 0.14), vec3(0.05, 0.28, 0.42), clamp(rayDir.y * 0.7 + 0.3, 0.0, 1.0)) * mix(0.25, 1.0, dayFactor);
-            float upSun = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor;
-            hdr += vec3(0.20, 0.70, 0.88) * upSun;
+        vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
+        vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
+        vec3 rawRay = midP - nearP;
+        float rawRayLen = length(rawRay);
+        rayDir = (rawRayLen > 1e-6) ? (rawRay / rawRayLen) : vec3(0.0, 1.0, 0.0);
+        if (fogMode == 2) {
+            hdr = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
+        } else if (fogMode == 3) {
+            hdr = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
+        } else if (fogMode == 4) {
+            hdr = vec3(0.002, 0.002, 0.003);
+        } else if (fogMode == 5) {
+            hdr = vec3(0.004, 0.005, 0.008);
+        } else if (isUnderwater) {
+            if (dimMode == 0) {
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+                hdr = mix(vec3(0.012, 0.07, 0.14), vec3(0.05, 0.28, 0.42), clamp(rayDir.y * 0.7 + 0.3, 0.0, 1.0)) * mix(0.25, 1.0, dayFactor);
+                float upSun = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor;
+                hdr += vec3(0.20, 0.70, 0.88) * upSun;
+            } else {
+                hdr = dimBackdrop * 0.6;
+            }
+        } else if (dimMode == 1) {
+            float vGrad = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
+            hdr = dimBackdrop * mix(1.05, 0.65, vGrad);
+            if (albedoSample.a > 0.001) {
+                vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+                hdr = mix(hdr, vanillaLin, 0.15);
+            }
+        } else if (dimMode == 2) {
+            hdr = dimBackdrop;
+            if (albedoSample.a > 0.001) {
+                vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+                hdr = mix(hdr, vanillaLin * 0.85, 0.35);
+            }
         } else {
             hdr = evalAtmosphericSky(rayDir, albedoSample);
             vec4 cloud = sampleCloudSafe(uv);
@@ -203,6 +247,10 @@ void main() {
             vec3 denoised = texelFetch(denoisedIrradiance, px, 0).rgb;
             vec3 emissive = texelFetch(gEmissive, px, 0).rgb;
             hdr = albedoLinear * (sun + denoised + vec3(0.005)) + emissive;
+            if (nightVision > 0.001 && fogMode != 2 && fogMode != 3 && fogMode != 4) {
+                float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+                hdr += albedoLinear * (0.08 * nightVision * exp(-max(lum, 0.0) * 2.0));
+            }
         }
 
         vec3 camRelPos = reconstructCamRelPos(uv, depth);
@@ -211,7 +259,15 @@ void main() {
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
         extraDist = max(worldDist - farD, 0.0);
 
-        if (isUnderwater) {
+        if (fogMode == 2) {
+            hdr *= exp(-0.55 * worldDist);
+        } else if (fogMode == 3) {
+            hdr *= exp(-0.34 * worldDist);
+        } else if (fogMode == 4) {
+            hdr *= exp(-0.46 * worldDist);
+        } else if (fogMode == 5) {
+            hdr *= exp(-0.20 * worldDist);
+        } else if (isUnderwater) {
             vec3 waterAbs = exp(-vec3(0.18, 0.055, 0.03) * worldDist);
             hdr *= waterAbs;
         }
@@ -222,13 +278,42 @@ void main() {
     hdr = hdr * fog.a + fog.rgb;
 
     if (!isSky) {
-        if (isUnderwater) {
+        if (fogMode == 2) {
+            vec3 lavaCol = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
+            float t = exp(-max(worldDist - 1.5, 0.0) * 0.45);
+            hdr = mix(lavaCol, hdr, t);
+        } else if (fogMode == 3) {
+            vec3 snowCol = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
+            float t = exp(-max(worldDist - 2.0, 0.0) * 0.30);
+            hdr = mix(snowCol, hdr, t);
+        } else if (fogMode == 4) {
+            float t = exp(-max(worldDist - 2.5, 0.0) * 0.42);
+            hdr = mix(vec3(0.002, 0.002, 0.003), hdr, t);
+        } else if (fogMode == 5) {
+            float t = exp(-max(worldDist - 6.0, 0.0) * 0.16);
+            hdr = mix(vec3(0.004, 0.005, 0.008), hdr, t);
+        } else if (isUnderwater) {
             float tailBlend = smoothstep(24.0, 48.0, worldDist);
             if (tailBlend > 0.0) {
-                float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-                vec3 abyss = vec3(0.015, 0.09, 0.18) * mix(0.25, 1.0, dayFactor);
+                vec3 abyss;
+                if (dimMode == 0) {
+                    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+                    abyss = vec3(0.015, 0.09, 0.18) * mix(0.25, 1.0, dayFactor);
+                } else {
+                    abyss = dimBackdrop * 0.45;
+                }
                 float tailTrans = exp(-max(worldDist - 24.0, 0.0) * 0.035);
                 hdr = mix(hdr, mix(abyss, hdr, tailTrans), tailBlend);
+            }
+        } else if (dimMode == 1 || dimMode == 2) {
+            float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
+            float horizonStart = (dimMode == 1) ? (renderDistBlocks * 0.45) : (renderDistBlocks * 0.65);
+            if (worldDist > horizonStart) {
+                vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
+                vec3 horizonHaze = dimBackdrop * skyFog.a + skyFog.rgb;
+                float falloff = (dimMode == 1) ? 0.016 : 0.010;
+                float tailTrans = exp(-(worldDist - horizonStart) * falloff - extraDist * 0.004);
+                hdr = mix(horizonHaze, hdr, tailTrans);
             }
         } else {
             float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;

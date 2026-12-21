@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
@@ -89,6 +90,7 @@ public class GiManager {
     private int prevOriginSecX = 0;
     private int prevOriginSecY = 0;
     private int prevOriginSecZ = 0;
+    private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -237,6 +239,7 @@ public class GiManager {
         this.prevOriginSecX = 0;
         this.prevOriginSecY = 0;
         this.prevOriginSecZ = 0;
+        this.prevDimensionMode = ShadowMap.DIM_OVERWORLD;
         this.frameCounter = 0;
     }
 
@@ -257,8 +260,15 @@ public class GiManager {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length) {
             return;
         }
+        Minecraft mc = Minecraft.getInstance();
+        int dimMode = ShadowMap.getDimensionMode(mc != null ? mc.level : null);
+        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
+        if (dimMode != this.prevDimensionMode) {
+            this.hasIrcHistory = false;
+        }
+
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec);
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec, dimMode, nightVisionScale);
 
         int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
         int dSecY = this.hasIrcHistory ? (voxelWorld.getOriginSecY() - this.prevOriginSecY) : 0;
@@ -347,6 +357,7 @@ public class GiManager {
         this.prevOriginSecX = voxelWorld.getOriginSecX();
         this.prevOriginSecY = voxelWorld.getOriginSecY();
         this.prevOriginSecZ = voxelWorld.getOriginSecZ();
+        this.prevDimensionMode = dimMode;
         this.hasIrcHistory = true;
         this.frameCounter++;
     }
@@ -359,7 +370,9 @@ public class GiManager {
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
             double camX, double camY, double camZ,
-            float timeSec
+            float timeSec,
+            int dimMode,
+            float nightVisionScale
     ) {
         long ptr = paramsBuf.getDataPtr();
         FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
@@ -394,11 +407,11 @@ public class GiManager {
         MemoryUtil.memPutFloat(ptr + 248L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
         MemoryUtil.memPutFloat(ptr + 252L, (float) lightGrid.getActiveLightCount());
 
-        // offset 256: worldPhase (mod-64 world coords for ripple locking)
+        // offset 256: worldPhase (mod-64 world coords for ripple locking; w = dimMode + nightVisionScale * 0.5)
         MemoryUtil.memPutFloat(ptr + 256L, (float) (camX - Math.floor(camX / 64.0) * 64.0));
         MemoryUtil.memPutFloat(ptr + 260L, (float) (camY - Math.floor(camY / 64.0) * 64.0));
         MemoryUtil.memPutFloat(ptr + 264L, (float) (camZ - Math.floor(camZ / 64.0) * 64.0));
-        MemoryUtil.memPutFloat(ptr + 268L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 268L, (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f);
 
         // offset 272: voxelOriginMod + frameCounter
         MemoryUtil.memPutInt(ptr + 272L, voxelWorld.getOriginBlockX() & 127);
