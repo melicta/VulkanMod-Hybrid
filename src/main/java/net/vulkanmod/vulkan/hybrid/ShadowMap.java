@@ -83,7 +83,8 @@ public class ShadowMap {
     private long lastDayTimeAdvanceNs = 0L;
     private long lastMatrixUpdateNs = 0L;
     private boolean daylightAdvancing = false;
-    private double smoothDayTime = -1.0;
+    private double smoothDayTime = 0.0;
+    private double estimatedTps = 20.0;
 
     private VulkanImage depthImage;
     private VulkanImage coloredShadowImage;
@@ -99,6 +100,7 @@ public class ShadowMap {
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
     private boolean hasColoredGlassInRange = false;
+    private boolean prevHasColoredGlass = false;
     private boolean coloredClearedOnce = false;
 
     public void init() {
@@ -192,6 +194,30 @@ public class ShadowMap {
         WorldRenderer worldRenderer = WorldRenderer.getInstance();
         SectionGrid sectionGrid = worldRenderer.getSectionGrid();
         if (sectionGrid == null) {
+            boolean needDepthClear = this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED;
+            boolean needColorClear = this.coloredShadowImage != null
+                    && (!this.coloredClearedOnce || this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+            if (needDepthClear || needColorClear) {
+                Renderer renderer = Renderer.getInstance();
+                VkCommandBuffer cmd = Renderer.getCommandBuffer();
+                renderer.endRenderPass(cmd);
+                renderer.setActiveTargetSignature(2);
+                try (MemoryStack stack = stackPush()) {
+                    if (needDepthClear) {
+                        beginDynamicRendering(cmd, stack);
+                        vkCmdEndRenderingKHR(cmd);
+                        transitionToShaderRead(cmd, stack);
+                    }
+                    if (needColorClear) {
+                        beginColoredDynamicRendering(cmd, stack);
+                        vkCmdEndRenderingKHR(cmd);
+                        transitionColoredToShaderRead(cmd, stack);
+                        this.coloredClearedOnce = true;
+                        this.prevHasColoredGlass = false;
+                    }
+                }
+                renderer.setActiveTargetSignature(0);
+            }
             return;
         }
 
@@ -213,7 +239,11 @@ public class ShadowMap {
             vkCmdEndRenderingKHR(cmd);
             transitionToShaderRead(cmd, stack);
 
-            if (this.hasColoredGlassInRange || !this.coloredClearedOnce) {
+            boolean needColoredClear = this.hasColoredGlassInRange
+                    || this.prevHasColoredGlass
+                    || !this.coloredClearedOnce
+                    || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+            if (needColoredClear) {
                 beginColoredDynamicRendering(cmd, stack);
                 if (this.hasColoredGlassInRange) {
                     drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
@@ -222,6 +252,7 @@ public class ShadowMap {
                 transitionColoredToShaderRead(cmd, stack);
                 this.coloredClearedOnce = true;
             }
+            this.prevHasColoredGlass = this.hasColoredGlassInRange;
         }
 
         Renderer.popDebugSection();
@@ -231,42 +262,69 @@ public class ShadowMap {
         clearAreaQueues();
     }
 
+    public void resetTracking() {
+        this.lastDayTime = Long.MIN_VALUE;
+        this.lastDayTimeAdvanceNs = 0L;
+        this.lastMatrixUpdateNs = 0L;
+        this.daylightAdvancing = false;
+        this.smoothDayTime = 0.0;
+        this.estimatedTps = 20.0;
+        this.coloredClearedOnce = false;
+        this.prevHasColoredGlass = false;
+        this.hasColoredGlassInRange = false;
+    }
+
     private void updateShadowMatrix(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
-        // Advance smoothDayTime smoothly via wall-clock dt (20 ticks/sec) when daylight cycle is running,
-        // eliminating 20Hz DeltaTracker partialTick phase jumps that vibrate shadow edges.
+        // Advance smoothDayTime smoothly via wall-clock dt using an EMA-estimated TPS when daylight cycle
+        // is running, eliminating 20Hz DeltaTracker partialTick phase jumps that vibrate shadow edges.
         long dayTime = level.getDayTime();
         long nowNs = System.nanoTime();
         double dtSec = this.lastMatrixUpdateNs != 0L
-                ? Math.clamp((nowNs - this.lastMatrixUpdateNs) * 1.0e-9, 0.0, 0.1)
+                ? Math.clamp((nowNs - this.lastMatrixUpdateNs) * 1.0e-9, 0.001, 0.5)
                 : 0.0;
         this.lastMatrixUpdateNs = nowNs;
+
+        boolean paused = Minecraft.getInstance().isPaused();
 
         if (this.lastDayTime == Long.MIN_VALUE) {
             this.lastDayTime = dayTime;
             this.lastDayTimeAdvanceNs = nowNs;
             this.daylightAdvancing = false;
             this.smoothDayTime = (double) dayTime;
-        } else if (dayTime > this.lastDayTime && (dayTime - this.lastDayTime) <= 5L) {
-            this.lastDayTime = dayTime;
+            this.estimatedTps = 20.0;
+        } else if (paused) {
             this.lastDayTimeAdvanceNs = nowNs;
-            this.daylightAdvancing = true;
-        } else if (dayTime != this.lastDayTime) {
-            this.lastDayTime = dayTime;
-            this.lastDayTimeAdvanceNs = nowNs;
-            this.daylightAdvancing = false;
-            this.smoothDayTime = (double) dayTime;
-        } else if ((nowNs - this.lastDayTimeAdvanceNs) > TICK_IDLE_THRESHOLD_NS) {
-            this.daylightAdvancing = false;
-        }
-
-        if (this.daylightAdvancing) {
-            this.smoothDayTime += dtSec * 20.0;
-            // Gently nudge toward level dayTime without causing tick steps
-            double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
-            if (Math.abs(drift) > 4.0) {
+            if (dayTime != this.lastDayTime) {
+                this.lastDayTime = dayTime;
                 this.smoothDayTime = (double) dayTime;
-            } else {
-                this.smoothDayTime += drift * 0.02;
+            }
+        } else {
+            long delta = dayTime - this.lastDayTime;
+            if (delta > 0L && delta <= 2L) {
+                double tickElapsedSec = (nowNs - this.lastDayTimeAdvanceNs) * 1.0e-9;
+                if (this.daylightAdvancing && tickElapsedSec >= 0.001 && tickElapsedSec <= 0.5) {
+                    double instTps = Math.clamp((double) delta / tickElapsedSec, 1.0, 20.0);
+                    this.estimatedTps = this.estimatedTps * 0.85 + instTps * 0.15;
+                }
+                this.lastDayTime = dayTime;
+                this.lastDayTimeAdvanceNs = nowNs;
+                this.daylightAdvancing = true;
+            } else if (delta != 0L) {
+                this.lastDayTime = dayTime;
+                this.lastDayTimeAdvanceNs = nowNs;
+                this.daylightAdvancing = false;
+                this.smoothDayTime = (double) dayTime;
+            } else if ((nowNs - this.lastDayTimeAdvanceNs) > TICK_IDLE_THRESHOLD_NS) {
+                this.daylightAdvancing = false;
+            }
+
+            if (this.daylightAdvancing && dtSec > 0.0) {
+                this.smoothDayTime += dtSec * this.estimatedTps;
+                // Frame-rate-independent exponential drift nudge bounded within the current tick interval.
+                double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
+                double nudgeAlpha = 1.0 - Math.exp(-2.0 * dtSec);
+                this.smoothDayTime += drift * nudgeAlpha;
+                this.smoothDayTime = Math.clamp(this.smoothDayTime, (double) dayTime, (double) dayTime + 1.0);
             }
         }
         double smoothDayTime = this.smoothDayTime;
@@ -308,28 +366,51 @@ public class ShadowMap {
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 4L, this.sunDirection.y);
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 8L, this.sunDirection.z);
 
-        float upX = 0.0f;
-        float upY = 1.0f;
-        float upZ = 0.0f;
-        if (Math.abs(this.sunDirection.y) > 0.95f) {
-            upY = 0.0f;
-            upZ = 1.0f;
-        }
+        // Always use constant up = (0, 0, 1) (|sunDirection.z| <= 0.22) to eliminate
+        // the 4x/day 45-90 degree shadow-map rotation snap when |sunDirection.y| crosses 0.95.
+        final double upX = 0.0;
+        final double upY = 0.0;
+        final double upZ = 1.0;
 
-        this.shadowView.identity().lookAlong(-this.sunDirection.x, -this.sunDirection.y, -this.sunDirection.z, upX, upY, upZ);
+        this.shadowView.identity().lookAlong(
+                -this.sunDirection.x, -this.sunDirection.y, -this.sunDirection.z,
+                (float) upX, (float) upY, (float) upZ
+        );
 
-        // Snap the frustum center to shadow texel increments relative to a local 256-block grid anchor
-        // so rotating sunDirection never multiplies large world coordinates into multi-texel grid sweeps.
-        double anchorX = Math.floor(camX / 256.0) * 256.0;
-        double anchorZ = Math.floor(camZ / 256.0) * 256.0;
-        double relCamX = camX - anchorX;
-        double relCamZ = camZ - anchorZ;
-        double lightCamX = this.shadowView.m00() * relCamX + this.shadowView.m10() * camY + this.shadowView.m20() * relCamZ;
-        double lightCamY = this.shadowView.m01() * relCamX + this.shadowView.m11() * camY + this.shadowView.m21() * relCamZ;
+        // Compute camera position in light space using double-precision basis vectors matching lookAlong
+        // (no 256-block anchor modulus that causes a 1-frame phase jump every 256 blocks).
+        double fx = -this.sunDirection.x;
+        double fy = -this.sunDirection.y;
+        double fz = -this.sunDirection.z;
+        double invFLen = 1.0 / Math.sqrt(fx * fx + fy * fy + fz * fz);
+        fx *= invFLen;
+        fy *= invFLen;
+        fz *= invFLen;
+
+        // right = normalize(f x up)
+        double rx = fy * upZ - fz * upY;
+        double ry = fz * upX - fx * upZ;
+        double rz = fx * upY - fy * upX;
+        double invRLen = 1.0 / Math.sqrt(rx * rx + ry * ry + rz * rz);
+        rx *= invRLen;
+        ry *= invRLen;
+        rz *= invRLen;
+
+        // u = right x f
+        double ux = ry * fz - rz * fy;
+        double uy = rz * fx - rx * fz;
+        double uz = rx * fy - ry * fx;
+
+        double rawLightX = rx * camX + ry * camY + rz * camZ;
+        double rawLightY = ux * camX + uy * camY + uz * camZ;
 
         double texelSize = (2.0 * DISTANCE) / RESOLUTION;
-        float offsetX = (float) (lightCamX - Math.floor(lightCamX / texelSize) * texelSize);
-        float offsetY = (float) (lightCamY - Math.floor(lightCamY / texelSize) * texelSize);
+        double snappedLightX = Math.floor(rawLightX / texelSize) * texelSize;
+        double snappedLightY = Math.floor(rawLightY / texelSize) * texelSize;
+        // Shadow vertices are camera-relative (P - C), so lightPos = R*(P - C) + offset = R*P - raw + offset.
+        // Setting offset = raw - snapped leaves -snapped (an exact integer multiple of texelSize).
+        float offsetX = (float) (rawLightX - snappedLightX);
+        float offsetY = (float) (rawLightY - snappedLightY);
 
         this.shadowView.m30(offsetX);
         this.shadowView.m31(offsetY);
@@ -466,7 +547,7 @@ public class ShadowMap {
         }
         StaticQueue<RenderSection> queue = this.coloredAreaQueues[area.index];
         if (queue == null) {
-            queue = new StaticQueue<>(256);
+            queue = new StaticQueue<>(512);
             this.coloredAreaQueues[area.index] = queue;
         }
         return queue;
@@ -571,7 +652,7 @@ public class ShadowMap {
         VRenderSystem.setDepthFun(VK_COMPARE_OP_LESS_OR_EQUAL);
         GlStateManager._enableDepthTest();
         GlStateManager._depthMask(true);
-        GlStateManager._colorMask(false, false, false, false);
+        VRenderSystem.colorMask(false, false, false, false);
         GlStateManager._disablePolygonOffset();
         VRenderSystem.setPrimitiveTopologyGL(org.lwjgl.opengl.GL11.GL_TRIANGLES);
         VRenderSystem.setPolygonModeGL(org.lwjgl.opengl.GL11.GL_FILL);
@@ -663,9 +744,9 @@ public class ShadowMap {
 
             VRenderSystem.setModelOffset(0.0f, 0.0f, 0.0f);
             renderer.pushConstants(activePipeline != null ? activePipeline : this.shadowPipeline);
-            VRenderSystem.colorMask(true, true, true, true);
             VkGlFramebuffer.resetBoundFramebuffer();
         } finally {
+            VRenderSystem.colorMask(true, true, true, true);
             atlasImage.setSampler(prevAtlasSampler);
             VRenderSystem.enableCull();
         }
@@ -800,6 +881,8 @@ public class ShadowMap {
         } finally {
             atlasImage.setSampler(prevAtlasSampler);
             GlStateManager._disableBlend();
+            VRenderSystem.glBlendFuncSeparate(org.lwjgl.opengl.GL11.GL_SRC_ALPHA, org.lwjgl.opengl.GL11.GL_ONE_MINUS_SRC_ALPHA,
+                    org.lwjgl.opengl.GL11.GL_ONE, org.lwjgl.opengl.GL11.GL_ZERO);
             GlStateManager._enableDepthTest();
             GlStateManager._depthMask(true);
             VRenderSystem.enableCull();
