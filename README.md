@@ -19,8 +19,10 @@ The renderer rasterizes the world into a half-resolution G-buffer, then does the
 - **SVGF denoiser** — temporal accumulation and three à-trous passes at render resolution.
 - **Volumetrics** — half-res NUBIS-like clouds and froxel fog, including underwater absorption and caustics.
 - **Translucent pass** — water refraction, stained glass tinting, ice/slime volumetric absorption and Nether portal glow, rendered on top of the opaque HDR buffer.
-- **Upscaling** — FSR 3.1.4 by default, DLSS 3 optional, bilinear fallback.
+- **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default, optional separate DLSS 3 `dlopen` plugin, bilinear fallback, and an `R8_UNORM` reactive mask.
 - **Tonemapping** — 3-level bloom and AgX, with the HUD drawn at native resolution.
+- **In-game UI** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json` and overridable with `-Dvulkanmod.hybrid.*` flags.
+- **Dimensions** — Overworld, Nether, and End lighting/fog/exposure support.
 - **Debug views** — albedo, normals, motion, emissive, shadow, voxel occupancy, GI and sun.
 
 ## Requirements
@@ -60,13 +62,20 @@ Without `-Dvulkanmod.hybrid=true` you get stock VulkanMod. All `-Dvulkanmod.*` p
 
 ## Configuration
 
+Most path-tracing settings can be changed in-game under **`Options -> Path Tracing`** (stored in `vulkanmod_settings.json`). Any `-Dvulkanmod.hybrid.*` JVM flag overrides the saved config value at startup.
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-Dvulkanmod.hybrid=true` | `false` | Enables the hybrid renderer |
 | `-Dvulkanmod.hybrid.scale=<f>` | `0.5` | Render scale in `[0.25, 1.0]` |
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss`/`dlss3`, `none`/`off`/`bilinear` |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
+| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | none | Path to optional externally built `libvulkanmod_dlss_plugin.so` |
+| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | none | Explicit path to `libvulkanmod_upscaler.so` |
+| `-Dvulkanmod.hybrid.ngxDebugLogging=true` | `false` | Enables verbose NVIDIA NGX debug logging in the optional DLSS plugin |
 | `-Dvulkanmod.hybrid.sharpness=<f>` | `0.2` | Upscaler sharpness in `[0.0, 1.0]` |
+| `-Dvulkanmod.hybrid.blockFog=<bool>` | `true` | Enables the world-anchored near-field block-light volumetric field |
+| `-Dvulkanmod.hybrid.blockFogCalibration=<f>` | `40.0` | Global calibration scalar for block-fog in-scatter radiance in `[0, 1024]` |
 | `-Dvulkanmod.hybrid.debugView=<v>` | `lit` | `lit`, `quad`, `albedo`, `normal`, `motion`, `emissive`, `shadow`, `voxel`, `gi`, `sun` |
 | `-Dvulkanmod.validation=true` | `false` | Enables Vulkan validation layers |
 | `-Dvulkanmod.hybrid.benchScene=<s>` | none | Builds a benchmark scene and removes the FPS cap |
@@ -75,7 +84,7 @@ Without `-Dvulkanmod.hybrid=true` you get stock VulkanMod. All `-Dvulkanmod.*` p
 | `-Dvulkanmod.hybrid.autoQuit=true` | `false` | Quits after the last screenshot and benchmark printout |
 | `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings, average FPS and 1% low |
 
-The complete list — including DLSS library paths, camera overrides, screenshot bursts and the isolated step-1 compute test — is in the architecture document linked below. At runtime the DLSS backend looks for `libnvidia-ngx-dlss.so*` in the directory given by `-Dvulkanmod.hybrid.dlssLibDir=`, `./natives/dlss`, and the `VULKANMOD_DLSS_LIB_DIR` environment variable.
+The complete list — including camera overrides, screenshot bursts and the isolated step-1 compute test — is in the architecture document linked below. Optional DLSS support requires building the separate `libvulkanmod_dlss_plugin.so` plugin (see below) and providing your own NVIDIA NGX runtime via `-Dvulkanmod.hybrid.dlssLibDir=` or the `VULKANMOD_DLSS_LIB_DIR` environment variable, plus `-Dvulkanmod.hybrid.dlssPluginPath=` to point at the plugin `.so`.
 
 ## How it works
 
@@ -90,7 +99,7 @@ The complete list — including DLSS library paths, camera overrides, screenshot
 9. FSR 3.1.4 (or DLSS 3) upscales to native resolution; bloom and AgX tonemapping finish the frame.
 10. The HUD and debug views are drawn at native resolution.
 
-The full breakdown — buffer layouts, bit packing, shader invariants and the entity MRT wrapper — is in [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md) (written in Russian).
+The full breakdown — buffer layouts, bit packing, shader invariants and the entity MRT wrapper — is in [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md) (written in English).
 
 ## Benchmarks
 
@@ -113,13 +122,13 @@ Add `-Dvulkanmod.hybrid.testDayTime=1000` (or `6000`, `11400`, `12000`, `18000`)
 
 ## Building the native upscaler
 
-The hybrid pipeline needs a small native library that wraps AMD FidelityFX FSR 3.1.4 and, optionally, NVIDIA DLSS. A prebuilt Linux x86_64 binary is committed at `src/main/resources/natives/linux-x64/libvulkanmod_upscaler.so`, so you only need this step if you change the C++ code or build on another platform.
+The core native library (`libvulkanmod_upscaler.so`) is **pure FOSS** (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT) and contains **no proprietary NVIDIA DLSS SDK code**. When `native/upscaler/build/libvulkanmod_upscaler.so` exists at build time, Gradle bundles it into the mod JAR under `natives/linux-x64/`. You can also override its path at runtime with `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
 
-Prerequisites:
+Prerequisites for the pure-FOSS core library:
 
 - CMake 3.21+ and Ninja
 - JDK 21 (JNI headers)
-- FidelityFX SDK, `volk` and the DLSS SDK in a single directory tree
+- FidelityFX SDK and `volk` in a single directory tree
 - Python 3 (used by the FidelityFX shader compiler wrapper)
 
 The CMake script looks for those SDKs in `RADIANTE_EXTERN_DIR`, which defaults to `../../../Radiante/native/extern` relative to `native/upscaler`. Override it if your SDKs live elsewhere:
@@ -131,16 +140,33 @@ cmake -S native/upscaler -B native/upscaler/build -G Ninja \
 cmake --build native/upscaler/build
 ```
 
-The build copies `libvulkanmod_upscaler.so` into `src/main/resources/natives/linux-x64/` automatically. Note that the DLSS SDK static library is linked at build time, so the DLSS SDK is required even if you only intend to use FSR.
+The optional NVIDIA DLSS backend is isolated in a **separate `dlopen` plugin** (`libvulkanmod_dlss_plugin.so`) that is **never** bundled in the mod JAR. To build it yourself (requires your own copy of the proprietary NVIDIA DLSS SDK under `RADIANTE_EXTERN_DIR`):
+
+```bash
+cmake -S native/upscaler -B native/upscaler/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DVULKANMOD_BUILD_DLSS_PLUGIN=ON \
+  -DRADIANTE_EXTERN_DIR=/path/to/extern
+cmake --build native/upscaler/build
+```
+
+Load it at runtime with `-Dvulkanmod.hybrid.upscaler=dlss -Dvulkanmod.hybrid.dlssPluginPath=/path/to/libvulkanmod_dlss_plugin.so` (and `-Dvulkanmod.hybrid.dlssLibDir=/path/to/ngx` if the NGX runtime is not on the default driver search path).
+
+## Tests
+
+Run the unit tests (and full build) with:
+
+```bash
+JAVA_HOME=/path/to/jdk-21 ./gradlew test build
+```
 
 ## Known limitations
 
 - The entity/block-entity MRT wrapper derives normals from `dFdx`/`dFdy`, so models get flat per-triangle normals and no normal maps. Motion vectors are camera-only, which can leave a slight ghost on fast-moving mobs.
 - That wrapper patches vanilla shader source with string replacements. A Minecraft update that changes the shader sources will break it until the patterns are updated.
-- The bundled native upscaler is Linux x86_64 only. `-Dvulkanmod.hybrid.upscaler=none` avoids loading it, but other platforms are untested.
-- Rebuilding the native library requires the proprietary DLSS SDK plus external FidelityFX and volk checkouts.
+- The native upscaler build targets Linux x86_64. `-Dvulkanmod.hybrid.upscaler=none` avoids loading it, but other platforms are untested.
+- Rebuilding the pure-FOSS core library requires external FidelityFX and `volk` checkouts. Building the optional `libvulkanmod_dlss_plugin.so` plugin additionally requires the proprietary NVIDIA DLSS SDK.
 - There is no hardware ray tracing, so reflections and off-screen lighting are approximations.
-- The `voxel` debug view has a known LightGrid stride bug. It only affects the debug visualization, not the lighting shaders.
 
 ## License
 

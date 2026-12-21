@@ -1,6 +1,8 @@
 # VulkanMod Hybrid Path Tracer — Full Technical Documentation for Developers and AI Agents
 
-> **Purpose of this document:** an exhaustive architecture and low-level reference for the hybrid path tracer built on a `VulkanMod` fork (Minecraft `1.21.11`, branch `hybrid-path-tracer`, commit `c0230b2`). It is written so that an agent with zero prior context can immediately understand every pass, buffer format, bit packing, workaround for Mojang/Vulkan/NGX limitations, pitfalls, and verification commands.
+> **Purpose of this document:** an exhaustive architecture and low-level reference for the hybrid path tracer built on a `VulkanMod` fork (Minecraft `1.21.11`, branch `hybrid-path-tracer`). It is written so that an agent with zero prior context can immediately understand every pass, buffer format, bit packing, workaround for Mojang/Vulkan/NGX limitations, pitfalls, and verification commands.
+>
+> **Current status (pre-release):** Implemented on Minecraft `1.21.11` with `Options -> Path Tracing` UI backed by `Config`/`vulkanmod_settings.json`, pure-FOSS FSR 3.1.4 core upscaler (`libvulkanmod_upscaler.so`) with optional external DLSS `dlopen` plugin (`libvulkanmod_dlss_plugin.so`), overlapped compute Windows A/B, single-pass dual-source translucent blending + `R8_UNORM` FSR reactive mask, `2×2×2` partial octant voxel mask (`vtype = 8`), disk-backed `PIPELINE_CACHE`, and Overworld/Nether/End dimension support. The `gbuffer_debug.fsh` LightGrid stride bug (`8u` -> `16u`) is fixed.
 
 ---
 
@@ -8,13 +10,13 @@
 
 ### Targets and hardware profile
 - **Target:** `70+ FPS` at `3440×1440` on an NVIDIA RTX 2070 Super (without using `VK_KHR_ray_tracing_pipeline` / RT cores).
-- **Render pipeline:** rasterized G-Buffer at reduced resolution (`RENDER_SCALE = 0.5`, i.e. `1720×720` for `3440×1440`) + `4096×4096` shadow map + `128³` toroidal voxel grid + `LightGrid` (`15` lights/cell) + `ReSTIR DI` + `3D IRC` + half-res `Diffuse GI DDA` + `SVGF` + `NUBIS` clouds + `Froxel` fog + a world-anchored near-field block-light volumetric field (`BlockFogManager`) + a separate Forward-Lit `Translucent` pass + a single temporal upscale (`FSR 3.1.4` by default, optionally `DLSS 3`) + `Bloom` + `AgX Tonemap` + native HUD at `3440×1440`.
+- **Render pipeline:** rasterized G-Buffer at reduced resolution (`RENDER_SCALE = 0.5`, i.e. `1720×720` for `3440×1440`) + `4096×4096` shadow map + `128³` toroidal voxel grid (including `2×2×2` octant masks `vtype = 8`) + `LightGrid` (`15` lights/cell) + overlapped compute **Windows A/B** (`ReSTIR DI`, `3D IRC`, `Froxel` inject/raymarch, `BlockFogManager`, `NUBIS` clouds) + half-res `Diffuse GI DDA` + `SVGF` + single-pass dual-source blended Forward-Lit `Translucent` pass + `R8_UNORM` reactive mask + a single temporal upscale (pure-FOSS `FSR 3.1.4` core by default, optional separate `dlopen` `DLSS 3` plugin) + `Bloom` + `AgX Tonemap` + native HUD at `3440×1440`. Includes Overworld, Nether, and End dimension support, disk-backed `PIPELINE_CACHE`, and an in-game `Options -> Path Tracing` UI.
 
 ### Git branches and directory boundaries
 - **Working repository:** this `VulkanMod` fork.
   - Upstream: `origin -> https://github.com/xCollateral/VulkanMod.git` (branch `dev`, base commit `087ef24`).
   - Hybrid development: branch `hybrid-path-tracer` (`09d5cb2` → `c0230b2`).
-  - `.gitignore` excludes `native/upscaler/build/` (intermediate `.o`/`.a` files from CMake/Ninja). The finished library is committed at `src/main/resources/natives/linux-x64/libvulkanmod_upscaler.so`.
+  - `.gitignore` excludes `native/upscaler/build*/`, `hybrid_ngx_cache/`, and `cache/`. When `native/upscaler/build/libvulkanmod_upscaler.so` exists, `build.gradle` conditionally bundles it under `natives/linux-x64/` inside the mod JAR (never `libvulkanmod_dlss_plugin.so`).
   - `native/upscaler/third_party/vulkan-headers` is pinned as a gitlink (`160000`) to `KhronosGroup/Vulkan-Headers` (see `.gitmodules`).
 - **DO NOT MODIFY:** the sibling `Radiante/` checkout — it is **read-only** and used by `native/upscaler/CMakeLists.txt` as the source of external SDKs (`FidelityFX-SDK`, `volk`, `DLSS`).
 
@@ -32,6 +34,9 @@
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss` (`dlss3`), `none` (`off`/`bilinear`) |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
 | `-Dvulkanmod.hybrid.dlssLibDir=<path>` | `""` | Extra search path for `libnvidia-ngx-dlss.so*` |
+| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | `""` | Path to optional externally built `libvulkanmod_dlss_plugin.so` (`-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`) |
+| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | `""` | Explicit path to the pure-FOSS `libvulkanmod_upscaler.so` |
+| `-Dvulkanmod.hybrid.ngxDebugLogging=true` | `false` | Enables verbose NVIDIA NGX debug logging in the optional DLSS plugin |
 | `-Dvulkanmod.hybrid.sharpness=<f>` | `0.2` | Upscaler sharpness `[0.0, 1.0]` |
 | `-Dvulkanmod.hybrid.jitter=<bool>` | `upscaler != none` | Halton(2,3) subpixel projection jitter |
 | `-Dvulkanmod.hybrid.blockFog=<bool>` | `true` | World-anchored near-field block-light volumetric field (`BlockFogManager`); `false` skips both block-fog passes and contributes zero |
@@ -76,7 +81,8 @@ Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers 
   - `0` — regular Swapchain / `MainPass` (or GUI);
   - `1` — `MrtGbuffer` (`4` color attachments + `D32_SFLOAT`);
   - `2` — `ShadowMap` (`0` color attachments + `D32_SFLOAT`, or `ColoredShadowMap` with `explicitMrt`).
-- **`GraphicsPipeline`:** supports `explicitMrt` (`colorAttachmentFormats`, `depthAttachmentFormat`), `mrtFragShaderModule` for world entities when `targetSignature == 1`, and a `VK_FORMAT_R32_UINT` vertex attribute (`GENERIC UINT x1`) for `ELEMENT_PACKED_ATTR`.
+- **`Pipeline` (`PIPELINE_CACHE`):** disk-backed `VkPipelineCache` shared across `GraphicsPipeline` and `ComputePipeline` to speed up subsequent launches.
+- **`GraphicsPipeline`:** supports `explicitMrt` (`colorAttachmentFormats`, `depthAttachmentFormat`), `mrtFragShaderModule` for world entities when `targetSignature == 1`, dual-source color blending (`VK_BLEND_FACTOR_SRC1_COLOR`), and a `VK_FORMAT_R32_UINT` vertex attribute (`GENERIC UINT x1`) for `ELEMENT_PACKED_ATTR`.
 - **`ComputePipeline` & `StorageBuffer` / `StorageBufferDescriptor`:** unified builder for compute pipelines (`.comp` → SPIR-V via `SpirvCompiler` / Shaderc `VK12`), sorts descriptors by binding, supports `StorageBuffer`, `StorageImage`, `CombinedImageSampler`, `UBO`, `PushConstants`.
 - **`GpuPassProfiler`:** 13 timestamp passes (`FRAME_TOTAL`, `GBUFFER`, `SHADOW_MAP`, `VOXEL_UPLOAD`, `LIGHT_GRID`, `DIRECT_LIGHT`, `IRC_UPDATE`, `DIFFUSE_GI`, `SVGF_DENOISE`, `CLOUDS_FOG`, `BLOCK_FOG`, `UPSCALER`, `TONEMAP_HUD` → `26` queries per in-flight frame). Reads `vkGetQueryPoolResults` **without `VK_QUERY_RESULT_WAIT_BIT`**, accumulates up to `4096` wall-frame samples to compute `FPS_avg`, `1% low` (`p99`), and the `F3` line (`DebugEntrySystemSpecsM`).
 
@@ -119,7 +125,7 @@ Files: `CustomVertexFormat.java`, `VertexBuilder.java`, `TerrainBufferBuilder.ja
 Files: `BuildTask.java`, `VoxelSectionData.java`, `VoxelBlockClassifier.java`, `VoxelWorldManager.java`, `voxel_upload_section.comp`, `voxel_supermask.comp`.
 - The `128³` voxel window is toroidally anchored to `16×16×16` sections (`originSec = floorDiv(camBlock - 56, 16)`). At most `32` non-empty sections are uploaded per frame (`MAX_BATCH_SECTIONS = 128`).
 - **Voxel types (`vtype`, bits `28..31`):**
-  `0 = AIR`, `1 = SOLID`, `2 = LEAVES`, `3 = TRANSPARENT` (water, clear glass, grass/flowers without collision), `4 = EMISSIVE`, `5 = PARTIAL` (fences, snow, slabs, stairs, carpets, chests, doors), `6 = PARTIAL_EMISSIVE` (torches, wall torches, lanterns, candles, Nether portal, end rods, amethyst), `7 = COLORED_GLASS` (stained and tinted glass).
+  `0 = AIR`, `1 = SOLID`, `2 = LEAVES`, `3 = TRANSPARENT` (water, clear glass, grass/flowers without collision), `4 = EMISSIVE`, `5 = PARTIAL` (fences, snow, slabs, stairs, carpets, chests, doors), `6 = PARTIAL_EMISSIVE` (torches, wall torches, lanterns, candles, Nether portal, end rods, amethyst), `7 = COLORED_GLASS` (stained and tinted glass), `8 = PARTIAL_OCTANT` (`VoxelSectionData.VOXEL_TYPE_PARTIAL_OCTANT`: compact `2×2×2` 8-bit octant occupancy mask for complex partial shapes such as stairs).
 - **Zero-extra-VRAM trick for non-full blocks:**
   - The color of every voxel is read from `uVoxelAlbedoEmit` (`RGBA16F`, linear RGB + `emission/15`), so bits `0..23` of `uVoxelOccupancy` (`R32_UINT`) are never read for full blocks.
   - For `vtype == 5` or `6`, the CPU (`VoxelBlockClassifier`) computes `state.getShape(region, pos).bounds()` and quantizes the `AABB` to exactly **`1/16` block** (`[minX, minY, minZ, maxX-1, maxY-1, maxZ-1]`, `4` bits per component = `24` bits, `FULL_AABB = 0x00FFF000`); `voxel_upload_section.comp` writes:
@@ -157,7 +163,9 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
    - **Conditional `ColoredShadowMap` (`1024×1024`, `R8G8B8A8_UNORM`):** only runs if sections with `hasColoredGlass` exist within shadow range. Clears to `(1,1,1,1)`, multiplicative blend `(ZERO, SRC_COLOR)`, depth disabled, discards where `gl_FragCoord.z > mapZ + 0.0004` against `OpaqueShadowMap`, and writes `mix(1.0, pow(tex.rgb, 2.2), clamp(tex.a * 1.15, 0.28, 0.90))`.
 4. **Pass 4 — `MrtGbuffer` (render-res `1720×720`):**
    - Vanilla `FrameGraphBuilder.execute(...)` renders `SOLID`, `CUTOUT`, `Entities`, `BlockEntities`, and the sky. **`TRANSLUCENT` is skipped** in `LevelRendererMixin.renderSectionLayer`.
-5. **Pass 5 — `DirectLightManager` (`renderWidth × renderHeight`, `8×8×1`):**
+5. **Overlapped compute Windows A & B (`HybridWorldRenderer`, `DirectLightManager`, `GiManager`, `VolumetricManager`, `BlockFogManager`):**
+   - **Window A** (one batched `VulkanImage.batchTransitionCompute` pre-barrier, no barriers between dispatches): runs `restir_di_temporal.comp`, `irc_update.comp`, `froxel_inject.comp`, `block_fog_volume_update.comp` (when active), and `cloud_halfres.comp` in parallel. `ircVolume` stays in `GENERAL` so `irc_update` overlaps across both windows.
+   - **Window B** (one batched barrier between A and B): runs `direct_lighting.comp`, `froxel_raymarch.comp`, and `block_fog_march.comp` (when active) in parallel, followed by a single post-Window B batched barrier with `readInFragment = true` for `ircVolume` and `froxelAccum`.
    - `restir_di_temporal.comp`: per `LightGrid` cell (exact iteration for `<= 4` lights; 4 uniform samples weighted by `count` for `> 4`), temporal reuse `prevM <= 16.0`, packs `packHalf2x16(power, M)` into `resState.w` (`R32G32B32A32_SFLOAT`). On bright days with `skyLight > 0.60` the lamp radius is limited to `18 m` (instead of `48 m`).
    - `direct_lighting.comp`: 2 spatial ReSTIR neighbours (`(-5,3)`, `(4,-6)` with rotation), then **1 Voxel DDA ray (`96` steps)** with `vec3 transmittance` (leaves `* 0.45`, colored glass `* mix(1, col, 0.82)`, `startVoxel` is always skipped for partial blocks!) + **7×7 tent PCF** sun sampling (`dx,dy ∈ [-3, 3]`) with bias scaled to `SHADOW_Z_RANGE=256` (`0.00045*(1-ndotl)..0.00012`) × `ColoredShadowMap`. Outputs: `blockIrradiance` + `sunIrradiance`.
 6. **Pass 6 — `GiManager`:**
@@ -178,15 +186,15 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
    - `volumetric_composite.comp`: combines opaque `hdrColor = albedoLinear * (sun + denoised + 0.005) + specular + emissive`, then applies froxel fog; underwater it applies Beer-Lambert absorption (`exp(-vec3(0.18, 0.055, 0.03) * dist)`), above water a smooth horizon fade past `> 210 m`. Finally it adds the half-res block-fog radiance through a depth-aware `2×2` upsample (4 `texelFetch`es + depth weights from the stored marched distance vs full-res `gDepth`, so background glow does not bleed over foreground silhouettes). The block-fog add is never attenuated by the far/ambient fog.
 9. **Pass 9 — `TranslucentPassManager` (`renderWidth × renderHeight`, onto `hdrColor`):**
    - Copies `hdrColor → hdrOpaqueBg` and `gDepth → depthOpaqueCopy`.
-   - Renders `TerrainRenderType.TRANSLUCENT` with `depthTest = LEQUAL`, `depthWrite = false`, `blend = SRC_ALPHA / ONE_MINUS_SRC_ALPHA` on top of `hdrColor`:
+   - Renders `TerrainRenderType.TRANSLUCENT` in a **single pass using dual-source blending** (`VK_BLEND_FACTOR_ONE`, `VK_BLEND_FACTOR_SRC1_COLOR`, writing HDR rgb + reactive alpha in `outHdrAdd.a`) with `depthTest = LEQUAL`, `depthWrite = false` on top of `hdrColor` (dimension-aware via `TranslucentEnvMeta4.x` for Overworld/Nether/End):
      - When colored glass is present (`shadowMap.hasColoredShadow()`), it runs in **2 sub-passes**: first non-glass (`water`, `gel`, `portal`), then `hdrColor` is re-snapshotted into `hdrOpaqueBg` and only `MAT_STAINED_GLASS` is drawn on top (so stained glass tints water and portals behind it as well).
      - `MAT_WATER`: animated normal (mod-1024), screen-space refraction with depth rejection, Beer-Lambert by water thickness, sun caustics on the floor, Fresnel `0.02..1.0` + sky/`IRC` reflections.
      - `MAT_STAINED_GLASS`: colored background filtering + Fresnel + scattering.
      - `MAT_TRANSLUCENT_GEL` (ice, slime, honey): volumetric absorption by thickness + surface `Sun + LightGrid + IRC` + specular highlight.
      - `MAT_EMISSIVE` (Nether portal): linear `portalGlow = texLin * (2.60 + 1.40 * luma)`.
 10. **Pass 10 — `UpscalerManager.upscale` (`1720×720 → 3440×1440`):**
-    - `FSR3` (default): converts `gDepth` → `depthR32f`, dispatches `FFX FSR 3.1.4`.
-    - `DLSS`: moves inputs to `GENERAL`, dispatches NGX.
+    - `FSR3` (default, pure-FOSS core `libvulkanmod_upscaler.so`): converts `gDepth` → `depthR32f`, extracts the `R8_UNORM` reactive mask via `extract_reactive.comp`, and dispatches `FFX FSR 3.1.4`.
+    - `DLSS` (optional external `dlopen` plugin `libvulkanmod_dlss_plugin.so`): moves inputs to `GENERAL`, dispatches NGX.
     - `NONE` / fallback: `upscale_fallback.comp` (bilinear).
 11. **Pass 11 — `UpscalerManager.tonemap`:**
     - 3-level Bloom downsample (`renderW/2`, `1/4`, `1/8`, threshold `0.9..1.1` + Karis weight) + 2-level tent upsample.
@@ -218,16 +226,24 @@ Vanilla MC 1.21.11 shaders declare a single `out vec4 fragColor;` and have no MR
 
 ---
 
-## 6. Native upscaler `native/upscaler/` (FSR 3.1.4 + DLSS 3)
+## 6. Native upscaler `native/upscaler/` (pure-FOSS FSR 3.1.4 core + optional DLSS `dlopen` plugin)
 
 Files: `native/upscaler/CMakeLists.txt`, `cmake/ffx_sc_wrapper.py`, `src/{upscaler_jni,fsr3_backend,dlss_backend,ffx_provider_minimal}.*`, `NativeUpscaler.java`, `UpscalerManager.java`.
 
+- **Core library (`libvulkanmod_upscaler.so`):** Pure FOSS (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT). Contains **no** proprietary NVIDIA DLSS SDK code. Conditionally bundled into the mod JAR by `build.gradle` when `native/upscaler/build/libvulkanmod_upscaler.so` exists; override at runtime via `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
+- **Optional DLSS plugin (`libvulkanmod_dlss_plugin.so`):** Built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON` and **never** bundled in the mod JAR. Loaded dynamically via `dlopen` when `-Dvulkanmod.hybrid.upscaler=dlss` and `-Dvulkanmod.hybrid.dlssPluginPath=<path>` are set.
+
 ### Command to rebuild the `.so`
 ```bash
+# Pure-FOSS FSR 3.1.4 core
 cmake -S native/upscaler -B native/upscaler/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build native/upscaler/build
+
+# Optional external DLSS plugin (requires your own NVIDIA DLSS SDK)
+cmake -S native/upscaler -B native/upscaler/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DVULKANMOD_BUILD_DLSS_PLUGIN=ON
+cmake --build native/upscaler/build
 ```
-The result is copied automatically to `src/main/resources/natives/linux-x64/libvulkanmod_upscaler.so` (~4 MB).
 
 ### Key hacks and pitfalls
 1. **4 MiB `pthread` stack workaround for DLSS (`dlss_backend.cpp`, `runOnLargeStack`):** NVIDIA NGX (`Init`, `CreateFeature`, extension queries) overflows the default 1 MiB JVM/Linux thread stack → `SIGSEGV`. Instead of requiring `-Xss4m` on game launch, the C++ code spawns a dedicated `pthread` with `pthread_attr_setstacksize(..., 4 MiB)` for these calls and waits via `pthread_join`.
@@ -264,7 +280,7 @@ The result is copied automatically to `src/main/resources/natives/linux-x64/libv
    - `Diffuse GI DDA` must start at **`0.06`**, not at the end of SST (`1.45`), otherwise walls closer than `1.45 m` outside the screen are skipped.
    - `traceVoxelVisibility` must skip `vCoord == startVoxel`, otherwise snow/fences/slabs self-shadow inside their own voxel.
 5. **Float32 precision errors far from spawn:** water waves and cloud noise are tied to `camPos mod 64.0` (`worldPhase`) and `mod 1024.0`.
-6. **Minor known bug to fix when convenient:** in [gbuffer_debug.fsh:72](src/main/resources/assets/vulkanmod/shaders/hybrid/gbuffer_debug.fsh#L72), the debug visualization function `sampleLightGridCount` (only for `debugView=voxel`) still indexes `cells[cellFlat * 8u]` instead of `16u`. All production lighting shaders (`restir_di_temporal`, `direct_lighting`, `diffuse_gi_dda`, `irc_update`, `block_fog_volume_update`, `terrain_translucent`) use the correct stride `16u`.
+6. **Resolved debug-view bug:** `gbuffer_debug.fsh:sampleLightGridCount` now uses the correct stride `cells[cellFlat * 16u]`, matching all production lighting shaders (`restir_di_temporal`, `direct_lighting`, `diffuse_gi_dda`, `irc_update`, `block_fog_volume_update`, `terrain_translucent`).
 7. **Porting checklist for Minecraft `26.1.2` (Step 8B):**
    - Adapt the mixins (`LevelRendererMixin`, `GameRendererMixin`, `WindowMixin`, `DebugEntrySystemSpecsM`) and `BuildTask` / `WorldRenderer` / `FogType`.
    - Verify `VkGpuDevice.buildMrtFragmentShader` against the new vanilla `26.1.2` shader GLSL (`entity`, `block_entity`, `particles`).

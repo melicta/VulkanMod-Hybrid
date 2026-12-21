@@ -1,5 +1,17 @@
 # Implementation Plan for a Hybrid Vulkan Path Tracer on top of `VulkanMod` (`1.21.11` → `26.1.2`)
 
+> **Status (2026-12):** Steps 0–7 are implemented on Minecraft `1.21.11` (branch `hybrid-path-tracer`) with several refinements beyond this original plan:
+> - **Shadow map:** `4096×4096` (`D32_SFLOAT`, `±96 m` XZ / `±256 m` Z) + conditional `1024×1024` colored shadow map for stained glass.
+> - **Voxelization:** `128³` toroidal grid including `2×2×2` octant mask (`vtype = 8`) for complex partial blocks.
+> - **Compute overlap:** Overlapped Windows A/B batching `ReSTIR DI`, `IRC`, `Froxel`, `BlockFogManager`, and `NUBIS` clouds with minimal barriers.
+> - **Translucent pass:** Single-pass dual-source blending (`VK_BLEND_FACTOR_ONE`, `VK_BLEND_FACTOR_SRC1_COLOR`) + `R8_UNORM` reactive mask for FSR 3.1.4.
+> - **Upscaler split:** Pure-FOSS `libvulkanmod_upscaler.so` (FSR 3.1.4 + `volk`) with **no** proprietary DLSS SDK code; optional DLSS 3 isolated in an external `dlopen` plugin (`libvulkanmod_dlss_plugin.so`, `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`).
+> - **Tonemapping:** 3-level bloom + **AgX** tonemap + exposure adaptation (not ACES).
+> - **Infrastructure & UX:** Disk-backed `PIPELINE_CACHE`, Overworld/Nether/End support, `Config`/`Options -> Path Tracing` UI, JUnit 5 unit tests, and CI shader validation.
+> - **Remaining:** Port to Minecraft `26.1.2` (Step 8B) and ongoing performance/visual tuning.
+>
+> See [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md) for the exact as-built technical reference.
+
 > **Goal:** **70+ FPS avg** (and **≥ 60–70 FPS** in dense forest) on an **NVIDIA RTX 2070 Super (Turing, SM 7.5, 8 GB VRAM)** at **`3440×1440`** with **ONE honest upscale `1720×720 → 3440×1440`** (no double blurry scaling `FSR 1 + DLSS`), volumetric clouds, volumetric fog, and **complete elimination of "floating" shadows from distant glowing stone / lamps**.
 > **Base:** a fork of [VulkanMod](https://github.com/xCollateral/VulkanMod) (branch `dev`, Minecraft **`1.21.11`**, Java 21 / LWJGL 3.3.3 Vulkan + `lwjgl-shaderc` + `lwjgl-spvc`). Once the `1.21.11` build is stable and reaches ≥ 70 FPS, port it to **`26.1.2`** (`26.1.2` sources are not in public Git, so starting from `1.21.11` saves weeks of base-build debugging).
 
@@ -23,7 +35,7 @@ The new architecture on **`VulkanMod`** removes both bottlenecks:
 | **Lightweight SVGF denoiser** | `1720×720` (`compute`) | Reprojection by `gMotion` + 3 `à-trous` passes (no `NRD`) | **`~1.0–1.4 ms`** |
 | **Clouds + Froxel fog** | `860×360` + `128×64×128` | Half-res `NUBIS` clouds (8–10 steps) + 8-step froxel fog | **`~0.3–0.5 ms`** |
 | **Single upscale** | `1720×720 → 3440×1440` | **Option A (primary):** `FSR 3.1` (~2.5–3.5 ms)<br>**Option B:** `DLSS 3 CNN` (`Preset C/E`, ~2.5–4.0 ms) | **`~2.5–4.0 ms`** |
-| **ToneMapping + HUD** | `3440×1440` | ACES/PBR neutral + vanilla HUD on top without upscaling | **`~0.5–0.7 ms`** |
+| **ToneMapping + HUD** | `3440×1440` | 3-level bloom + AgX + vanilla HUD on top without upscaling | **`~0.5–0.7 ms`** |
 | **TOTAL** | **`1720×720 → 3440×1440`** | **1 upscale, no blur, no RT overhead** | **`~9.0–12.8 ms` (78–110 FPS)** |
 
 ---
@@ -158,17 +170,17 @@ The new architecture on **`VulkanMod`** removes both bottlenecks:
 ### Step 7. Single upscaler `1720×720 → 3440×1440` (`FSR 3` primary + optional `DLSS 3 CNN`) and `ToneMapping + HUD`
 **Goal:** crisp `3440×1440` image in exactly **one** upscale pass, with no blur.
 
-1. **Build a minimal native JNI module `native/upscaler/` (`CMake` -> `libvulkanmod_upscaler.so`):**
-   - **Option A (primary fast upscaler for 70–90+ FPS) — AMD FidelityFX FSR 3 (FSR 3.1.x Upscaler API, Vulkan backend; avoid FSR 2 unless necessary):**
-     - Takes `VkImage` (`HDR Color 1720×720`, `gDepth 1720×720`, `gMotion 1720×720`), plus `jitter`, `reset`, `near/far/fov`.
-     - Outputs sharp `3440×1440` HDR in `~2.5–3.5 ms` (no heavy Transformer).
-   - **Option B (optional settings toggle) — NVIDIA DLSS Super Resolution with the older CNN model forced:**
-     - **Critical:** in DLSS SDK **4 / v310.9.16**, the old CNN presets `A–D` were removed and the default is the heavy Transformer (`~7.6 ms` on an RTX 2070 Super!). So for `DLSS 3 CNN`, link against the **DLSS 3.7.x (`nvngx_dlss` 3.7)** library and **explicitly set the CNN preset** in `NVSDK_NGX_Parameter` before `NGX_VULKAN_CREATE_DLSS_EXT1`:
-       - `params->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, NVSDK_NGX_DLSS_Hint_Render_Preset_C)` (or `Preset_E` for more stable thin lines — both are pure CNN and run ~2–2.5× faster than Transformer on Turing!).
+1. **Build a pure-FOSS native core `native/upscaler/` (`CMake` -> `libvulkanmod_upscaler.so`) plus an optional external DLSS plugin:**
+   - **Option A (primary fast upscaler, pure FOSS) — AMD FidelityFX FSR 3.1.4 (Vulkan backend + `R8_UNORM` reactive mask):**
+     - Takes `VkImage` (`HDR Color 1720×720`, `gDepth 1720×720`, `gMotion 1720×720`, `reactiveMask`), plus `jitter`, `reset`, `near/far/fov`.
+     - Outputs sharp `3440×1440` HDR in `~2.5–3.5 ms` (no heavy Transformer). Contains no proprietary DLSS SDK code.
+   - **Option B (optional external `dlopen` plugin, `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`) — `libvulkanmod_dlss_plugin.so` for NVIDIA DLSS Super Resolution:**
+     - Never bundled in the mod JAR; loaded at runtime via `-Dvulkanmod.hybrid.dlssPluginPath=<path>`.
+     - **Critical:** in DLSS SDK **4 / v310.9.16**, the old CNN presets `A–D` were removed and the default is the heavy Transformer (`~7.6 ms` on an RTX 2070 Super!). So the plugin explicitly requests CNN presets (`C`/`E`) and falls back to `Default` if rejected by the driver.
      - **SIGSEGV protection on Linux (no `-Xss4m` requirement):** run all `NVSDK_NGX_VULKAN_GetFeature*Requirements`, `Init`, and `Create` calls in C++ on a dedicated worker `pthread` with a **`4 MiB` stack (`pthread_attr_setstacksize`)** — the game never crashes on the default 1 MB JVM stack!
      - Forward instance/device extensions from `NVSDK_NGX_VULKAN_GetFeature*ExtensionRequirements` into [Vulkan.java](src/main/java/net/vulkanmod/vulkan/Vulkan.java) at startup.
 2. **Final output to `SwapChain` (`3440×1440`):**
-   - `tonemap.comp` (`HDR 3440×1440 → sRGB SwapChain`): ACES / AgX / exposure histogram + light optional bloom.
+   - `tonemap.comp` (`HDR 3440×1440 → sRGB SwapChain`): **AgX** tonemapping + exposure adaptation + 3-level bloom.
    - Draw vanilla HUD, chat, text and crosshair on top of the `SwapChain` at native `3440×1440`.
 
 ---
