@@ -222,11 +222,19 @@ public final class HybridConfig {
 	}
 
 	public static int computeRenderWidth(int swapWidth) {
-		return Math.max(1, (int) Math.floor(swapWidth * RENDER_SCALE));
+		return computeEvenRenderDim(swapWidth);
 	}
 
 	public static int computeRenderHeight(int swapHeight) {
-		return Math.max(1, (int) Math.floor(swapHeight * RENDER_SCALE));
+		return computeEvenRenderDim(swapHeight);
+	}
+
+	private static int computeEvenRenderDim(int swapDim) {
+		int safeSwap = Math.max(2, swapDim);
+		int maxEven = safeSwap & ~1;
+		int scaled = (int) Math.floor(safeSwap * RENDER_SCALE);
+		int rounded = (scaled + 1) & ~1;
+		return Math.clamp(rounded, 2, maxEven);
 	}
 
 	private static int parseBurstCount(String spec) {
@@ -270,10 +278,24 @@ public final class HybridConfig {
 	}
 
 	private static float parseScale(String raw) {
+		if (raw == null || raw.isBlank()) {
+			return 0.5f;
+		}
 		try {
-			float scale = Float.parseFloat(raw);
+			float scale = Float.parseFloat(raw.trim());
+			if (!Float.isFinite(scale)) {
+				Initializer.LOGGER.warn(
+					"[HybridConfig] Invalid non-finite scale '{}'; using default 0.5",
+					raw
+				);
+				return 0.5f;
+			}
 			return Math.max(0.25f, Math.min(1.0f, scale));
 		} catch (NumberFormatException ignored) {
+			Initializer.LOGGER.warn(
+				"[HybridConfig] Invalid scale '{}'; using default 0.5",
+				raw
+			);
 			return 0.5f;
 		}
 	}
@@ -315,11 +337,22 @@ public final class HybridConfig {
 			return fallback;
 		}
 		try {
-			return Math.max(
-				minVal,
-				Math.min(maxVal, Float.parseFloat(raw.trim()))
-			);
+			float value = Float.parseFloat(raw.trim());
+			if (!Float.isFinite(value)) {
+				Initializer.LOGGER.warn(
+					"[HybridConfig] Invalid non-finite float '{}'; using default {}",
+					raw,
+					fallback
+				);
+				return fallback;
+			}
+			return Math.max(minVal, Math.min(maxVal, value));
 		} catch (NumberFormatException ignored) {
+			Initializer.LOGGER.warn(
+				"[HybridConfig] Invalid float '{}'; using default {}",
+				raw,
+				fallback
+			);
 			return fallback;
 		}
 	}

@@ -232,6 +232,14 @@ public class GiManager {
         allocateParamsBuffers(newFramesNum);
     }
 
+    public void resetHistory() {
+        this.hasIrcHistory = false;
+        this.prevOriginSecX = 0;
+        this.prevOriginSecY = 0;
+        this.prevOriginSecZ = 0;
+        this.frameCounter = 0;
+    }
+
     public void render(
             VkCommandBuffer cmd,
             int frameIndex,

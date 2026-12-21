@@ -300,6 +300,17 @@ public class VolumetricManager {
         allocateParamsBuffers(newFramesNum);
     }
 
+    public void resetHistory() {
+        this.hasHistory = false;
+        this.prevUnderwater = false;
+        this.ping = 0;
+        this.lastCurrPing = 0;
+        this.frameCounter = 0;
+        if (this.blockFog != null) {
+            this.blockFog.resetHistory();
+        }
+    }
+
     public void render(
             VkCommandBuffer cmd,
             int frameIndex,

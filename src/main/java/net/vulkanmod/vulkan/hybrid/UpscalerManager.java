@@ -182,6 +182,14 @@ public class UpscalerManager {
         resetExposureState();
     }
 
+    public void requestReset(boolean resetExposure) {
+        this.forceReset = true;
+        if (resetExposure) {
+            this.lastFrameNs = 0L;
+            resetExposureState();
+        }
+    }
+
     private void resetExposureState() {
         if (this.exposureStateBuffer != null) {
             long ptr = this.exposureStateBuffer.getDataPtr();

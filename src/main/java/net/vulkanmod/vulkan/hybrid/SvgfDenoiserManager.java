@@ -191,6 +191,12 @@ public class SvgfDenoiserManager {
         allocateParamsBuffers(newFramesNum);
     }
 
+    public void resetHistory() {
+        this.hasHistory = false;
+        this.histPing = 0;
+        this.frameCounter = 0;
+    }
+
     public void render(
             VkCommandBuffer cmd,
             int frameIndex,

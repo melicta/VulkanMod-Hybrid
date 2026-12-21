@@ -43,6 +43,8 @@ import net.vulkanmod.render.profiling.Profiler;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.hybrid.HybridBenchmarkHelper;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
@@ -276,6 +278,11 @@ public class WorldRenderer {
 
             this.onAllChangedCallbacks.forEach(Runnable::run);
 
+            HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+            if (hybrid != null) {
+                hybrid.onAllChanged();
+            }
+
             Entity entity = this.minecraft.getCameraEntity();
             if (entity != null) {
                 this.sectionGrid.repositionCamera(entity.getX(), entity.getZ());
@@ -294,6 +301,11 @@ public class WorldRenderer {
 
 //        this.entityRenderDispatcher.setLevel(level);
         this.level = level;
+        HybridBenchmarkHelper.reset();
+        HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+        if (hybrid != null) {
+            hybrid.onLevelChanged(level);
+        }
         ChunkStatusMap.createInstance(renderDistance);
         if (level != null) {
             this.allChanged();

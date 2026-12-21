@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.vulkanmod.Initializer;
@@ -91,6 +92,8 @@ public class HybridWorldRenderer {
     private GraphicsPipeline tonemapPresentPipeline;
     private StorageBufferDescriptor presentParamsDesc;
     private StorageBufferDescriptor presentExposureDesc;
+    private int bakedCompositeColorFormat = VK_FORMAT_UNDEFINED;
+    private int bakedCompositeDepthFormat = VK_FORMAT_UNDEFINED;
 
     private int displayWidth;
     private int displayHeight;
@@ -109,18 +112,33 @@ public class HybridWorldRenderer {
     private double pendingCamX;
     private double pendingCamY;
     private double pendingCamZ;
+    private final Vector3f prevForward = new Vector3f(0.0f, 0.0f, -1.0f);
+    private final Vector3f currForward = new Vector3f(0.0f, 0.0f, -1.0f);
+    private boolean hasPrevForward = false;
+    private CameraType prevCameraType = null;
+    private boolean pendingLevelReset = true;
+    private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
+    private long lastTimeNs = 0L;
+    private double accumulatedTimeSec = 0.0;
     private boolean tonemapHudActive = false;
     private boolean screenshotCaptured = false;
     private boolean screenshot2Captured = false;
     private StorageBuffer screenshotStagingBuffer;
     private int screenshotWidth;
     private int screenshotHeight;
+    private int screenshotFormat = VK_FORMAT_UNDEFINED;
     private String pendingScreenshotPath;
     private boolean pendingQuitAfterScreenshot = false;
     private int burstCapturedCount = 0;
     private int burstPendingIndex = -1;
     private StorageBuffer[] burstStagingBuffers;
+    private int[] burstWidths;
+    private int[] burstHeights;
+    private int[] burstFormats;
+    private long checkedTransferSrcSwapChainId = VK_NULL_HANDLE;
+    private boolean swapChainSupportsTransferSrc = false;
+    private boolean loggedUnsupportedTransferSrc = false;
 
     public static void registerUniforms() {
         Uniforms.mat4f_uniformMap.put("CurrUnjitteredVP", HybridWorldRenderer::getCurrUnjitteredVP);
@@ -188,7 +206,18 @@ public class HybridWorldRenderer {
     }
 
     private void createDebugCompositePipeline() {
+        if (this.debugCompositePipeline != null) {
+            this.debugCompositePipeline.cleanUp();
+            this.debugCompositePipeline = null;
+        }
+        if (this.tonemapPresentPipeline != null) {
+            this.tonemapPresentPipeline.cleanUp();
+            this.tonemapPresentPipeline = null;
+        }
+
         Framebuffer mainFb = Renderer.getInstance().getMainPass().getMainFramebuffer();
+        int colorFormat = mainFb.getFormat();
+        int depthFormat = mainFb.getDepthFormat();
 
         PipelineConfig config = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "gbuffer_debug")
@@ -225,8 +254,8 @@ public class HybridWorldRenderer {
                 "hybrid",
                 config,
                 CustomVertexFormat.NONE,
-                new int[]{mainFb.getFormat()},
-                mainFb.getDepthFormat(),
+                new int[]{colorFormat},
+                depthFormat,
                 this.debugLightGridDesc
         );
 
@@ -245,11 +274,79 @@ public class HybridWorldRenderer {
                 "hybrid",
                 presentConfig,
                 CustomVertexFormat.NONE,
-                new int[]{mainFb.getFormat()},
-                mainFb.getDepthFormat(),
+                new int[]{colorFormat},
+                depthFormat,
                 this.presentParamsDesc,
                 this.presentExposureDesc
         );
+
+        this.bakedCompositeColorFormat = colorFormat;
+        this.bakedCompositeDepthFormat = depthFormat;
+    }
+
+    private void ensureCompositePipelinesMatchFormat() {
+        Framebuffer mainFb = Renderer.getInstance().getMainPass().getMainFramebuffer();
+        if (mainFb == null) {
+            return;
+        }
+        int colorFormat = mainFb.getFormat();
+        int depthFormat = mainFb.getDepthFormat();
+        if (colorFormat == VK_FORMAT_UNDEFINED || depthFormat == VK_FORMAT_UNDEFINED) {
+            return;
+        }
+        if (this.debugCompositePipeline == null || this.tonemapPresentPipeline == null
+                || colorFormat != this.bakedCompositeColorFormat
+                || depthFormat != this.bakedCompositeDepthFormat) {
+            if (this.debugCompositePipeline != null || this.tonemapPresentPipeline != null) {
+                vkDeviceWaitIdle(DeviceManager.vkDevice);
+            }
+            createDebugCompositePipeline();
+        }
+    }
+
+    public void onLevelChanged(ClientLevel newLevel) {
+        resetWorldState();
+    }
+
+    public void onAllChanged() {
+        resetWorldState();
+    }
+
+    private void resetWorldState() {
+        if (this.shadowMap != null) {
+            this.shadowMap.resetTracking();
+        }
+        if (this.voxelWorldManager != null) {
+            this.voxelWorldManager.resetTracking();
+        }
+        if (this.lightGridManager != null) {
+            this.lightGridManager.resetTracking();
+        }
+        if (this.directLightManager != null) {
+            this.directLightManager.resetHistory();
+        }
+        if (this.giManager != null) {
+            this.giManager.resetHistory();
+        }
+        if (this.svgfDenoiserManager != null) {
+            this.svgfDenoiserManager.resetHistory();
+        }
+        if (this.volumetricManager != null) {
+            this.volumetricManager.resetHistory();
+        }
+        if (this.upscalerManager != null) {
+            this.upscalerManager.requestReset(true);
+        }
+        this.hasPrevFrame = false;
+        this.frameWasFirst = true;
+        this.hasPrevForward = false;
+        this.prevCameraType = null;
+        this.pendingLevelReset = true;
+        this.worldFrameCounter = 0;
+        this.prevJitterX = 0.0f;
+        this.prevJitterY = 0.0f;
+        this.cameraDelta.zero();
+        this.lastTimeNs = 0L;
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -277,8 +374,13 @@ public class HybridWorldRenderer {
     }
 
     public void onResize(int swapWidth, int swapHeight) {
-        int newDisplayW = Math.max(1, swapWidth);
-        int newDisplayH = Math.max(1, swapHeight);
+        if (swapWidth <= 0 || swapHeight <= 0) {
+            return;
+        }
+        ensureCompositePipelinesMatchFormat();
+
+        int newDisplayW = swapWidth;
+        int newDisplayH = swapHeight;
         int newWidth = HybridConfig.computeRenderWidth(newDisplayW);
         int newHeight = HybridConfig.computeRenderHeight(newDisplayH);
         if (newWidth == this.renderWidth && newHeight == this.renderHeight
@@ -313,6 +415,9 @@ public class HybridWorldRenderer {
             this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         }
         this.hasPrevFrame = false;
+        this.frameWasFirst = true;
+        this.hasPrevForward = false;
+        this.pendingLevelReset = true;
         this.prevJitterX = this.currJitterX;
         this.prevJitterY = this.currJitterY;
     }
@@ -351,6 +456,7 @@ public class HybridWorldRenderer {
         this.currJitteredVP.invert(this.invCurrMVP);
 
         if (!this.hasPrevFrame) {
+            this.frameWasFirst = true;
             this.prevUnjitteredVP.set(this.currUnjitteredVP);
             this.prevJitterX = this.currJitterX;
             this.prevJitterY = this.currJitterY;
@@ -393,6 +499,13 @@ public class HybridWorldRenderer {
 
     public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
         Renderer renderer = Renderer.getInstance();
+        SwapChain swapChain = renderer.getSwapChain();
+        if (swapChain == null || !swapChain.hasImages()
+                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0
+                || this.renderWidth <= 0 || this.renderHeight <= 0
+                || this.displayWidth <= 0 || this.displayHeight <= 0) {
+            return;
+        }
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         int frameIndex = Renderer.getCurrentFrame();
 
@@ -466,14 +579,72 @@ public class HybridWorldRenderer {
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         renderer.endMrtPass(cmd);
 
+        SwapChain swapChain = renderer.getSwapChain();
+        if (swapChain == null || !swapChain.hasImages()
+                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0
+                || this.renderWidth <= 0 || this.renderHeight <= 0
+                || this.displayWidth <= 0 || this.displayHeight <= 0) {
+            return;
+        }
+
         try (MemoryStack stack = stackPush()) {
             this.mrtGbuffer.transitionToShaderRead(stack, cmd);
         }
 
+        Minecraft mc = Minecraft.getInstance();
+        CameraType currCameraType = (mc != null && mc.options != null) ? mc.options.getCameraType() : null;
+        this.currForward.set(-this.currModelView.m02(), -this.currModelView.m12(), -this.currModelView.m22());
+        float fwdLenSq = this.currForward.lengthSquared();
+        boolean validForward = fwdLenSq > 1e-8f;
+        if (validForward) {
+            this.currForward.mul((float) (1.0 / Math.sqrt(fwdLenSq)));
+        }
+        boolean largeRotation = this.hasPrevForward && validForward
+                && this.currForward.dot(this.prevForward) < 0.2f;
+        boolean perspectiveChanged = this.prevCameraType != null && currCameraType != null
+                && this.prevCameraType != currCameraType;
+        boolean cameraCut = this.pendingLevelReset
+                || this.frameWasFirst
+                || !this.hasPrevFrame
+                || (this.worldFrameCounter <= 2)
+                || (this.cameraDelta.lengthSquared() > 64.0f)
+                || largeRotation
+                || perspectiveChanged;
+        this.pendingLevelReset = false;
+        this.frameWasFirst = false;
+
+        if (cameraCut) {
+            if (this.directLightManager != null) {
+                this.directLightManager.resetHistory();
+            }
+            if (this.giManager != null) {
+                this.giManager.resetHistory();
+            }
+            if (this.svgfDenoiserManager != null) {
+                this.svgfDenoiserManager.resetHistory();
+            }
+            if (this.volumetricManager != null) {
+                this.volumetricManager.resetHistory();
+            }
+            if (this.upscalerManager != null) {
+                this.upscalerManager.requestReset(false);
+            }
+        }
+
+        long nowNs = System.nanoTime();
+        if (this.lastTimeNs != 0L) {
+            double dtSec = Math.clamp((nowNs - this.lastTimeNs) * 1.0e-9, 0.0, 0.1);
+            if (mc == null || !mc.isPaused()) {
+                this.accumulatedTimeSec += dtSec;
+            }
+        }
+        this.lastTimeNs = nowNs;
+        float timeSec = (float) this.accumulatedTimeSec;
+
         int currentFrame = Renderer.getCurrentFrame();
         if (this.directLightManager != null) {
-            float jitterDeltaX = this.hasPrevFrame ? (this.currJitterX - this.prevJitterX) : 0.0f;
-            float jitterDeltaY = this.hasPrevFrame ? (this.currJitterY - this.prevJitterY) : 0.0f;
+            float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
+            float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
             this.directLightManager.render(
                     cmd,
                     currentFrame,
@@ -488,7 +659,6 @@ public class HybridWorldRenderer {
             );
         }
 
-        float timeSec = (float) ((System.currentTimeMillis() % 600_000L) / 1000.0);
         if (this.giManager != null && this.directLightManager != null) {
             this.giManager.render(
                     cmd,
@@ -507,8 +677,8 @@ public class HybridWorldRenderer {
         }
 
         if (this.svgfDenoiserManager != null && this.directLightManager != null && this.giManager != null) {
-            float jitterDeltaX = this.hasPrevFrame ? (this.currJitterX - this.prevJitterX) : 0.0f;
-            float jitterDeltaY = this.hasPrevFrame ? (this.currJitterY - this.prevJitterY) : 0.0f;
+            float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
+            float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
             this.svgfDenoiserManager.render(
                     cmd,
                     currentFrame,
@@ -521,8 +691,6 @@ public class HybridWorldRenderer {
                     jitterDeltaY
             );
         }
-
-        boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
 
         if (this.volumetricManager != null && this.directLightManager != null
                 && this.giManager != null && this.svgfDenoiserManager != null) {
@@ -614,11 +782,17 @@ public class HybridWorldRenderer {
         this.prevCamX = this.pendingCamX;
         this.prevCamY = this.pendingCamY;
         this.prevCamZ = this.pendingCamZ;
+        if (validForward) {
+            this.prevForward.set(this.currForward);
+        }
+        this.hasPrevForward = validForward;
+        this.prevCameraType = currCameraType;
         this.frameCounter++;
         this.worldFrameCounter++;
     }
 
     private void drawDebugComposite(Renderer renderer, VkCommandBuffer cmd) {
+        ensureCompositePipelinesMatchFormat();
         boolean useDirectTonemap = (HybridConfig.DEBUG_VIEW == HybridConfig.DebugView.LIT
                 && this.tonemapPresentPipeline != null
                 && this.upscalerManager != null);
@@ -678,57 +852,112 @@ public class HybridWorldRenderer {
         }
     }
 
+    private boolean supportsTransferSrc(SwapChain swapChain) {
+        if (swapChain == null || !swapChain.hasImages()) {
+            return false;
+        }
+        long id = swapChain.getId();
+        if (id == VK_NULL_HANDLE) {
+            return false;
+        }
+        if (id != this.checkedTransferSrcSwapChainId) {
+            this.checkedTransferSrcSwapChainId = id;
+            this.loggedUnsupportedTransferSrc = false;
+            this.swapChainSupportsTransferSrc = false;
+            try (MemoryStack stack = stackPush()) {
+                var props = DeviceManager.querySurfaceProperties(DeviceManager.vkDevice.getPhysicalDevice(), stack);
+                int supported = props.capabilities.supportedUsageFlags();
+                this.swapChainSupportsTransferSrc = (supported & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+            } catch (Exception e) {
+                Initializer.LOGGER.warn("[HybridConfig] Failed to query swapchain transfer_src support", e);
+                this.swapChainSupportsTransferSrc = false;
+            }
+        }
+        if (!this.swapChainSupportsTransferSrc && !this.loggedUnsupportedTransferSrc) {
+            this.loggedUnsupportedTransferSrc = true;
+            Initializer.LOGGER.warn("[HybridConfig] SwapChain does not support VK_IMAGE_USAGE_TRANSFER_SRC_BIT; skipping screenshot capture.");
+        }
+        return this.swapChainSupportsTransferSrc;
+    }
+
     public boolean shouldCaptureScreenshot() {
-        if (HybridConfig.AUTO_SCREENSHOT_BURST_COUNT > 0
+        boolean burstDue = HybridConfig.AUTO_SCREENSHOT_BURST_COUNT > 0
                 && !HybridConfig.AUTO_SCREENSHOT_BURST_PREFIX.isBlank()
                 && this.burstCapturedCount < HybridConfig.AUTO_SCREENSHOT_BURST_COUNT
-                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES) {
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES;
+        boolean shot1Due = !burstDue
+                && !this.screenshotCaptured
+                && !HybridConfig.AUTO_SCREENSHOT.isBlank()
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES;
+        boolean shot2Due = !burstDue && !shot1Due
+                && this.screenshotCaptured && !this.screenshot2Captured
+                && !HybridConfig.AUTO_SCREENSHOT_2.isBlank()
+                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES_2;
+
+        if (!burstDue && !shot1Due && !shot2Due) {
+            return false;
+        }
+
+        SwapChain swapChain = Renderer.getInstance().getSwapChain();
+        if (swapChain == null || !swapChain.hasImages()
+                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0
+                || !supportsTransferSrc(swapChain)) {
+            return false;
+        }
+
+        if (burstDue) {
             this.burstPendingIndex = this.burstCapturedCount++;
             return true;
         }
-        if (!this.screenshotCaptured
-                && !HybridConfig.AUTO_SCREENSHOT.isBlank()
-                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES) {
+        if (shot1Due) {
             this.pendingScreenshotPath = HybridConfig.AUTO_SCREENSHOT;
             this.pendingQuitAfterScreenshot = HybridConfig.AUTO_SCREENSHOT_2.isBlank() && HybridConfig.AUTO_QUIT;
             this.screenshotCaptured = true;
             return true;
         }
-        if (this.screenshotCaptured && !this.screenshot2Captured
-                && !HybridConfig.AUTO_SCREENSHOT_2.isBlank()
-                && this.worldFrameCounter >= HybridConfig.AUTO_SCREENSHOT_FRAMES_2) {
-            this.pendingScreenshotPath = HybridConfig.AUTO_SCREENSHOT_2;
-            this.pendingQuitAfterScreenshot = HybridConfig.AUTO_QUIT;
-            this.screenshot2Captured = true;
-            return true;
-        }
-        return false;
+        this.pendingScreenshotPath = HybridConfig.AUTO_SCREENSHOT_2;
+        this.pendingQuitAfterScreenshot = HybridConfig.AUTO_QUIT;
+        this.screenshot2Captured = true;
+        return true;
     }
 
     public void recordScreenshotCopy(VkCommandBuffer cmd, SwapChain swapChain) {
-        if (!swapChain.hasImages()) {
+        if (swapChain == null || !swapChain.hasImages()
+                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0) {
             return;
         }
         Renderer.getInstance().endRenderPass(cmd);
 
         VulkanImage swapColor = swapChain.getColorAttachment();
-        this.screenshotWidth = swapChain.getWidth();
-        this.screenshotHeight = swapChain.getHeight();
-        long byteSize = (long) this.screenshotWidth * this.screenshotHeight * 4L;
+        int copyW = swapChain.getWidth();
+        int copyH = swapChain.getHeight();
+        int copyFmt = swapChain.getFormat();
+        long byteSize = (long) copyW * copyH * 4L;
 
         StorageBuffer targetBuffer;
         if (this.burstPendingIndex >= 0) {
+            int slot = this.burstPendingIndex;
             if (this.burstStagingBuffers == null) {
-                this.burstStagingBuffers = new StorageBuffer[HybridConfig.AUTO_SCREENSHOT_BURST_COUNT];
+                int count = HybridConfig.AUTO_SCREENSHOT_BURST_COUNT;
+                this.burstStagingBuffers = new StorageBuffer[count];
+                this.burstWidths = new int[count];
+                this.burstHeights = new int[count];
+                this.burstFormats = new int[count];
             }
             targetBuffer = new StorageBuffer(
-                    "Hybrid BurstScreenshot_" + this.burstPendingIndex, byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.HOST_MEM
+                    "Hybrid BurstScreenshot_" + slot, byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.HOST_MEM
             );
-            this.burstStagingBuffers[this.burstPendingIndex] = targetBuffer;
+            this.burstStagingBuffers[slot] = targetBuffer;
+            this.burstWidths[slot] = copyW;
+            this.burstHeights[slot] = copyH;
+            this.burstFormats[slot] = copyFmt;
         } else {
             if (this.screenshotStagingBuffer != null) {
                 this.screenshotStagingBuffer.scheduleFree();
             }
+            this.screenshotWidth = copyW;
+            this.screenshotHeight = copyH;
+            this.screenshotFormat = copyFmt;
             this.screenshotStagingBuffer = new StorageBuffer(
                     "Hybrid AutoScreenshot", byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.HOST_MEM
             );
@@ -745,7 +974,7 @@ public class HybridWorldRenderer {
 
             ImageUtil.copyImageToBuffer(
                     stack, cmd, targetBuffer.getId(), swapColor.getId(),
-                    0, this.screenshotWidth, this.screenshotHeight, 0, 0, 0L, this.screenshotWidth, this.screenshotHeight
+                    0, copyW, copyH, 0, 0, 0L, copyW, copyH
             );
 
             swapColor.transitionLayout2(
@@ -770,7 +999,12 @@ public class HybridWorldRenderer {
             for (int i = 0; i < total; i++) {
                 StorageBuffer buf = this.burstStagingBuffers != null ? this.burstStagingBuffers[i] : null;
                 if (buf != null) {
-                    writeStagingBufferToPng(buf, swapChain, HybridConfig.AUTO_SCREENSHOT_BURST_PREFIX + i + ".png");
+                    int w = this.burstWidths != null ? this.burstWidths[i] : 0;
+                    int h = this.burstHeights != null ? this.burstHeights[i] : 0;
+                    int fmt = this.burstFormats != null ? this.burstFormats[i] : swapChain.getFormat();
+                    if (w > 0 && h > 0) {
+                        writeStagingBufferToPng(buf, w, h, fmt, HybridConfig.AUTO_SCREENSHOT_BURST_PREFIX + i + ".png");
+                    }
                     buf.scheduleFree();
                     this.burstStagingBuffers[i] = null;
                 }
@@ -793,7 +1027,9 @@ public class HybridWorldRenderer {
         this.pendingQuitAfterScreenshot = false;
 
         vkWaitForFences(DeviceManager.vkDevice, submittedFence, true, VUtil.UINT64_MAX);
-        writeStagingBufferToPng(this.screenshotStagingBuffer, swapChain, savePath);
+        if (this.screenshotWidth > 0 && this.screenshotHeight > 0) {
+            writeStagingBufferToPng(this.screenshotStagingBuffer, this.screenshotWidth, this.screenshotHeight, this.screenshotFormat, savePath);
+        }
         this.screenshotStagingBuffer.scheduleFree();
         this.screenshotStagingBuffer = null;
 
@@ -805,12 +1041,9 @@ public class HybridWorldRenderer {
         }
     }
 
-    private void writeStagingBufferToPng(StorageBuffer staging, SwapChain swapChain, String savePath) {
+    private void writeStagingBufferToPng(StorageBuffer staging, int w, int h, int fmt, String savePath) {
         try {
             long ptr = staging.getDataPtr();
-            int w = this.screenshotWidth;
-            int h = this.screenshotHeight;
-            int fmt = swapChain.getFormat();
             boolean isBgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
 
             try (NativeImage image = new NativeImage(w, h, false)) {
@@ -923,6 +1156,9 @@ public class HybridWorldRenderer {
                 }
             }
             this.burstStagingBuffers = null;
+            this.burstWidths = null;
+            this.burstHeights = null;
+            this.burstFormats = null;
         }
         if (instance == this) {
             instance = null;

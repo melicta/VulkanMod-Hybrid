@@ -31,6 +31,8 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Opt-in benchmark scene setup helper activated only when {@code -Dvulkanmod.hybrid.benchScene=...}
  * is specified. Configures deterministic camera/lighting/world geometry for 3440x1440 profiling.
@@ -39,9 +41,15 @@ public final class HybridBenchmarkHelper {
 
     private static final int WARMUP_RESET_FRAME = 80;
 
-    private static boolean sceneScheduled = false;
+    private static final AtomicBoolean sceneScheduled = new AtomicBoolean(false);
     private static volatile boolean sceneBuilt = false;
     private static boolean statsReset = false;
+    private static boolean optionsSaved = false;
+    private static boolean savedPauseOnLostFocus = false;
+    private static boolean savedVsync = false;
+    private static int savedFramerateLimit = 120;
+    private static boolean renderDistanceSaved = false;
+    private static int savedRenderDistance = 12;
     private static volatile double targetX = 0.5;
     private static volatile double targetY = 80.0;
     private static volatile double targetZ = 0.5;
@@ -52,6 +60,31 @@ public final class HybridBenchmarkHelper {
     private HybridBenchmarkHelper() {
     }
 
+    public static void reset() {
+        sceneScheduled.set(false);
+        sceneBuilt = false;
+        statsReset = false;
+        restoreOptionsIfSaved();
+    }
+
+    private static void restoreOptionsIfSaved() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.options == null) {
+            return;
+        }
+        if (optionsSaved) {
+            mc.options.pauseOnLostFocus = savedPauseOnLostFocus;
+            mc.options.enableVsync().set(savedVsync);
+            Vulkan.setVsync(savedVsync);
+            mc.options.framerateLimit().set(savedFramerateLimit);
+            optionsSaved = false;
+        }
+        if (renderDistanceSaved) {
+            mc.options.renderDistance().set(savedRenderDistance);
+            renderDistanceSaved = false;
+        }
+    }
+
     public static void onRenderLevelHead(HybridWorldRenderer hybrid) {
         Minecraft mc = Minecraft.getInstance();
         LocalPlayer clientPlayer = mc.player;
@@ -60,6 +93,12 @@ public final class HybridBenchmarkHelper {
         }
 
         if (HybridConfig.BENCH_LOG_FRAMES || !HybridConfig.BENCH_SCENE.isBlank()) {
+            if (!optionsSaved) {
+                savedPauseOnLostFocus = mc.options.pauseOnLostFocus;
+                savedVsync = mc.options.enableVsync().get();
+                savedFramerateLimit = mc.options.framerateLimit().get();
+                optionsSaved = true;
+            }
             mc.options.pauseOnLostFocus = false;
             if (mc.screen != null) {
                 mc.setScreen(null);
@@ -80,15 +119,22 @@ public final class HybridBenchmarkHelper {
             return;
         }
 
+        if (mc.level != null && mc.level.dimension() != Level.OVERWORLD) {
+            return;
+        }
+
         MinecraftServer server = mc.getSingleplayerServer();
         if (server == null) {
             return;
         }
 
-        if (!sceneScheduled) {
-            sceneScheduled = true;
+        if (sceneScheduled.compareAndSet(false, true)) {
             if ("forest".equals(HybridConfig.BENCH_SCENE) || "day".equals(HybridConfig.BENCH_SCENE)) {
                 if (mc.options.renderDistance().get() < 16) {
+                    if (!renderDistanceSaved) {
+                        savedRenderDistance = mc.options.renderDistance().get();
+                        renderDistanceSaved = true;
+                    }
                     mc.options.renderDistance().set(16);
                 }
             }
@@ -138,15 +184,22 @@ public final class HybridBenchmarkHelper {
                     String.format(java.util.Locale.ROOT, "%.3f", up.getLastAdaptedExposure()),
                     String.format(java.util.Locale.ROOT, "%.4f", up.getLastAvgLum()));
         }
+        restoreOptionsIfSaved();
     }
 
     private static void setupSceneOnServer(MinecraftServer server, String scene) {
         ServerLevel level = server.getLevel(Level.OVERWORLD);
-        if (level == null || server.getPlayerList().getPlayers().isEmpty()) {
-            sceneScheduled = false;
+        if (level == null || level.dimension() != Level.OVERWORLD || server.getPlayerList().getPlayers().isEmpty()) {
+            sceneScheduled.set(false);
             return;
         }
         ServerPlayer player = server.getPlayerList().getPlayers().get(0);
+        if (player.level().dimension() != Level.OVERWORLD) {
+            Initializer.LOGGER.info("[HybridBench] Skipping Overworld scene '{}' because player is in {}",
+                    scene, player.level().dimension());
+            sceneScheduled.set(false);
+            return;
+        }
         player.setGameMode(GameType.CREATIVE);
         player.getAbilities().mayfly = true;
         player.getAbilities().flying = true;

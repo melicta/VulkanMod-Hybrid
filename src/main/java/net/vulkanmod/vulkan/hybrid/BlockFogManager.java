@@ -194,6 +194,15 @@ public class BlockFogManager {
     public void recreateForFrames(int framesNum) {
     }
 
+    public void resetHistory() {
+        this.pendingClear = true;
+        this.halfFogInitialized = false;
+        this.hasPrevCell = false;
+        this.prevCamCellX = 0;
+        this.prevCamCellY = 0;
+        this.prevCamCellZ = 0;
+    }
+
     /**
      * Records the 1/16 volume refresh and the half-res march. Must be called after the shared
      * {@code VolumetricParams} buffer has been written for this frame.
