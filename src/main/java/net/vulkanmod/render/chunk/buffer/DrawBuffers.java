@@ -47,7 +47,15 @@ public class DrawBuffers {
     AreaBuffer indexBuffer;
     private final EnumMap<TerrainRenderType, AreaBuffer> vertexBuffers = new EnumMap<>(TerrainRenderType.class);
 
-    private final UniformBuffer sectionDataBuffer = new UniformBuffer(ChunkAreaManager.AREA_SIZE * 2 * 4, MemoryTypes.HOST_MEM);
+    private UniformBuffer sectionDataBuffer;
+
+    private UniformBuffer ensureSectionDataBuffer() {
+        if (this.sectionDataBuffer == null) {
+            this.sectionDataBuffer = new UniformBuffer(ChunkAreaManager.AREA_SIZE * 2 * 4, MemoryTypes.HOST_MEM);
+            this.lastFadeUpdate = -1;
+        }
+        return this.sectionDataBuffer;
+    }
 
     final long drawParamsPtr;
     final int[] sectionIndices = new int[512];
@@ -169,7 +177,7 @@ public class DrawBuffers {
     private void updateUniformData(RenderSection section) {
         int encodedOffset = encodeSectionOffset(section.xOffset(), section.yOffset(), section.zOffset());
         int ptrOffset = section.inAreaIndex * 4;
-        MemoryUtil.memPutInt(sectionDataBuffer.getPointer() + ptrOffset, encodedOffset);
+        MemoryUtil.memPutInt(ensureSectionDataBuffer().getPointer() + ptrOffset, encodedOffset);
 
         if (section.getCompiledSection() == CompiledSection.UNCOMPILED) {
             long buildTime = System.currentTimeMillis();
@@ -183,12 +191,13 @@ public class DrawBuffers {
 
     private void updateFadeUniform(long currentTime, int fadeTimeMs, float fadeTimeInv) {
         if (this.lastFadeUpdate < this.latestBuildTime + fadeTimeMs) {
+            UniformBuffer sectionBuf = ensureSectionDataBuffer();
             int ptrOffset = 512 * 4;
             for (int i = 0; i < 512; i++) {
                 long delta = currentTime - this.buildTimes[i];
                 float fade = fadeTimeMs > 0 ? Mth.clamp(delta * fadeTimeInv, 0.0f, 1.0f) : 1.0f;
 
-                MemoryUtil.memPutFloat(sectionDataBuffer.getPointer() + ptrOffset, fade);
+                MemoryUtil.memPutFloat(sectionBuf.getPointer() + ptrOffset, fade);
                 ptrOffset += 4;
             }
 
@@ -650,9 +659,10 @@ public class DrawBuffers {
             updateChunkAreaOrigin(commandBuffer, pipeline, camX, camY, camZ, stack);
         }
 
+        UniformBuffer sectionBuf = ensureSectionDataBuffer();
         this.updateFadeUniform(currentTime, fadeTimeMs, fadeTimeInv);
 
-        sectionData.getBufferSlice().set(sectionDataBuffer, 0, (int) sectionDataBuffer.getBufferSize());
+        sectionData.getBufferSlice().set(sectionBuf, 0, (int) sectionBuf.getBufferSize());
 
         if (terrainRenderType == TerrainRenderType.TRANSLUCENT) {
             if (this.indexBuffer != null) {
@@ -665,6 +675,12 @@ public class DrawBuffers {
     }
 
     public void releaseBuffers() {
+        if (this.sectionDataBuffer != null) {
+            this.sectionDataBuffer.scheduleFree();
+            this.sectionDataBuffer = null;
+            this.lastFadeUpdate = -1;
+        }
+
         if (!this.allocated)
             return;
 
@@ -684,6 +700,7 @@ public class DrawBuffers {
         DrawParametersBuffer.freeBuffer(this.drawParamsPtr);
         if (this.sectionDataBuffer != null) {
             this.sectionDataBuffer.scheduleFree();
+            this.sectionDataBuffer = null;
         }
     }
 

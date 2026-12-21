@@ -63,30 +63,15 @@ public class UpscalerManager {
     private ImageDescriptor eInHdrDesc;
     private StorageBufferDescriptor eStateDesc;
 
-    private ComputePipeline bloomDown0Pipeline;
-    private StorageBufferDescriptor bd0ParamsDesc;
-    private ImageDescriptor bd0InDesc;
-    private ImageDescriptor bd0OutDesc;
+    private ComputePipeline bloomDownPipeline;
+    private StorageBufferDescriptor bdParamsDesc;
+    private ImageDescriptor bdInDesc;
+    private ImageDescriptor bdOutDesc;
 
-    private ComputePipeline bloomDown1Pipeline;
-    private StorageBufferDescriptor bd1ParamsDesc;
-    private ImageDescriptor bd1InDesc;
-    private ImageDescriptor bd1OutDesc;
-
-    private ComputePipeline bloomDown2Pipeline;
-    private StorageBufferDescriptor bd2ParamsDesc;
-    private ImageDescriptor bd2InDesc;
-    private ImageDescriptor bd2OutDesc;
-
-    private ComputePipeline bloomUp1Pipeline;
-    private ImageDescriptor bu1LowDesc;
-    private ImageDescriptor bu1HighDesc;
-    private ImageDescriptor bu1OutDesc;
-
-    private ComputePipeline bloomUp0Pipeline;
-    private ImageDescriptor bu0LowDesc;
-    private ImageDescriptor bu0HighDesc;
-    private ImageDescriptor bu0OutDesc;
+    private ComputePipeline bloomUpPipeline;
+    private ImageDescriptor buLowDesc;
+    private ImageDescriptor buHighDesc;
+    private ImageDescriptor buOutDesc;
 
     private ComputePipeline tonemapPipeline;
     private StorageBufferDescriptor tParamsDesc;
@@ -224,54 +209,24 @@ public class UpscalerManager {
                 .addStorageBuffer(this.eStateDesc)
                 .build();
 
-        this.bd0ParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bd0InDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bd0OutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomDown0Pipeline = ComputePipeline.builder("bloom_down0")
+        this.bdParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.bdInDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.bdOutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.bloomDownPipeline = ComputePipeline.builder("bloom_down")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
-                .addStorageBuffer(this.bd0ParamsDesc)
-                .addImageDescriptor(this.bd0InDesc)
-                .addImageDescriptor(this.bd0OutDesc)
+                .addStorageBuffer(this.bdParamsDesc)
+                .addImageDescriptor(this.bdInDesc)
+                .addImageDescriptor(this.bdOutDesc)
                 .build();
 
-        this.bd1ParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bd1InDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bd1OutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomDown1Pipeline = ComputePipeline.builder("bloom_down1")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
-                .addStorageBuffer(this.bd1ParamsDesc)
-                .addImageDescriptor(this.bd1InDesc)
-                .addImageDescriptor(this.bd1OutDesc)
-                .build();
-
-        this.bd2ParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bd2InDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bd2OutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomDown2Pipeline = ComputePipeline.builder("bloom_down2")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
-                .addStorageBuffer(this.bd2ParamsDesc)
-                .addImageDescriptor(this.bd2InDesc)
-                .addImageDescriptor(this.bd2OutDesc)
-                .build();
-
-        this.bu1LowDesc = new ImageDescriptor(0, "sampler2D", "inLowMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bu1HighDesc = new ImageDescriptor(1, "sampler2D", "inHighMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bu1OutDesc = new ImageDescriptor(2, "image2D", "outUp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomUp1Pipeline = ComputePipeline.builder("bloom_up1")
+        this.buLowDesc = new ImageDescriptor(0, "sampler2D", "inLowMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.buHighDesc = new ImageDescriptor(1, "sampler2D", "inHighMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.buOutDesc = new ImageDescriptor(2, "image2D", "outUp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.bloomUpPipeline = ComputePipeline.builder("bloom_up")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_upsample.comp")
-                .addImageDescriptor(this.bu1LowDesc)
-                .addImageDescriptor(this.bu1HighDesc)
-                .addImageDescriptor(this.bu1OutDesc)
-                .build();
-
-        this.bu0LowDesc = new ImageDescriptor(0, "sampler2D", "inLowMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bu0HighDesc = new ImageDescriptor(1, "sampler2D", "inHighMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bu0OutDesc = new ImageDescriptor(2, "image2D", "outUp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomUp0Pipeline = ComputePipeline.builder("bloom_up0")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_upsample.comp")
-                .addImageDescriptor(this.bu0LowDesc)
-                .addImageDescriptor(this.bu0HighDesc)
-                .addImageDescriptor(this.bu0OutDesc)
+                .addImageDescriptor(this.buLowDesc)
+                .addImageDescriptor(this.buHighDesc)
+                .addImageDescriptor(this.buOutDesc)
                 .build();
 
         this.tParamsDesc = new StorageBufferDescriptor(0, "TonemapParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -596,46 +551,46 @@ public class UpscalerManager {
             }
 
             // 2. Half/quarter/eighth-res bloom on render-res hdrColor (~0.08ms)
-            this.bd0ParamsDesc.setBuffer(paramsBuf);
-            this.bd0InDesc.setImage(hdrColor);
-            this.bd0OutDesc.setImage(this.bloomMip0);
-            this.bloomDown0Pipeline.dispatch(cmd, frameIndex, (this.bloomMip0.width + 7) / 8, (this.bloomMip0.height + 7) / 8, 1);
+            this.bdParamsDesc.setBuffer(paramsBuf);
+            this.bdInDesc.setImage(hdrColor);
+            this.bdOutDesc.setImage(this.bloomMip0);
+            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip0.width + 7) / 8, (this.bloomMip0.height + 7) / 8, 1);
 
             // Barrier 2: down0 -> down1
             this.bloomReadBatch[0] = this.bloomMip0;
             this.bloomWriteBatch[0] = this.bloomMip1;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bd1ParamsDesc.setBuffer(paramsBuf);
-            this.bd1InDesc.setImage(this.bloomMip0);
-            this.bd1OutDesc.setImage(this.bloomMip1);
-            this.bloomDown1Pipeline.dispatch(cmd, frameIndex, (this.bloomMip1.width + 7) / 8, (this.bloomMip1.height + 7) / 8, 1);
+            this.bdParamsDesc.setBuffer(paramsBuf);
+            this.bdInDesc.setImage(this.bloomMip0);
+            this.bdOutDesc.setImage(this.bloomMip1);
+            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip1.width + 7) / 8, (this.bloomMip1.height + 7) / 8, 1);
 
             // Barrier 3: down1 -> down2
             this.bloomReadBatch[0] = this.bloomMip1;
             this.bloomWriteBatch[0] = this.bloomMip2;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bd2ParamsDesc.setBuffer(paramsBuf);
-            this.bd2InDesc.setImage(this.bloomMip1);
-            this.bd2OutDesc.setImage(this.bloomMip2);
-            this.bloomDown2Pipeline.dispatch(cmd, frameIndex, (this.bloomMip2.width + 7) / 8, (this.bloomMip2.height + 7) / 8, 1);
+            this.bdParamsDesc.setBuffer(paramsBuf);
+            this.bdInDesc.setImage(this.bloomMip1);
+            this.bdOutDesc.setImage(this.bloomMip2);
+            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip2.width + 7) / 8, (this.bloomMip2.height + 7) / 8, 1);
 
             // Barrier 4: down2 -> up1 (bloomMip1 is already SHADER_READ_ONLY_OPTIMAL)
             this.bloomReadBatch[0] = this.bloomMip2;
             this.bloomWriteBatch[0] = this.bloomUp1;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bu1LowDesc.setImage(this.bloomMip2);
-            this.bu1HighDesc.setImage(this.bloomMip1);
-            this.bu1OutDesc.setImage(this.bloomUp1);
-            this.bloomUp1Pipeline.dispatch(cmd, frameIndex, (this.bloomUp1.width + 7) / 8, (this.bloomUp1.height + 7) / 8, 1);
+            this.buLowDesc.setImage(this.bloomMip2);
+            this.buHighDesc.setImage(this.bloomMip1);
+            this.buOutDesc.setImage(this.bloomUp1);
+            this.bloomUpPipeline.dispatch(cmd, frameIndex, (this.bloomUp1.width + 7) / 8, (this.bloomUp1.height + 7) / 8, 1);
 
             // Barrier 5: up1 -> up0 (bloomMip0 is already SHADER_READ_ONLY_OPTIMAL)
             this.bloomReadBatch[0] = this.bloomUp1;
             this.bloomWriteBatch[0] = this.bloomUp0;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bu0LowDesc.setImage(this.bloomUp1);
-            this.bu0HighDesc.setImage(this.bloomMip0);
-            this.bu0OutDesc.setImage(this.bloomUp0);
-            this.bloomUp0Pipeline.dispatch(cmd, frameIndex, (this.bloomUp0.width + 7) / 8, (this.bloomUp0.height + 7) / 8, 1);
+            this.buLowDesc.setImage(this.bloomUp1);
+            this.buHighDesc.setImage(this.bloomMip0);
+            this.buOutDesc.setImage(this.bloomUp0);
+            this.bloomUpPipeline.dispatch(cmd, frameIndex, (this.bloomUp0.width + 7) / 8, (this.bloomUp0.height + 7) / 8, 1);
 
             // Barrier 6: bloomUp0 -> SHADER_READ_ONLY_OPTIMAL (+ exposureStateBuffer write -> read)
             {
@@ -905,25 +860,13 @@ public class UpscalerManager {
             this.exposurePipeline.cleanUp();
             this.exposurePipeline = null;
         }
-        if (this.bloomDown0Pipeline != null) {
-            this.bloomDown0Pipeline.cleanUp();
-            this.bloomDown0Pipeline = null;
+        if (this.bloomDownPipeline != null) {
+            this.bloomDownPipeline.cleanUp();
+            this.bloomDownPipeline = null;
         }
-        if (this.bloomDown1Pipeline != null) {
-            this.bloomDown1Pipeline.cleanUp();
-            this.bloomDown1Pipeline = null;
-        }
-        if (this.bloomDown2Pipeline != null) {
-            this.bloomDown2Pipeline.cleanUp();
-            this.bloomDown2Pipeline = null;
-        }
-        if (this.bloomUp1Pipeline != null) {
-            this.bloomUp1Pipeline.cleanUp();
-            this.bloomUp1Pipeline = null;
-        }
-        if (this.bloomUp0Pipeline != null) {
-            this.bloomUp0Pipeline.cleanUp();
-            this.bloomUp0Pipeline = null;
+        if (this.bloomUpPipeline != null) {
+            this.bloomUpPipeline.cleanUp();
+            this.bloomUpPipeline = null;
         }
         if (this.tonemapPipeline != null) {
             this.tonemapPipeline.cleanUp();

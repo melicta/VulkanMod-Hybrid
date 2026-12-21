@@ -3,24 +3,22 @@
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (binding = 0, std430) readonly buffer SvgfParams {
-    ivec4 renderAndGiSize;
-    ivec4 flags; // x = stepSize, y = hasPrevHistory, z = frameCounter
-} params;
+layout (push_constant) uniform AtrousPC {
+    ivec4 sizeAndStep; // xy = renderWidth, renderHeight, z = stepSize, w = 0
+} pc;
 
-layout (binding = 1) uniform sampler2D gNormalMat;
-layout (binding = 2) uniform sampler2D currDistHistory;
-layout (binding = 3) uniform sampler2D inAtrous;
+layout (binding = 0) uniform sampler2D gNormalMat;
+layout (binding = 1) uniform sampler2D currDistHistory;
+layout (binding = 2) uniform sampler2D inAtrous;
 
-layout (binding = 4, rgba16f) uniform writeonly image2D outAtrous;
+layout (binding = 3, rgba16f) uniform writeonly image2D outAtrous;
 
 const float16_t KERNEL[2] = float16_t[](float16_t(1.0), float16_t(2.0 / 3.0));
 
 // Compact FP16 10x10 shared-memory tile for step==1 pass
-shared f16vec4 sVal[100];   // rgb = irrad, a = variance
-shared f16vec3 sNorm[100];  // xyz = normal
-shared float sDist[100];    // FP32 camera distance (sky sentinel 1e9)
-shared uint sMat[100];      // packed material ID from gNormalMat.a
+shared f16vec4 sVal[100];      // rgb = irrad, a = variance
+shared f16vec4 sNormMat[100];  // rgb = normal, a = float16_t(matClass)
+shared float sDist[100];       // FP32 camera distance (sky sentinel 1e9)
 
 float16_t luminance16(f16vec3 c) {
     return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
@@ -48,8 +46,8 @@ uint matClassOf(uint matId) {
 }
 
 void main() {
-    ivec2 size = params.renderAndGiSize.xy;
-    int stepSize = max(1, params.flags.x);
+    ivec2 size = pc.sizeAndStep.xy;
+    int stepSize = max(1, pc.sizeAndStep.z);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 
     if (stepSize == 1) {
@@ -63,13 +61,11 @@ void main() {
             sDist[idx] = d;
             if (d > 1e8) {
                 sVal[idx] = f16vec4(0.0hf);
-                sNorm[idx] = f16vec3(0.0hf);
-                sMat[idx] = 0u;
+                sNormMat[idx] = f16vec4(0.0hf);
             } else {
                 vec4 nm = texelFetch(gNormalMat, sp, 0);
                 sVal[idx] = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
-                sNorm[idx] = f16vec3(nm.rgb);
-                sMat[idx] = uint(floor(nm.a + 0.001));
+                sNormMat[idx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(uint(floor(nm.a + 0.001)))));
             }
         }
         barrier();
@@ -88,8 +84,9 @@ void main() {
         }
 
         f16vec4 centerSample = sVal[cIdx];
-        uint centerMatClass = matClassOf(sMat[cIdx]);
-        f16vec3 nRaw = sNorm[cIdx];
+        f16vec4 centerNm = sNormMat[cIdx];
+        float16_t centerMatClass = centerNm.a;
+        f16vec3 nRaw = centerNm.rgb;
         float16_t nLen2 = dot(nRaw, nRaw);
         f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
         float16_t centerLum = luminance16(centerSample.rgb);
@@ -99,18 +96,10 @@ void main() {
         float varSum = float(centerSample.a);
         float varWsum = 1.0;
         for (int dy = -1; dy <= 1; ++dy) {
-            int sy = px.y + dy;
-            if (sy < 0 || sy >= size.y) {
-                continue;
-            }
             float wy = float(KERNEL[abs(dy)]);
             int row = (cy + dy) * 10 + cx;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) {
-                    continue;
-                }
-                int sx = px.x + dx;
-                if (sx < 0 || sx >= size.x) {
                     continue;
                 }
                 int nbIdx = row + dx;
@@ -118,10 +107,11 @@ void main() {
                 if (nbDist > 1e8 || abs(centerDist - nbDist) > maxVarDistDiff) {
                     continue;
                 }
-                if (matClassOf(sMat[nbIdx]) != centerMatClass) {
+                f16vec4 nbNm = sNormMat[nbIdx];
+                if (nbNm.a != centerMatClass) {
                     continue;
                 }
-                if (dot(centerN, sNorm[nbIdx]) < 0.75hf) {
+                if (dot(centerN, nbNm.rgb) < 0.75hf) {
                     continue;
                 }
                 float w = float(KERNEL[abs(dx)]) * wy;
@@ -140,29 +130,22 @@ void main() {
         float16_t sumW = 1.0hf;
 
         for (int dy = -1; dy <= 1; ++dy) {
-            int sy = px.y + dy;
-            if (sy < 0 || sy >= size.y) {
-                continue;
-            }
             float16_t wy = KERNEL[abs(dy)];
             int row = (cy + dy) * 10 + cx;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) {
                     continue;
                 }
-                int sx = px.x + dx;
-                if (sx < 0 || sx >= size.x) {
-                    continue;
-                }
                 int nbIdx = row + dx;
                 float nbDist = sDist[nbIdx];
-                if (nbDist > 1e8 || matClassOf(sMat[nbIdx]) != centerMatClass) {
+                f16vec4 nbNm = sNormMat[nbIdx];
+                if (nbDist > 1e8 || nbNm.a != centerMatClass) {
                     continue;
                 }
                 f16vec4 sv = sVal[nbIdx];
                 float16_t sLum = luminance16(sv.rgb);
 
-                float16_t nd = max(dot(centerN, sNorm[nbIdx]), 0.0hf);
+                float16_t nd = max(dot(centerN, nbNm.rgb), 0.0hf);
                 float16_t nd2 = nd * nd;
                 float16_t nd4 = nd2 * nd2;
                 float16_t nd8 = nd4 * nd4;
@@ -181,7 +164,13 @@ void main() {
         }
 
         float invW = 1.0 / max(float(sumW), 1e-4);
-        imageStore(outAtrous, px, vec4(vec3(sumColor) * invW, sumVar * (invW * invW)));
+        vec4 outVal = vec4(vec3(sumColor) * invW, sumVar * (invW * invW));
+        imageStore(outAtrous, px, vec4(
+            max(sanitizeFloat(outVal.x), 0.0),
+            max(sanitizeFloat(outVal.y), 0.0),
+            max(sanitizeFloat(outVal.z), 0.0),
+            max(sanitizeFloat(outVal.w), 0.0)
+        ));
         return;
     }
 
@@ -240,7 +229,7 @@ void main() {
             if (nd < 0.75hf) {
                 continue;
             }
-            f16vec4 sv = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
+            f16vec4 sv = f16vec4(texelFetch(inAtrous, sp, 0));
             float16_t sLum = luminance16(sv.rgb);
 
             float16_t nd2 = nd * nd;
@@ -261,5 +250,11 @@ void main() {
     }
 
     float invW = 1.0 / max(float(sumW), 1e-4);
-    imageStore(outAtrous, px, vec4(vec3(sumColor) * invW, sumVar * (invW * invW)));
+    vec4 outVal = vec4(vec3(sumColor) * invW, sumVar * (invW * invW));
+    imageStore(outAtrous, px, vec4(
+        max(sanitizeFloat(outVal.x), 0.0),
+        max(sanitizeFloat(outVal.y), 0.0),
+        max(sanitizeFloat(outVal.z), 0.0),
+        max(sanitizeFloat(outVal.w), 0.0)
+    ));
 }

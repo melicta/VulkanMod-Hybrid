@@ -43,7 +43,6 @@ public class SvgfDenoiserManager {
     private final VulkanImage[] atrous = new VulkanImage[2];
 
     private StorageBuffer[] temporalParamsBuffers;
-    private final StorageBuffer[][] atrousParamsBuffers = new StorageBuffer[ATROUS_STEPS.length][];
 
     private ComputePipeline temporalPipeline;
     private StorageBufferDescriptor tParamsDesc;
@@ -61,12 +60,11 @@ public class SvgfDenoiserManager {
     private ImageDescriptor tOutMomCurrDesc;
     private ImageDescriptor tOutAtrousInitDesc;
 
-    private final ComputePipeline[] atrousPipelines = new ComputePipeline[ATROUS_STEPS.length];
-    private final StorageBufferDescriptor[] aParamsDescs = new StorageBufferDescriptor[ATROUS_STEPS.length];
-    private final ImageDescriptor[] aNormalDescs = new ImageDescriptor[ATROUS_STEPS.length];
-    private final ImageDescriptor[] aCurrDistDescs = new ImageDescriptor[ATROUS_STEPS.length];
-    private final ImageDescriptor[] aInAtrousDescs = new ImageDescriptor[ATROUS_STEPS.length];
-    private final ImageDescriptor[] aOutAtrousDescs = new ImageDescriptor[ATROUS_STEPS.length];
+    private ComputePipeline atrousPipeline;
+    private ImageDescriptor aNormalDesc;
+    private ImageDescriptor aCurrDistDesc;
+    private ImageDescriptor aInAtrousDesc;
+    private ImageDescriptor aOutAtrousDesc;
 
     private final VulkanImage[] temporalReadBatch = new VulkanImage[2];
     private final VulkanImage[] temporalWriteBatch = new VulkanImage[3];
@@ -112,14 +110,6 @@ public class SvgfDenoiserManager {
         for (int i = 0; i < framesNum; i++) {
             this.temporalParamsBuffers[i] = new StorageBuffer("Hybrid SvgfTemporalParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
         }
-        for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            this.atrousParamsBuffers[s] = new StorageBuffer[framesNum];
-            for (int i = 0; i < framesNum; i++) {
-                this.atrousParamsBuffers[s][i] = new StorageBuffer(
-                        "Hybrid SvgfAtrousParams_s" + ATROUS_STEPS[s] + "_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM
-                );
-            }
-        }
     }
 
     private void createPipelines() {
@@ -156,22 +146,19 @@ public class SvgfDenoiserManager {
                 .addImageDescriptor(this.tOutAtrousInitDesc)
                 .build();
 
-        for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            this.aParamsDescs[s] = new StorageBufferDescriptor(0, "SvgfParams", VK_SHADER_STAGE_COMPUTE_BIT);
-            this.aNormalDescs[s] = new ImageDescriptor(1, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            this.aCurrDistDescs[s] = new ImageDescriptor(2, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            this.aInAtrousDescs[s] = new ImageDescriptor(3, "sampler2D", "inAtrous", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            this.aOutAtrousDescs[s] = new ImageDescriptor(4, "image2D", "outAtrous", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.aNormalDesc = new ImageDescriptor(0, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.aCurrDistDesc = new ImageDescriptor(1, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.aInAtrousDesc = new ImageDescriptor(2, "sampler2D", "inAtrous", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.aOutAtrousDesc = new ImageDescriptor(3, "image2D", "outAtrous", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
-            this.atrousPipelines[s] = ComputePipeline.builder("svgf_atrous_s" + ATROUS_STEPS[s])
-                    .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_atrous.comp")
-                    .addStorageBuffer(this.aParamsDescs[s])
-                    .addImageDescriptor(this.aNormalDescs[s])
-                    .addImageDescriptor(this.aCurrDistDescs[s])
-                    .addImageDescriptor(this.aInAtrousDescs[s])
-                    .addImageDescriptor(this.aOutAtrousDescs[s])
-                    .build();
-        }
+        this.atrousPipeline = ComputePipeline.builder("svgf_atrous")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_atrous.comp")
+                .setPushConstantSize(16)
+                .addImageDescriptor(this.aNormalDesc)
+                .addImageDescriptor(this.aCurrDistDesc)
+                .addImageDescriptor(this.aInAtrousDesc)
+                .addImageDescriptor(this.aOutAtrousDesc)
+                .build();
     }
 
     public void resize(int newWidth, int newHeight) {
@@ -223,9 +210,6 @@ public class SvgfDenoiserManager {
         int giH = giManager.getGiHeight();
 
         writeParams(this.temporalParamsBuffers[frameIndex], giW, giH, 0, validPrev, invCurrMVP, cameraDelta, jitterDeltaX, jitterDeltaY);
-        for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            writeParams(this.atrousParamsBuffers[s][frameIndex], giW, giH, ATROUS_STEPS[s], validPrev, null, null, 0.0f, 0.0f);
-        }
 
         int gx = (this.width + 7) / 8;
         int gy = (this.height + 7) / 8;
@@ -271,13 +255,14 @@ public class SvgfDenoiserManager {
                 this.atrousWriteBatch[0] = dst;
                 VulkanImage.batchTransitionToCompute(stack, cmd, this.atrousReadBatch, this.atrousWriteBatch);
 
-                this.aParamsDescs[s].setBuffer(this.atrousParamsBuffers[s][frameIndex]);
-                this.aNormalDescs[s].setImage(gbuffer.getNormalMat());
-                this.aCurrDistDescs[s].setImage(directLight.getCurrDistHistory());
-                this.aInAtrousDescs[s].setImage(src);
-                this.aOutAtrousDescs[s].setImage(dst);
+                this.aNormalDesc.setImage(gbuffer.getNormalMat());
+                this.aCurrDistDesc.setImage(directLight.getCurrDistHistory());
+                this.aInAtrousDesc.setImage(src);
+                this.aOutAtrousDesc.setImage(dst);
 
-                this.atrousPipelines[s].dispatch(cmd, frameIndex, gx, gy, 1);
+                this.atrousPipeline.bind(cmd, frameIndex);
+                this.atrousPipeline.pushConstantsInt(cmd, this.width, this.height, ATROUS_STEPS[s], 0);
+                this.atrousPipeline.dispatch(cmd, gx, gy, 1);
             }
 
             // Final output lives in atrous[(ATROUS_STEPS.length) & 1]
@@ -349,16 +334,6 @@ public class SvgfDenoiserManager {
             }
             this.temporalParamsBuffers = null;
         }
-        for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            if (this.atrousParamsBuffers[s] != null) {
-                for (StorageBuffer buf : this.atrousParamsBuffers[s]) {
-                    if (buf != null) {
-                        buf.scheduleFree();
-                    }
-                }
-                this.atrousParamsBuffers[s] = null;
-            }
-        }
     }
 
     public void cleanUp() {
@@ -366,11 +341,9 @@ public class SvgfDenoiserManager {
             this.temporalPipeline.cleanUp();
             this.temporalPipeline = null;
         }
-        for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            if (this.atrousPipelines[s] != null) {
-                this.atrousPipelines[s].cleanUp();
-                this.atrousPipelines[s] = null;
-            }
+        if (this.atrousPipeline != null) {
+            this.atrousPipeline.cleanUp();
+            this.atrousPipeline = null;
         }
         freeParamsBuffers();
         freeImages();

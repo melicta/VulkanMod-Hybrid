@@ -1,6 +1,8 @@
 package net.vulkanmod.vulkan.shader;
 
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.fabricmc.loader.api.FabricLoader;
+import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
@@ -15,11 +17,18 @@ import net.vulkanmod.vulkan.shader.layout.AlignedStruct;
 import net.vulkanmod.vulkan.shader.layout.PushConstants;
 import net.vulkanmod.vulkan.shader.layout.Uniform;
 import net.vulkanmod.vulkan.util.MappedBuffer;
+import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.LongBuffer;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -33,24 +42,122 @@ public abstract class Pipeline {
     protected static final long PIPELINE_CACHE = createPipelineCache();
     protected static final List<Pipeline> PIPELINES = new ArrayList<>();
 
-    private static long createPipelineCache() {
-        try (MemoryStack stack = stackPush()) {
+    private static Path getPipelineCachePath() {
+        return FabricLoader.getInstance().getGameDir().resolve("cache/vulkanmod/pipeline_cache.bin");
+    }
 
+    private static boolean isValidPipelineCache(byte[] bytes, VkPhysicalDeviceProperties props) {
+        if (bytes.length < 32) {
+            return false;
+        }
+        ByteBuffer header = ByteBuffer.wrap(bytes, 0, 32).order(ByteOrder.LITTLE_ENDIAN);
+        int headerSize = header.getInt(0);
+        int headerVersion = header.getInt(4);
+        int vendorID = header.getInt(8);
+        int deviceID = header.getInt(12);
+        if (headerSize != 32
+                || headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+                || vendorID != props.vendorID()
+                || deviceID != props.deviceID()) {
+            return false;
+        }
+        ByteBuffer uuid = props.pipelineCacheUUID();
+        if (uuid == null || uuid.remaining() < VK_UUID_SIZE) {
+            return false;
+        }
+        int uuidBase = uuid.position();
+        for (int i = 0; i < VK_UUID_SIZE; i++) {
+            if (bytes[16 + i] != uuid.get(uuidBase + i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long createPipelineCache() {
+        ByteBuffer initialData = null;
+        try (MemoryStack stack = stackPush()) {
             VkPipelineCacheCreateInfo cacheCreateInfo = VkPipelineCacheCreateInfo.calloc(stack);
             cacheCreateInfo.sType(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
 
-            LongBuffer pPipelineCache = stack.mallocLong(1);
+            try {
+                Path cachePath = getPipelineCachePath();
+                if (Files.isRegularFile(cachePath)) {
+                    byte[] bytes = Files.readAllBytes(cachePath);
+                    VkPhysicalDeviceProperties props = DeviceManager.deviceProperties();
+                    if (props != null && isValidPipelineCache(bytes, props)) {
+                        initialData = MemoryUtil.memAlloc(bytes.length);
+                        initialData.put(bytes).flip();
+                        cacheCreateInfo.pInitialData(initialData);
+                        Initializer.LOGGER.info("Loaded Vulkan pipeline cache from {} ({} bytes)", cachePath, bytes.length);
+                    } else {
+                        Initializer.LOGGER.warn("Ignoring invalid or incompatible Vulkan pipeline cache at {}; starting empty", cachePath);
+                    }
+                }
+            } catch (Exception e) {
+                Initializer.LOGGER.warn("Failed to read Vulkan pipeline cache; starting empty", e);
+            }
 
-            if (vkCreatePipelineCache(DEVICE, cacheCreateInfo, null, pPipelineCache) != VK_SUCCESS) {
+            LongBuffer pPipelineCache = stack.mallocLong(1);
+            int res = vkCreatePipelineCache(DEVICE, cacheCreateInfo, null, pPipelineCache);
+            if (res != VK_SUCCESS && initialData != null) {
+                Initializer.LOGGER.warn("vkCreatePipelineCache failed with cached data (result {}); retrying empty", res);
+                cacheCreateInfo.pInitialData(null);
+                res = vkCreatePipelineCache(DEVICE, cacheCreateInfo, null, pPipelineCache);
+            }
+            if (res != VK_SUCCESS) {
                 throw new RuntimeException("Failed to create graphics pipeline");
             }
 
             return pPipelineCache.get(0);
+        } finally {
+            if (initialData != null) {
+                MemoryUtil.memFree(initialData);
+            }
         }
     }
 
     public static void destroyPipelineCache() {
-        vkDestroyPipelineCache(DEVICE, PIPELINE_CACHE, null);
+        if (PIPELINE_CACHE == VK_NULL_HANDLE) {
+            return;
+        }
+        try (MemoryStack stack = stackPush()) {
+            PointerBuffer pSize = stack.mallocPointer(1);
+            if (vkGetPipelineCacheData(DEVICE, PIPELINE_CACHE, pSize, null) == VK_SUCCESS) {
+                long size = pSize.get(0);
+                if (size > 0 && size <= Integer.MAX_VALUE) {
+                    ByteBuffer dataBuf = MemoryUtil.memAlloc((int) size);
+                    try {
+                        if (vkGetPipelineCacheData(DEVICE, PIPELINE_CACHE, pSize, dataBuf) == VK_SUCCESS) {
+                            int actualSize = (int) Math.min(pSize.get(0), dataBuf.capacity());
+                            if (actualSize > 0) {
+                                byte[] outBytes = new byte[actualSize];
+                                dataBuf.position(0);
+                                dataBuf.get(outBytes, 0, actualSize);
+                                Path cachePath = getPipelineCachePath();
+                                Path parent = cachePath.getParent();
+                                if (parent != null) {
+                                    Files.createDirectories(parent);
+                                }
+                                Path tmpPath = cachePath.resolveSibling(cachePath.getFileName().toString() + ".tmp");
+                                Files.write(tmpPath, outBytes);
+                                try {
+                                    Files.move(tmpPath, cachePath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                                } catch (AtomicMoveNotSupportedException e) {
+                                    Files.move(tmpPath, cachePath, StandardCopyOption.REPLACE_EXISTING);
+                                }
+                            }
+                        }
+                    } finally {
+                        MemoryUtil.memFree(dataBuf);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Initializer.LOGGER.warn("Failed to save Vulkan pipeline cache to disk", e);
+        } finally {
+            vkDestroyPipelineCache(DEVICE, PIPELINE_CACHE, null);
+        }
     }
 
     public static void recreateDescriptorSets(int frames) {
@@ -70,6 +177,8 @@ public abstract class Pipeline {
     protected List<ImageDescriptor> imageDescriptors;
     protected List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
     protected PushConstants pushConstants;
+    protected int rawPushConstantSize = 0;
+    protected int rawPushConstantStage = 0;
 
     public Pipeline(String name) {
         this.name = name;
@@ -138,6 +247,13 @@ public abstract class Pipeline {
                 pushConstantRange.size(this.pushConstants.getSize());
                 pushConstantRange.offset(0);
                 pushConstantRange.stageFlags(this.pushConstants.stages);
+
+                pipelineLayoutInfo.pPushConstantRanges(pushConstantRange);
+            } else if (this.rawPushConstantSize > 0) {
+                VkPushConstantRange.Buffer pushConstantRange = VkPushConstantRange.calloc(1, stack);
+                pushConstantRange.size(this.rawPushConstantSize);
+                pushConstantRange.offset(0);
+                pushConstantRange.stageFlags(this.rawPushConstantStage);
 
                 pipelineLayoutInfo.pPushConstantRanges(pushConstantRange);
             }

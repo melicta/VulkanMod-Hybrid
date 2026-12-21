@@ -16,6 +16,7 @@ import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -40,6 +41,8 @@ public class ComputePipeline extends Pipeline {
         this.imageDescriptors = builder.imageDescriptors;
         this.storageBuffers = builder.storageBuffers;
         this.pushConstants = builder.pushConstants;
+        this.rawPushConstantSize = builder.rawPushConstantSize;
+        this.rawPushConstantStage = builder.rawPushConstantStage;
 
         createDescriptorSetLayout();
         createPipelineLayout();
@@ -76,6 +79,22 @@ public class ComputePipeline extends Pipeline {
             long ptr = MemoryUtil.memAddress0(buffer);
             this.pushConstants.update(ptr);
             nvkCmdPushConstants(cmd, this.pipelineLayout, this.pushConstants.stages, 0, this.pushConstants.getSize(), ptr);
+        }
+    }
+
+    public void pushConstantsInt(VkCommandBuffer cmd, int... values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
+        int byteSize = values.length * Integer.BYTES;
+        if (this.rawPushConstantSize <= 0 || byteSize != this.rawPushConstantSize) {
+            throw new IllegalArgumentException(
+                    "ComputePipeline '%s' expected %d push constant bytes, got %d"
+                            .formatted(this.name, this.rawPushConstantSize, byteSize));
+        }
+        try (MemoryStack stack = stackPush()) {
+            IntBuffer buf = stack.ints(values);
+            vkCmdPushConstants(cmd, this.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, buf);
         }
     }
 
@@ -186,6 +205,8 @@ public class ComputePipeline extends Pipeline {
         private final List<ImageDescriptor> imageDescriptors = new ArrayList<>();
         private final List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
         private PushConstants pushConstants;
+        private int rawPushConstantSize = 0;
+        private int rawPushConstantStage = 0;
 
         private String shaderSrc;
         private String shaderResource;
@@ -242,6 +263,15 @@ public class ComputePipeline extends Pipeline {
 
         public Builder setPushConstants(PushConstants pushConstants) {
             this.pushConstants = pushConstants;
+            return this;
+        }
+
+        public Builder setPushConstantSize(int bytes) {
+            if (bytes <= 0 || (bytes & 3) != 0 || bytes > 128) {
+                throw new IllegalArgumentException("Compute push constant size must be in (0, 128] and multiple of 4, got: " + bytes);
+            }
+            this.rawPushConstantSize = bytes;
+            this.rawPushConstantStage = VK_SHADER_STAGE_COMPUTE_BIT;
             return this;
         }
 
