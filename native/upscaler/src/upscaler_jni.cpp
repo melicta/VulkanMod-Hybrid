@@ -1,6 +1,7 @@
-#include "dlss_backend.hpp"
 #include "fsr3_backend.hpp"
+#include "dlss_plugin_api.h"
 
+#include <dlfcn.h>
 #include <jni.h>
 #include <volk.h>
 
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -114,9 +116,92 @@ jobjectArray toJavaStringArray(JNIEnv *env, const std::vector<std::string> &item
 struct UpscalerContext {
     int activeMode = 0; // 1 = FSR3, 2 = DLSS
     std::unique_ptr<vkmod::upscaler::Fsr3Backend> fsr3;
-    std::unique_ptr<vkmod::upscaler::DlssBackend> dlss;
+    const VkmodDlssPluginApi *dlssApi = nullptr;
+    VkmodDlssHandle dlssHandle = nullptr;
     std::string info;
+
+    ~UpscalerContext() {
+        if (dlssApi != nullptr && dlssHandle != nullptr) {
+            dlssApi->destroy(dlssHandle);
+            dlssHandle = nullptr;
+        }
+    }
 };
+
+std::mutex g_pluginMutex;
+void *g_dlssSoHandle = nullptr;
+const VkmodDlssPluginApi *g_dlssApi = nullptr;
+std::unordered_set<std::string> g_failedPluginPaths;
+
+const VkmodDlssPluginApi *loadDlssPlugin(const std::string &pluginPath) {
+    if (pluginPath.empty()) {
+        return nullptr;
+    }
+    if (pluginPath[0] != '/') {
+        std::cerr << "[NativeUpscaler] Refusing non-absolute DLSS plugin path: " << pluginPath << std::endl;
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(g_pluginMutex);
+    if (g_dlssApi != nullptr) {
+        return g_dlssApi;
+    }
+    if (g_failedPluginPaths.count(pluginPath) != 0) {
+        return nullptr;
+    }
+
+    void *handle = dlopen(pluginPath.c_str(), RTLD_LOCAL | RTLD_NOW);
+    if (handle == nullptr) {
+        const char *err = dlerror();
+        std::cerr << "[NativeUpscaler] dlopen failed for DLSS plugin '" << pluginPath
+                  << "': " << (err != nullptr ? err : "unknown error") << std::endl;
+        g_failedPluginPaths.insert(pluginPath);
+        return nullptr;
+    }
+
+    dlerror(); // Clear any stale error
+    void *sym = dlsym(handle, "vkmod_dlss_get_api");
+    const char *symErr = dlerror();
+    if (sym == nullptr || symErr != nullptr) {
+        std::cerr << "[NativeUpscaler] Missing vkmod_dlss_get_api in DLSS plugin '" << pluginPath
+                  << "': " << (symErr != nullptr ? symErr : "null symbol") << std::endl;
+        dlclose(handle);
+        g_failedPluginPaths.insert(pluginPath);
+        return nullptr;
+    }
+
+    auto getApi = reinterpret_cast<VkmodDlssGetApiFn>(sym);
+    const VkmodDlssPluginApi *api = getApi(VKMOD_DLSS_PLUGIN_ABI_VERSION);
+    if (api == nullptr ||
+        api->abi_version != VKMOD_DLSS_PLUGIN_ABI_VERSION ||
+        api->struct_size < sizeof(VkmodDlssPluginApi) ||
+        api->get_required_instance_exts == nullptr ||
+        api->get_required_device_exts == nullptr ||
+        api->create == nullptr ||
+        api->resize == nullptr ||
+        api->dispatch == nullptr ||
+        api->destroy == nullptr ||
+        api->get_info == nullptr) {
+        std::cerr << "[NativeUpscaler] DLSS plugin '" << pluginPath
+                  << "' failed ABI validation (expected version=" << VKMOD_DLSS_PLUGIN_ABI_VERSION
+                  << ", min struct_size=" << sizeof(VkmodDlssPluginApi) << ")" << std::endl;
+        dlclose(handle);
+        g_failedPluginPaths.insert(pluginPath);
+        return nullptr;
+    }
+
+    // Intentionally keep the plugin handle open for process lifetime (never dlclose while NGX may exist).
+    g_dlssSoHandle = handle;
+    g_dlssApi = api;
+    std::cout << "[NativeUpscaler] Loaded DLSS plugin from " << pluginPath << std::endl;
+    return g_dlssApi;
+}
+
+void emitExtensionName(const char *extName, void *user) {
+    if (extName != nullptr && extName[0] != '\0' && user != nullptr) {
+        static_cast<std::vector<std::string> *>(user)->emplace_back(extName);
+    }
+}
 
 std::mutex g_contextMutex;
 std::unordered_map<jlong, std::shared_ptr<UpscalerContext>> g_contexts;
@@ -150,12 +235,18 @@ extern "C" {
 
 JNIEXPORT jobjectArray JNICALL
 Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredInstanceExtensions(
-        JNIEnv *env, jclass, jboolean wantDlss) {
+        JNIEnv *env, jclass, jboolean wantDlss, jstring dlssPluginPath) {
     try {
         ensureVolkInit();
         std::vector<std::string> exts;
         if (wantDlss) {
-            exts = vkmod::upscaler::DlssBackend::queryRequiredInstanceExtensions();
+            std::string pluginPath = toStdString(env, dlssPluginPath);
+            if (env != nullptr && env->ExceptionCheck()) {
+                return nullptr;
+            }
+            if (const VkmodDlssPluginApi *api = loadDlssPlugin(pluginPath)) {
+                api->get_required_instance_exts(&emitExtensionName, &exts);
+            }
         }
         return toJavaStringArray(env, exts);
     } catch (const std::exception &e) {
@@ -168,7 +259,12 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredInstanceExtensions(
 
 JNIEXPORT jobjectArray JNICALL
 Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredDeviceExtensions(
-        JNIEnv *env, jclass, jlong vkInstanceHandle, jlong vkPhysicalDeviceHandle, jboolean wantDlss) {
+        JNIEnv *env,
+        jclass,
+        jlong vkInstanceHandle,
+        jlong vkPhysicalDeviceHandle,
+        jboolean wantDlss,
+        jstring dlssPluginPath) {
     try {
         VkInstance instance = reinterpret_cast<VkInstance>(static_cast<uintptr_t>(vkInstanceHandle));
         VkPhysicalDevice physDevice = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(vkPhysicalDeviceHandle));
@@ -177,8 +273,13 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredDeviceExtensions(
         std::vector<std::string> exts;
         exts.emplace_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         if (wantDlss && instance != VK_NULL_HANDLE && physDevice != VK_NULL_HANDLE) {
-            auto dlssExts = vkmod::upscaler::DlssBackend::queryRequiredDeviceExtensions(instance, physDevice);
-            exts.insert(exts.end(), dlssExts.begin(), dlssExts.end());
+            std::string pluginPath = toStdString(env, dlssPluginPath);
+            if (env != nullptr && env->ExceptionCheck()) {
+                return nullptr;
+            }
+            if (const VkmodDlssPluginApi *api = loadDlssPlugin(pluginPath)) {
+                api->get_required_device_exts(instance, physDevice, &emitExtensionName, &exts);
+            }
         }
         return toJavaStringArray(env, exts);
     } catch (const std::exception &e) {
@@ -205,7 +306,9 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nCreateContext(
         jint displayHeight,
         jstring appDataDir,
         jstring dlssLibDir,
-        jstring dlssPreset) {
+        jstring dlssPreset,
+        jstring dlssPluginPath,
+        jboolean enableNgxLogging) {
     try {
         if (requestedMode != 1 && requestedMode != 2) {
             std::cerr << "[NativeUpscaler] Invalid requestedMode: " << requestedMode << std::endl;
@@ -229,34 +332,47 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nCreateContext(
 
         auto ctx = std::make_shared<UpscalerContext>();
 
-        // requestedMode: 1 = FSR3, 2 = DLSS (falls back to FSR3 if NGX initialization fails)
+        // requestedMode: 1 = FSR3, 2 = DLSS via optional external plugin (falls back to FSR3 if unavailable)
         if (requestedMode == 2) {
             if (queue != VK_NULL_HANDLE && queueFamilyIndex >= 0) {
-                vkmod::upscaler::DlssInitConfig cfg{};
-                cfg.instance = instance;
-                cfg.physicalDevice = physDevice;
-                cfg.device = device;
-                cfg.graphicsQueueFamily = static_cast<uint32_t>(queueFamilyIndex);
-                cfg.graphicsQueue = queue;
-                cfg.renderWidth = static_cast<uint32_t>(renderWidth);
-                cfg.renderHeight = static_cast<uint32_t>(renderHeight);
-                cfg.displayWidth = static_cast<uint32_t>(displayWidth);
-                cfg.displayHeight = static_cast<uint32_t>(displayHeight);
-                cfg.appDataDir = toStdString(env, appDataDir);
-                cfg.dlssLibDir = toStdString(env, dlssLibDir);
-                cfg.dlssPreset = toStdString(env, dlssPreset);
+                std::string appDataStr = toStdString(env, appDataDir);
+                std::string dlssLibStr = toStdString(env, dlssLibDir);
+                std::string dlssPresetStr = toStdString(env, dlssPreset);
+                std::string pluginPathStr = toStdString(env, dlssPluginPath);
                 if (env != nullptr && env->ExceptionCheck()) {
                     return 0L;
                 }
 
-                auto dlss = std::make_unique<vkmod::upscaler::DlssBackend>();
-                if (dlss->init(cfg)) {
-                    ctx->activeMode = 2;
-                    ctx->info = dlss->providerInfo();
-                    ctx->dlss = std::move(dlss);
-                    return registerContext(std::move(ctx));
+                if (const VkmodDlssPluginApi *api = loadDlssPlugin(pluginPathStr)) {
+                    VkmodDlssCreateDesc desc{};
+                    desc.instance = instance;
+                    desc.physical_device = physDevice;
+                    desc.device = device;
+                    desc.graphics_queue_family = static_cast<uint32_t>(queueFamilyIndex);
+                    desc.graphics_queue = queue;
+                    desc.render_width = static_cast<uint32_t>(renderWidth);
+                    desc.render_height = static_cast<uint32_t>(renderHeight);
+                    desc.display_width = static_cast<uint32_t>(displayWidth);
+                    desc.display_height = static_cast<uint32_t>(displayHeight);
+                    desc.dlss_preset = dlssPresetStr.c_str();
+                    desc.app_data_dir = appDataStr.c_str();
+                    desc.dlss_lib_dir = dlssLibStr.c_str();
+                    desc.enable_ngx_logging = (enableNgxLogging == JNI_TRUE) ? 1u : 0u;
+
+                    char infoBuf[256]{};
+                    VkmodDlssHandle dlssHandle = api->create(&desc, infoBuf, sizeof(infoBuf));
+                    if (dlssHandle != nullptr) {
+                        infoBuf[sizeof(infoBuf) - 1] = '\0';
+                        ctx->activeMode = 2;
+                        ctx->dlssApi = api;
+                        ctx->dlssHandle = dlssHandle;
+                        ctx->info = infoBuf;
+                        return registerContext(std::move(ctx));
+                    }
+                    std::cerr << "[NativeUpscaler] DLSS plugin create failed, falling back to FSR 3" << std::endl;
+                } else {
+                    std::cerr << "[NativeUpscaler] DLSS plugin unavailable, falling back to FSR 3" << std::endl;
                 }
-                std::cerr << "[NativeUpscaler] DLSS init failed, falling back to FSR 3" << std::endl;
             } else {
                 std::cerr << "[NativeUpscaler] Invalid queue/family for DLSS, falling back to FSR 3" << std::endl;
             }
@@ -410,8 +526,34 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
         p.fovVerticalRad = std::clamp(fovVerticalRad, 0.05f, 3.09f);
         p.reset = (reset == JNI_TRUE);
 
-        if (ctx->activeMode == 2 && ctx->dlss) {
-            return ctx->dlss->dispatch(p) ? JNI_TRUE : JNI_FALSE;
+        if (ctx->activeMode == 2 && ctx->dlssApi != nullptr && ctx->dlssHandle != nullptr) {
+            VkmodDlssDispatchDesc desc{};
+            desc.cmd = p.commandBuffer;
+            desc.color_in = p.colorImage;
+            desc.color_in_view = p.colorView;
+            desc.color_in_format = p.colorFormat;
+            desc.color_out = p.outImage;
+            desc.color_out_view = p.outView;
+            desc.color_out_format = p.outFormat;
+            desc.depth_in = p.depthImage;
+            desc.depth_in_view = p.depthView;
+            desc.depth_in_format = p.depthFormat;
+            desc.motion_in = p.mvImage;
+            desc.motion_in_view = p.mvView;
+            desc.motion_in_format = p.mvFormat;
+            desc.render_width = p.renderWidth;
+            desc.render_height = p.renderHeight;
+            desc.display_width = p.displayWidth;
+            desc.display_height = p.displayHeight;
+            desc.jitter_x = p.jitterX;
+            desc.jitter_y = p.jitterY;
+            desc.mv_scale_x = p.mvScaleX;
+            desc.mv_scale_y = p.mvScaleY;
+            desc.sharpness = p.sharpness;
+            desc.frame_time_ms = p.frameTimeMs;
+            desc.pre_exposure = p.preExposure;
+            desc.reset = p.reset ? 1u : 0u;
+            return ctx->dlssApi->dispatch(ctx->dlssHandle, &desc) != 0 ? JNI_TRUE : JNI_FALSE;
         }
         if (ctx->activeMode == 1 && ctx->fsr3) {
             return ctx->fsr3->dispatch(p) ? JNI_TRUE : JNI_FALSE;
@@ -435,12 +577,13 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nResizeContext(
         if (!ctx) {
             return JNI_FALSE;
         }
-        if (ctx->activeMode == 2 && ctx->dlss) {
-            return ctx->dlss->resize(
+        if (ctx->activeMode == 2 && ctx->dlssApi != nullptr && ctx->dlssHandle != nullptr) {
+            return ctx->dlssApi->resize(
+                    ctx->dlssHandle,
                     static_cast<uint32_t>(renderW),
                     static_cast<uint32_t>(renderH),
                     static_cast<uint32_t>(displayW),
-                    static_cast<uint32_t>(displayH)) ? JNI_TRUE : JNI_FALSE;
+                    static_cast<uint32_t>(displayH)) != 0 ? JNI_TRUE : JNI_FALSE;
         }
         if (ctx->activeMode == 1 && ctx->fsr3) {
             return ctx->fsr3->resize(

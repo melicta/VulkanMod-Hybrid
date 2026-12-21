@@ -65,6 +65,13 @@ dependencies {
 	//MoltenVK
 	include(runtimeOnly("org.lwjgl:lwjgl-vulkan:$lwjglVersion:$macosNatives"))
 	include(runtimeOnly("org.lwjgl:lwjgl-vulkan:$lwjglVersion:$macosArmNatives"))
+
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+	useJUnitPlatform()
 }
 
 processResources {
@@ -72,6 +79,15 @@ processResources {
 
 	filesMatching("fabric.mod.json") {
 		expand "version": project.version
+	}
+
+	// Bundle only the pure-FOSS core upscaler (FSR 3.1.4 + volk); NEVER bundle libvulkanmod_dlss_plugin.so.
+	def upscalerLib = file("native/upscaler/build/libvulkanmod_upscaler.so")
+	if (upscalerLib.exists()) {
+		from(upscalerLib) {
+			into "natives/linux-x64"
+			duplicatesStrategy = DuplicatesStrategy.INCLUDE
+		}
 	}
 }
 
@@ -101,6 +117,9 @@ java {
 jar {
 	from("LICENSE") {
 		rename { "${it}_${project.base.archivesName.get()}"}
+	}
+	from("THIRD_PARTY_NOTICES.md") {
+		rename { "THIRD_PARTY_NOTICES_${project.base.archivesName.get()}.md" }
 	}
 }
 

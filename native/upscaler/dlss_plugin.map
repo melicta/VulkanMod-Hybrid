@@ -1,0 +1,6 @@
+{
+    global:
+        vkmod_dlss_get_api;
+    local:
+        *;
+};

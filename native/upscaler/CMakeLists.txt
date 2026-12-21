@@ -8,11 +8,20 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-set(RADIANTE_EXTERN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../Radiante/native/extern"
-    CACHE PATH "Path to external SDKs (read-only)")
-get_filename_component(RADIANTE_EXTERN_DIR "${RADIANTE_EXTERN_DIR}" REALPATH)
+option(VULKANMOD_BUILD_DLSS_PLUGIN "Build optional proprietary DLSS plugin .so" OFF)
+option(VULKANMOD_FETCH_DEPS "Fetch volk & FidelityFX-SDK via FetchContent when local dirs are absent" OFF)
 
-if(NOT Vulkan_INCLUDE_DIR)
+set(VULKANMOD_FFX_DIR "" CACHE PATH "Path to FidelityFX-SDK root directory")
+set(VULKANMOD_VOLK_DIR "" CACHE PATH "Path to volk directory containing volk.c/volk.h")
+set(VULKANMOD_DLSS_DIR "" CACHE PATH "Path to optional NVIDIA DLSS SDK directory")
+set(RADIANTE_EXTERN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../Radiante/native/extern"
+    CACHE PATH "Optional fallback path to external SDKs (read-only)")
+
+if(EXISTS "${RADIANTE_EXTERN_DIR}")
+    get_filename_component(RADIANTE_EXTERN_DIR "${RADIANTE_EXTERN_DIR}" REALPATH)
+endif()
+
+if(NOT Vulkan_INCLUDE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     set(Vulkan_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include"
         CACHE PATH "Path to Vulkan-Headers include directory" FORCE)
 endif()
@@ -24,21 +33,86 @@ find_package(Vulkan REQUIRED)
 find_package(JNI REQUIRED)
 find_package(Threads REQUIRED)
 
-set(FFX_ROOT "${RADIANTE_EXTERN_DIR}/FidelityFX-SDK")
+# Resolve VOLK_DIR
+if(VULKANMOD_VOLK_DIR AND EXISTS "${VULKANMOD_VOLK_DIR}/volk.c")
+    get_filename_component(VOLK_DIR "${VULKANMOD_VOLK_DIR}" REALPATH)
+elseif(EXISTS "${RADIANTE_EXTERN_DIR}/volk/volk.c")
+    set(VOLK_DIR "${RADIANTE_EXTERN_DIR}/volk")
+elseif(VULKANMOD_FETCH_DEPS)
+    include(FetchContent)
+    if(POLICY CMP0169)
+        cmake_policy(SET CMP0169 OLD)
+    endif()
+    FetchContent_Declare(
+        vkmod_volk
+        GIT_REPOSITORY https://github.com/zeux/volk.git
+        GIT_TAG vulkan-sdk-1.3.296.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(vkmod_volk)
+    if(NOT vkmod_volk_POPULATED)
+        FetchContent_Populate(vkmod_volk)
+    endif()
+    set(VOLK_DIR "${vkmod_volk_SOURCE_DIR}")
+else()
+    message(FATAL_ERROR
+        "volk not found. Set -DVULKANMOD_VOLK_DIR=<path> or enable -DVULKANMOD_FETCH_DEPS=ON.")
+endif()
+
+# Resolve FFX_ROOT
+if(VULKANMOD_FFX_DIR AND EXISTS "${VULKANMOD_FFX_DIR}/sdk/CMakeLists.txt")
+    get_filename_component(FFX_ROOT "${VULKANMOD_FFX_DIR}" REALPATH)
+elseif(EXISTS "${RADIANTE_EXTERN_DIR}/FidelityFX-SDK/sdk/CMakeLists.txt")
+    set(FFX_ROOT "${RADIANTE_EXTERN_DIR}/FidelityFX-SDK")
+elseif(VULKANMOD_FETCH_DEPS)
+    include(FetchContent)
+    if(POLICY CMP0169)
+        cmake_policy(SET CMP0169 OLD)
+    endif()
+    FetchContent_Declare(
+        vkmod_ffx_sdk
+        GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
+        GIT_TAG v1.1.4
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(vkmod_ffx_sdk)
+    if(NOT vkmod_ffx_sdk_POPULATED)
+        FetchContent_Populate(vkmod_ffx_sdk)
+    endif()
+    set(FFX_ROOT "${vkmod_ffx_sdk_SOURCE_DIR}")
+else()
+    message(FATAL_ERROR
+        "FidelityFX-SDK not found. Set -DVULKANMOD_FFX_DIR=<path> or enable -DVULKANMOD_FETCH_DEPS=ON.")
+endif()
+
+# Resolve optional DLSS_DIR
+if(VULKANMOD_DLSS_DIR AND EXISTS "${VULKANMOD_DLSS_DIR}")
+    get_filename_component(DLSS_DIR "${VULKANMOD_DLSS_DIR}" REALPATH)
+elseif(EXISTS "${RADIANTE_EXTERN_DIR}/DLSS")
+    set(DLSS_DIR "${RADIANTE_EXTERN_DIR}/DLSS")
+else()
+    set(DLSS_DIR "")
+endif()
+
 set(FFX_API_DIR "${FFX_ROOT}/ffx-api")
-set(VOLK_DIR "${RADIANTE_EXTERN_DIR}/volk")
-set(DLSS_DIR "${RADIANTE_EXTERN_DIR}/DLSS")
 
 if(NOT TARGET FidelityFX_SC)
     set(FFX_SC_BIN "${FFX_ROOT}/sdk/tools/ffx_shader_compiler/bin/FidelityFX_SC")
-    if(NOT EXISTS "${FFX_SC_BIN}")
-        message(FATAL_ERROR "Prebuilt FidelityFX_SC not found at ${FFX_SC_BIN}")
+    if(EXISTS "${FFX_SC_BIN}")
+        set(FFX_SC_WRAPPER "${CMAKE_CURRENT_BINARY_DIR}/ffx_sc_launch.sh")
+        file(WRITE "${FFX_SC_WRAPPER}" "#!/bin/sh\nexec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffx_sc_wrapper.py\" \"${FFX_SC_BIN}\" \"$@\"\n")
+        file(CHMOD "${FFX_SC_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        add_executable(FidelityFX_SC IMPORTED GLOBAL)
+        set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_WRAPPER}")
+    else()
+        find_program(FFX_SC_SYSTEM_BIN FidelityFX_SC)
+        if(FFX_SC_SYSTEM_BIN)
+            add_executable(FidelityFX_SC IMPORTED GLOBAL)
+            set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_SYSTEM_BIN}")
+        else()
+            message(FATAL_ERROR "Prebuilt FidelityFX_SC not found at ${FFX_SC_BIN} or in PATH")
+        endif()
     endif()
-    set(FFX_SC_WRAPPER "${CMAKE_CURRENT_BINARY_DIR}/ffx_sc_launch.sh")
-    file(WRITE "${FFX_SC_WRAPPER}" "#!/bin/sh\nexec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffx_sc_wrapper.py\" \"${FFX_SC_BIN}\" \"$@\"\n")
-    file(CHMOD "${FFX_SC_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-    add_executable(FidelityFX_SC IMPORTED GLOBAL)
-    set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_WRAPPER}")
 endif()
 
 set(FFX_API_BACKEND VK_X64 CACHE STRING "FidelityFX API backend" FORCE)
@@ -111,7 +185,6 @@ target_link_libraries(ffx_api_upscale_vk PRIVATE
 add_library(vulkanmod_upscaler SHARED
     src/upscaler_jni.cpp
     src/fsr3_backend.cpp
-    src/dlss_backend.cpp
     "${VOLK_DIR}/volk.c"
 )
 
@@ -120,14 +193,25 @@ set_target_properties(vulkanmod_upscaler PROPERTIES
     OUTPUT_NAME "vulkanmod_upscaler"
 )
 
+target_compile_definitions(vulkanmod_upscaler PRIVATE
+    VK_NO_PROTOTYPES
+)
+
 target_compile_options(vulkanmod_upscaler PRIVATE
     -ffunction-sections
     -fdata-sections
+    -fvisibility=hidden
+    $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+    "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
 )
 
 target_link_options(vulkanmod_upscaler PRIVATE
+    -static-libstdc++
+    -static-libgcc
+    -Wl,--as-needed
     -Wl,--gc-sections
-    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map
+    -Wl,-z,relro,-z,now
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
     -Wl,-s
 )
 
@@ -136,7 +220,6 @@ target_include_directories(vulkanmod_upscaler PRIVATE
     "${VOLK_DIR}"
     "${Vulkan_INCLUDE_DIR}"
     "${FFX_API_DIR}/include"
-    "${DLSS_DIR}/include"
     ${JNI_INCLUDE_DIRS}
 )
 
@@ -144,16 +227,63 @@ target_link_libraries(vulkanmod_upscaler PRIVATE
     ffx_api_upscale_vk
     ffx_fsr3upscaler_x64
     ffx_backend_vk_x64
-    "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a"
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
 
-set(NATIVES_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../src/main/resources/natives/linux-x64")
-add_custom_command(TARGET vulkanmod_upscaler POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${NATIVES_OUT_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE:vulkanmod_upscaler>"
-        "${NATIVES_OUT_DIR}/libvulkanmod_upscaler.so"
-    COMMENT "Copying libvulkanmod_upscaler.so to VulkanMod resources"
-)
+if(VULKANMOD_BUILD_DLSS_PLUGIN)
+    if(DLSS_DIR
+       AND EXISTS "${DLSS_DIR}/include/nvsdk_ngx.h"
+       AND EXISTS "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a")
+        add_library(vulkanmod_dlss_plugin SHARED
+            src/dlss_plugin.cpp
+            src/dlss_backend.cpp
+            "${VOLK_DIR}/volk.c"
+        )
+
+        set_target_properties(vulkanmod_dlss_plugin PROPERTIES
+            PREFIX "lib"
+            OUTPUT_NAME "vulkanmod_dlss_plugin"
+        )
+
+        target_compile_definitions(vulkanmod_dlss_plugin PRIVATE
+            VK_NO_PROTOTYPES
+            VKMOD_DLSS_PLUGIN_BUILD
+        )
+
+        target_compile_options(vulkanmod_dlss_plugin PRIVATE
+            -ffunction-sections
+            -fdata-sections
+            -fvisibility=hidden
+            $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+            "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+        )
+
+        target_link_options(vulkanmod_dlss_plugin PRIVATE
+            -static-libstdc++
+            -static-libgcc
+            -Wl,--as-needed
+            -Wl,--gc-sections
+            -Wl,-z,relro,-z,now
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
+            -Wl,-s
+        )
+
+        target_include_directories(vulkanmod_dlss_plugin PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${VOLK_DIR}"
+            "${Vulkan_INCLUDE_DIR}"
+            "${DLSS_DIR}/include"
+        )
+
+        target_link_libraries(vulkanmod_dlss_plugin PRIVATE
+            "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a"
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+        )
+    else()
+        message(WARNING
+            "VULKANMOD_BUILD_DLSS_PLUGIN=ON but DLSS SDK was not found (checked '${DLSS_DIR}'). "
+            "Set -DVULKANMOD_DLSS_DIR=<path> to build vulkanmod_dlss_plugin.")
+    endif()
+endif()

@@ -321,20 +321,37 @@ bool DlssBackend::init(const DlssInitConfig &config) {
 
     std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
     return runOnLargeStack([&]() -> bool {
+        if (config.appDataDir.empty()) {
+            std::cerr << "[DLSS] appDataDir must be non-empty" << std::endl;
+            return false;
+        }
         std::error_code ec;
-        std::string appDir = config.appDataDir.empty() ? "/tmp/vulkanmod_ngx" : config.appDataDir;
+        const std::string &appDir = config.appDataDir;
         std::filesystem::create_directories(appDir, ec);
+        if (ec) {
+            std::cerr << "[DLSS] Failed to create appDataDir '" << appDir << "': " << ec.message() << std::endl;
+            return false;
+        }
 
         std::vector<std::string> searchDirs;
-        if (!config.dlssLibDir.empty()) {
-            searchDirs.push_back(config.dlssLibDir);
-        }
-        searchDirs.push_back(appDir);
-        searchDirs.push_back("./natives/dlss");
+        auto addValidSearchDir = [&searchDirs](const std::string &dir) {
+            if (dir.empty()) {
+                return;
+            }
+            const std::filesystem::path p(dir);
+            std::error_code dirEc;
+            if (!p.is_absolute() || !std::filesystem::is_directory(p, dirEc) || dirEc) {
+                std::cerr << "[DLSS] Ignoring invalid DLSS lib dir (must be an existing absolute directory): "
+                          << dir << std::endl;
+                return;
+            }
+            searchDirs.push_back(dir);
+        };
+        addValidSearchDir(config.dlssLibDir);
         // Optional extra search directory for libnvidia-ngx-dlss.so*.
         if (const char *envDir = std::getenv("VULKANMOD_DLSS_LIB_DIR");
             envDir != nullptr && envDir[0] != '\0') {
-            searchDirs.emplace_back(envDir);
+            addValidSearchDir(envDir);
         }
 
         std::vector<std::wstring> wideDirs;
@@ -351,8 +368,10 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         std::wstring wideAppDir = toWidePath(appDir);
 
         NVSDK_NGX_FeatureCommonInfo commonInfo{};
-        commonInfo.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-        commonInfo.PathListInfo.Path = widePtrs.data();
+        commonInfo.LoggingInfo.MinimumLoggingLevel = config.enableNgxLogging
+                ? NVSDK_NGX_LOGGING_LEVEL_ON
+                : NVSDK_NGX_LOGGING_LEVEL_OFF;
+        commonInfo.PathListInfo.Path = widePtrs.empty() ? nullptr : widePtrs.data();
         commonInfo.PathListInfo.Length = static_cast<unsigned int>(widePtrs.size());
 
         auto refIt = g_ngxDeviceRefCounts.find(config.device);

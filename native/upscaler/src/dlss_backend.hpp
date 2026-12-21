@@ -23,6 +23,7 @@ struct DlssInitConfig {
     std::string appDataDir;
     std::string dlssLibDir;
     std::string dlssPreset;
+    bool enableNgxLogging = false;
 };
 
 class DlssBackend {
