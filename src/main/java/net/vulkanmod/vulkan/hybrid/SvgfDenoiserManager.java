@@ -68,6 +68,12 @@ public class SvgfDenoiserManager {
     private final ImageDescriptor[] aInAtrousDescs = new ImageDescriptor[ATROUS_STEPS.length];
     private final ImageDescriptor[] aOutAtrousDescs = new ImageDescriptor[ATROUS_STEPS.length];
 
+    private final VulkanImage[] temporalReadBatch = new VulkanImage[2];
+    private final VulkanImage[] temporalWriteBatch = new VulkanImage[3];
+    private final VulkanImage[] atrousReadBatch = new VulkanImage[1];
+    private final VulkanImage[] atrousWriteBatch = new VulkanImage[1];
+    private final VulkanImage[] finalReadBatch = new VulkanImage[1];
+
     private int histPing = 0;
     private int frameCounter = 0;
     private boolean hasHistory = false;
@@ -229,11 +235,12 @@ public class SvgfDenoiserManager {
 
         try (MemoryStack stack = stackPush()) {
             // 1. Temporal accumulation & joint bilateral GI upsample
-            transitionToComputeRead(cmd, stack, histPrev);
-            transitionToComputeRead(cmd, stack, momPrev);
-            transitionToComputeWrite(cmd, stack, histCurr);
-            transitionToComputeWrite(cmd, stack, momCurr);
-            transitionToComputeWrite(cmd, stack, this.atrous[0]);
+            this.temporalReadBatch[0] = histPrev;
+            this.temporalReadBatch[1] = momPrev;
+            this.temporalWriteBatch[0] = histCurr;
+            this.temporalWriteBatch[1] = momCurr;
+            this.temporalWriteBatch[2] = this.atrous[0];
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
 
             this.tParamsDesc.setBuffer(this.temporalParamsBuffers[frameIndex]);
             this.tDepthDesc.setImage(gbuffer.getDepth());
@@ -260,8 +267,9 @@ public class SvgfDenoiserManager {
                 VulkanImage src = this.atrous[s & 1];
                 VulkanImage dst = this.atrous[1 - (s & 1)];
 
-                transitionToComputeRead(cmd, stack, src);
-                transitionToComputeWrite(cmd, stack, dst);
+                this.atrousReadBatch[0] = src;
+                this.atrousWriteBatch[0] = dst;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.atrousReadBatch, this.atrousWriteBatch);
 
                 this.aParamsDescs[s].setBuffer(this.atrousParamsBuffers[s][frameIndex]);
                 this.aNormalDescs[s].setImage(gbuffer.getNormalMat());
@@ -273,7 +281,8 @@ public class SvgfDenoiserManager {
             }
 
             // Final output lives in atrous[(ATROUS_STEPS.length) & 1]
-            transitionComputeWriteToShaderRead(cmd, stack, getDenoisedIrradiance());
+            this.finalReadBatch[0] = getDenoisedIrradiance();
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         }
 
         Renderer.popDebugSection();
@@ -307,57 +316,6 @@ public class SvgfDenoiserManager {
             FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr + 48L, 16);
             invCurrMVP.get(0, fb);
         }
-    }
-
-    private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? 0L
-                : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
-    }
-
-    private static void transitionToComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeImages() {

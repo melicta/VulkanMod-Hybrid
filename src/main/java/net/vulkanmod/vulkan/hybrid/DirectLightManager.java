@@ -75,6 +75,11 @@ public class DirectLightManager {
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
 
+    private final VulkanImage[] temporalReadBatch = new VulkanImage[3];
+    private final VulkanImage[] temporalWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] directReadBatch = new VulkanImage[2];
+    private final VulkanImage[] directWriteBatch = new VulkanImage[5];
+
     private int currPing = 0;
     private int lastPrevPing = 1;
     private int lastCurrPing = 0;
@@ -253,12 +258,12 @@ public class DirectLightManager {
 
         try (MemoryStack stack = stackPush()) {
             // Ensure previous history images are in SHADER_READ_ONLY_OPTIMAL before temporal pass reads them.
-            transitionToComputeRead(cmd, stack, prevDist);
-            transitionToComputeRead(cmd, stack, resStatePrev);
-            transitionToComputeRead(cmd, stack, resStatsPrev);
-
-            transitionToComputeWrite(cmd, stack, this.resStateTmp);
-            transitionToComputeWrite(cmd, stack, this.resStatsTmp);
+            this.temporalReadBatch[0] = prevDist;
+            this.temporalReadBatch[1] = resStatePrev;
+            this.temporalReadBatch[2] = resStatsPrev;
+            this.temporalWriteBatch[0] = this.resStateTmp;
+            this.temporalWriteBatch[1] = this.resStatsTmp;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
 
             this.tParamsDesc.setBuffer(paramsBuf);
             this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -276,14 +281,14 @@ public class DirectLightManager {
             this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
             // Transition temporal outputs to read-only and prepare spatial/direct outputs for compute write.
-            transitionToComputeRead(cmd, stack, this.resStateTmp);
-            transitionToComputeRead(cmd, stack, this.resStatsTmp);
-
-            transitionToComputeWrite(cmd, stack, this.blockIrradiance);
-            transitionToComputeWrite(cmd, stack, this.sunIrradiance);
-            transitionToComputeWrite(cmd, stack, resStateCurr);
-            transitionToComputeWrite(cmd, stack, resStatsCurr);
-            transitionToComputeWrite(cmd, stack, currDist);
+            this.directReadBatch[0] = this.resStateTmp;
+            this.directReadBatch[1] = this.resStatsTmp;
+            this.directWriteBatch[0] = this.blockIrradiance;
+            this.directWriteBatch[1] = this.sunIrradiance;
+            this.directWriteBatch[2] = resStateCurr;
+            this.directWriteBatch[3] = resStatsCurr;
+            this.directWriteBatch[4] = currDist;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.directReadBatch, this.directWriteBatch);
 
             this.dParamsDesc.setBuffer(paramsBuf);
             this.dDepthDesc.setImage(gbuffer.getDepth());
@@ -304,11 +309,7 @@ public class DirectLightManager {
             this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
             // Transition direct outputs and updated history images for downstream fragment/compute readers.
-            transitionComputeWriteToShaderRead(cmd, stack, this.blockIrradiance);
-            transitionComputeWriteToShaderRead(cmd, stack, this.sunIrradiance);
-            transitionComputeWriteToShaderRead(cmd, stack, resStateCurr);
-            transitionComputeWriteToShaderRead(cmd, stack, resStatsCurr);
-            transitionComputeWriteToShaderRead(cmd, stack, currDist);
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.directWriteBatch);
         }
 
         Renderer.popDebugSection();
@@ -386,58 +387,6 @@ public class DirectLightManager {
         MemoryUtil.memPutInt(ptr + 244L, this.height);
         MemoryUtil.memPutInt(ptr + 248L, ShadowMap.RESOLUTION);
         MemoryUtil.memPutInt(ptr + 252L, shadowMap.hasColoredShadow() ? 1 : 0);
-    }
-
-    private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
-            srcAccess = VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
-    }
-
-    private static void transitionToComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            return;
-        }
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeImages() {

@@ -18,6 +18,7 @@ import java.nio.LongBuffer;
 import java.util.Arrays;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -337,6 +338,149 @@ public class VulkanImage {
 
         KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
         this.currentLayout = newLayout;
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} preparing {@code readImages} for
+     * {@code SHADER_READ_ONLY_OPTIMAL} compute reads (skipping nulls and images already in that
+     * layout) and {@code writeImages} for {@code GENERAL} compute writes (skipping nulls).
+     */
+    public static void batchTransitionToCompute(MemoryStack stack, VkCommandBuffer cmd,
+                                                VulkanImage[] readImages, VulkanImage[] writeImages) {
+        int maxCount = (readImages != null ? readImages.length : 0)
+                + (writeImages != null ? writeImages.length : 0);
+        if (maxCount == 0) {
+            return;
+        }
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(maxCount, stack);
+        int count = 0;
+
+        if (readImages != null) {
+            for (VulkanImage image : readImages) {
+                if (image == null) {
+                    continue;
+                }
+                int oldLayout = image.currentLayout;
+                if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    continue;
+                }
+                long srcStage;
+                long srcAccess;
+                if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                    srcAccess = 0L;
+                } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                    srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+                } else {
+                    srcStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+                }
+                fillBarrier2(barriers.get(count++), image,
+                        srcStage, srcAccess,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                image.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+        }
+
+        if (writeImages != null) {
+            for (VulkanImage image : writeImages) {
+                if (image == null) {
+                    continue;
+                }
+                int oldLayout = image.currentLayout;
+                long srcStage;
+                long srcAccess;
+                if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                    srcAccess = 0L;
+                } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                    srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+                } else {
+                    srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+                }
+                fillBarrier2(barriers.get(count++), image,
+                        srcStage, srcAccess,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+                image.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
+        }
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+            dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dependencyInfo.pImageMemoryBarriers(barriers);
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+        }
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} transitioning compute-written
+     * images into {@code SHADER_READ_ONLY_OPTIMAL} for downstream fragment/compute readers.
+     */
+    public static void batchTransitionComputeToShaderRead(MemoryStack stack, VkCommandBuffer cmd,
+                                                          VulkanImage... images) {
+        if (images == null || images.length == 0) {
+            return;
+        }
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(images.length, stack);
+        int count = 0;
+
+        for (VulkanImage image : images) {
+            if (image == null) {
+                continue;
+            }
+            int oldLayout = image.currentLayout;
+            if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                continue;
+            }
+            long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? 0L
+                    : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            fillBarrier2(barriers.get(count++), image,
+                    srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            image.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+            dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dependencyInfo.pImageMemoryBarriers(barriers);
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+        }
+    }
+
+    private static void fillBarrier2(VkImageMemoryBarrier2 barrier, VulkanImage image,
+                                     long srcStage, long srcAccess,
+                                     long dstStage, long dstAccess,
+                                     int oldLayout, int newLayout) {
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(dstStage);
+        barrier.dstAccessMask(dstAccess);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(newLayout);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(image.id);
+        barrier.subresourceRange().aspectMask(image.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
     }
 
     public static void transitionImageLayout(MemoryStack stack, VkCommandBuffer commandBuffer, VulkanImage image, int newLayout) {

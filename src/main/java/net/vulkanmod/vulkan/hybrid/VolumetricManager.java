@@ -107,6 +107,15 @@ public class VolumetricManager {
     private ImageDescriptor mBlockFogDesc;
     private ImageDescriptor mOutHdrDesc;
 
+    private final VulkanImage[] cloudFroxelReadBatch = new VulkanImage[2];
+    private final VulkanImage[] cloudFroxelWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] raymarchReadBatch = new VulkanImage[1];
+    private final VulkanImage[] raymarchWriteBatch = new VulkanImage[1];
+    private final VulkanImage[] compositeReadBatch = new VulkanImage[1];
+    private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] finalReadBatch = new VulkanImage[2];
+    private final VulkanImage[] singleImageBatch = new VulkanImage[1];
+
     private int ping = 0;
     private int lastCurrPing = 0;
     private int frameCounter = 0;
@@ -342,18 +351,23 @@ public class VolumetricManager {
         try (MemoryStack stack = stackPush()) {
             // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
             if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
-                transitionToComputeWrite(cmd, stack, this.cloudNoise3D);
+                this.singleImageBatch[0] = this.cloudNoise3D;
+                VulkanImage.batchTransitionToCompute(stack, cmd, null, this.singleImageBatch);
                 this.cnOutDesc.setImage(this.cloudNoise3D);
                 int ng = CLOUD_NOISE_DIM / 8;
                 this.cloudNoiseInitPipeline.dispatch(cmd, frameIndex, ng, ng, ng);
-                transitionComputeWriteToShaderRead(cmd, stack, this.cloudNoise3D);
+                VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
                 this.cloudNoiseReady = true;
             }
 
-            // 1. Half-res NUBIS clouds
-            transitionToComputeRead(cmd, stack, inCloud);
-            transitionToComputeWrite(cmd, stack, outCloud);
+            // Prepare both cloud and froxel passes in one batched barrier so they can overlap on GPU.
+            this.cloudFroxelReadBatch[0] = inCloud;
+            this.cloudFroxelReadBatch[1] = inFroxel;
+            this.cloudFroxelWriteBatch[0] = outCloud;
+            this.cloudFroxelWriteBatch[1] = outFroxel;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.cloudFroxelReadBatch, this.cloudFroxelWriteBatch);
 
+            // 1. Half-res NUBIS clouds
             this.cParamsDesc.setBuffer(paramsBuf);
             this.cDepthDesc.setImage(gbuffer.getDepth());
             this.cInCloudDesc.setImage(inCloud);
@@ -365,9 +379,6 @@ public class VolumetricManager {
             this.cloudPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
             // 2. 128x64x64 froxel injection (overlaps with cloud_halfres; outCloud transitioned before composite)
-            transitionToComputeRead(cmd, stack, inFroxel);
-            transitionToComputeWrite(cmd, stack, outFroxel);
-
             this.fParamsDesc.setBuffer(paramsBuf);
             this.fShadowDesc.setImage(shadowMap.getDepthImage());
             this.fInFroxelDesc.setImage(inFroxel);
@@ -376,10 +387,10 @@ public class VolumetricManager {
 
             this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
 
-            transitionComputeWriteToShaderRead(cmd, stack, outFroxel);
-
             // 3. Front-to-back froxel Beer-Lambert raymarch integration
-            transitionToComputeWrite(cmd, stack, this.froxelAccum);
+            this.raymarchReadBatch[0] = outFroxel;
+            this.raymarchWriteBatch[0] = this.froxelAccum;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.raymarchReadBatch, this.raymarchWriteBatch);
 
             this.rParamsDesc.setBuffer(paramsBuf);
             this.rInFroxelRawDesc.setImage(outFroxel);
@@ -387,7 +398,8 @@ public class VolumetricManager {
 
             this.froxelRaymarchPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.froxelAccum);
+            this.singleImageBatch[0] = this.froxelAccum;
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
 
             // 4. World-anchored near-field block-light volume (1/16 refresh + half-res march)
             if (this.blockFog != null) {
@@ -400,11 +412,10 @@ public class VolumetricManager {
             }
 
             // 5. Full-render-res HDR composition into hdrColor (+ fused depth_to_r32f for FSR3)
-            transitionComputeWriteToShaderRead(cmd, stack, outCloud);
-            transitionToComputeWrite(cmd, stack, this.hdrColor);
-            if (depthR32f != null) {
-                transitionToComputeWrite(cmd, stack, depthR32f);
-            }
+            this.compositeReadBatch[0] = outCloud;
+            this.compositeWriteBatch[0] = this.hdrColor;
+            this.compositeWriteBatch[1] = depthR32f;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.compositeReadBatch, this.compositeWriteBatch);
 
             this.mParamsDesc.setBuffer(paramsBuf);
             this.mDepthDesc.setImage(gbuffer.getDepth());
@@ -423,10 +434,9 @@ public class VolumetricManager {
             int fullGy = (this.renderHeight + 7) / 8;
             this.compositePipeline.dispatch(cmd, frameIndex, fullGx, fullGy, 1);
 
-            transitionComputeWriteToShaderRead(cmd, stack, this.hdrColor);
-            if (depthR32f != null) {
-                transitionComputeWriteToShaderRead(cmd, stack, depthR32f);
-            }
+            this.finalReadBatch[0] = this.hdrColor;
+            this.finalReadBatch[1] = depthR32f;
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         }
 
         Renderer.popDebugSection();
@@ -564,57 +574,6 @@ public class VolumetricManager {
         this.camFracCellX = (float) (camX * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellX);
         this.camFracCellY = (float) (camY * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellY);
         this.camFracCellZ = (float) (camZ * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellZ);
-    }
-
-    private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? 0L
-                : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
-    }
-
-    private static void transitionToComputeWrite(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        int oldLayout = image.getCurrentLayout();
-        long srcStage;
-        long srcAccess;
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_GENERAL
-        );
-    }
-
-    private static void transitionComputeWriteToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeScreenTargets() {
