@@ -3,10 +3,12 @@ package net.vulkanmod.render.vertex;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
@@ -16,10 +18,15 @@ import org.apache.logging.log4j.Logger;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 public class TerrainBuilder {
     private static final Logger LOGGER = Initializer.LOGGER;
     private static final MemoryUtil.MemoryAllocator ALLOCATOR = MemoryUtil.getAllocator(false);
+
+    private static volatile int[] BLOCK_ATTR_CACHE;
+    private static volatile int[] FLUID_ATTR_CACHE;
+    private static volatile int attrCacheEpoch;
 
     protected long indexBufferPtr;
 
@@ -201,11 +208,66 @@ public class TerrainBuilder {
         return classifyBlockGeometryAttributes(blockState);
     }
 
+    public static synchronized void clearAttributeCache() {
+        attrCacheEpoch++;
+        BLOCK_ATTR_CACHE = null;
+        FLUID_ATTR_CACHE = null;
+    }
+
+    private static synchronized void storeBlockAttr(int epoch, int id, int attr) {
+        if (epoch != attrCacheEpoch) {
+            return;
+        }
+        int[] cache = BLOCK_ATTR_CACHE;
+        if (cache == null || id >= cache.length) {
+            int newSize = Math.max(Block.BLOCK_STATE_REGISTRY.size(), id + 1);
+            int[] grown = cache == null ? new int[newSize] : Arrays.copyOf(cache, newSize);
+            grown[id] = attr + 1;
+            BLOCK_ATTR_CACHE = grown;
+            return;
+        }
+        cache[id] = attr + 1;
+    }
+
+    private static synchronized void storeFluidAttr(int epoch, int id, int attr) {
+        if (epoch != attrCacheEpoch) {
+            return;
+        }
+        int[] cache = FLUID_ATTR_CACHE;
+        if (cache == null || id >= cache.length) {
+            int newSize = Math.max(Fluid.FLUID_STATE_REGISTRY.size(), id + 1);
+            int[] grown = cache == null ? new int[newSize] : Arrays.copyOf(cache, newSize);
+            grown[id] = attr + 1;
+            FLUID_ATTR_CACHE = grown;
+            return;
+        }
+        cache[id] = attr + 1;
+    }
+
     public static int classifyBlockGeometryAttributes(BlockState blockState) {
         if (blockState == null) {
             return HybridConfig.MAT_SOLID;
         }
 
+        int id = Block.BLOCK_STATE_REGISTRY.getId(blockState);
+        if (id >= 0) {
+            int[] cache = BLOCK_ATTR_CACHE;
+            if (cache != null && id < cache.length) {
+                int cached = cache[id];
+                if (cached != 0) {
+                    return cached - 1;
+                }
+            }
+            int epoch = attrCacheEpoch;
+            int attr = computeBlockGeometryAttributes(blockState);
+            storeBlockAttr(epoch, id, attr);
+            return attr;
+        }
+
+        return computeBlockGeometryAttributes(blockState);
+    }
+
+    private static int computeBlockGeometryAttributes(BlockState blockState) {
         int lightEmission = Math.min(15, Math.max(0, blockState.getLightEmission()));
 
         int materialId;
@@ -240,6 +302,25 @@ public class TerrainBuilder {
             return HybridConfig.MAT_SOLID;
         }
 
+        int id = Fluid.FLUID_STATE_REGISTRY.getId(fluidState);
+        if (id >= 0) {
+            int[] cache = FLUID_ATTR_CACHE;
+            if (cache != null && id < cache.length) {
+                int cached = cache[id];
+                if (cached != 0) {
+                    return cached - 1;
+                }
+            }
+            int epoch = attrCacheEpoch;
+            int attr = computeFluidAttributes(fluidState);
+            storeFluidAttr(epoch, id, attr);
+            return attr;
+        }
+
+        return computeFluidAttributes(fluidState);
+    }
+
+    private static int computeFluidAttributes(FluidState fluidState) {
         if (fluidState.is(FluidTags.LAVA)) {
             int lightEmission = Math.min(15, Math.max(0, fluidState.createLegacyBlock().getLightEmission()));
             if (lightEmission == 0) {

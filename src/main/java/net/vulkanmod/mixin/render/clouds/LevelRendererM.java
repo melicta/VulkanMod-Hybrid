@@ -9,7 +9,9 @@ import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.render.profiling.Profiler;
 import net.vulkanmod.render.sky.CloudRenderer;
+import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.VoxelBlockClassifier;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.At;
@@ -66,6 +68,8 @@ public abstract class LevelRendererM {
 
     @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
     private void onReload(ResourceManager resourceManager, CallbackInfo ci) {
+        VoxelBlockClassifier.clearCache();
+        TerrainBuilder.clearAttributeCache();
         if (this.vmCloudRenderer != null) {
             this.vmCloudRenderer.loadTexture();
         }

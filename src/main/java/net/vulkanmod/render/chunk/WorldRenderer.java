@@ -40,11 +40,13 @@ import net.vulkanmod.render.chunk.graph.SectionGraph;
 import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.render.profiling.BuildTimeProfiler;
 import net.vulkanmod.render.profiling.Profiler;
+import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.hybrid.HybridBenchmarkHelper;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.VoxelBlockClassifier;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
@@ -256,6 +258,8 @@ public class WorldRenderer {
     public void allChanged() {
         if (this.level != null) {
             this.level.clearTintCaches();
+            VoxelBlockClassifier.clearCache();
+            TerrainBuilder.clearAttributeCache();
 
             this.renderRegionCache.clear();
             this.taskDispatcher.createThreads(Initializer.CONFIG.builderThreads);
@@ -301,6 +305,8 @@ public class WorldRenderer {
 
 //        this.entityRenderDispatcher.setLevel(level);
         this.level = level;
+        VoxelBlockClassifier.clearCache();
+        TerrainBuilder.clearAttributeCache();
         HybridBenchmarkHelper.reset();
         HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
         if (hybrid != null) {

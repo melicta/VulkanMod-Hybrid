@@ -103,7 +103,7 @@ public class BuildTask extends ChunkTask {
         this.region.loadBlockStates();
         this.region.initTintCache(builderResources.tintCache);
 
-        builderResources.update(this.region, this.section);
+        builderResources.update(this.region, this.originX, this.originY, this.originZ);
 
         BlockRenderer blockRenderer = builderResources.blockRenderer;
 
