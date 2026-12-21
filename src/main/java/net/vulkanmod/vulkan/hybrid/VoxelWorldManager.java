@@ -137,12 +137,6 @@ public class VoxelWorldManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.uploadPipeline != null) {
-            this.uploadPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.supermaskPipeline != null) {
-            this.supermaskPipeline.recreateDescriptorSets(newFramesNum);
-        }
         freeStagingBuffers();
         allocateStagingBuffers(newFramesNum);
     }

@@ -17,6 +17,7 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -72,8 +73,10 @@ public class LightGridManager {
     private final float[] cachedFogData = new float[MAX_LIGHTS * 4];
     private long[] frameLightSig = new long[0];
 
+    private final ArrayList<RenderSection> activeEmissiveSections = new ArrayList<>(128);
     private long lastSignature = Long.MIN_VALUE;
     private boolean builtOnce = false;
+    private boolean clearedOnce = false;
 
     public void init(int framesNum) {
         long gridBytes = (long) HybridConfig.LIGHT_GRID_CELL_COUNT * CELL_INTS * Integer.BYTES;
@@ -117,11 +120,32 @@ public class LightGridManager {
     public void resetTracking() {
         this.builtOnce = false;
         this.lastSignature = Long.MIN_VALUE;
+        this.activeLightCount = 0;
+        Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
+        this.activeEmissiveSections.clear();
     }
 
     public void update(VkCommandBuffer cmd, int frameIndex, ClientLevel level, double camX, double camY, double camZ) {
         if (this.lightGridBuffer == null || level == null) {
             return;
+        }
+
+        if (!this.clearedOnce) {
+            vkCmdFillBuffer(cmd, this.lightGridBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+            try (MemoryStack stack = stackPush()) {
+                VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
+                barrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
+                barrier.srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
+                barrier.srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                barrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
+                barrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+
+                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+                depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+                depInfo.pMemoryBarriers(barrier);
+                vkCmdPipelineBarrier2KHR(cmd, depInfo);
+            }
+            this.clearedOnce = true;
         }
 
         SectionGrid sectionGrid = WorldRenderer.getInstance().getSectionGrid();
@@ -159,6 +183,7 @@ public class LightGridManager {
         sig = (sig ^ originCellY) * 1099511628211L;
         sig = (sig ^ originCellZ) * 1099511628211L;
 
+        this.activeEmissiveSections.clear();
         for (int sy = minSecY; sy <= maxSecY; sy++) {
             for (int sz = minSecZ; sz <= maxSecZ; sz++) {
                 for (int sx = minSecX; sx <= maxSecX; sx++) {
@@ -171,7 +196,9 @@ public class LightGridManager {
                     }
                     VoxelSectionData vox = section.getVoxelSectionData();
                     if (vox != null && vox.emissiveCount() > 0) {
-                        sig = (sig ^ (((long) sx << 40) ^ ((long) sy << 20) ^ sz)) * 1099511628211L;
+                        this.activeEmissiveSections.add(section);
+                        long packedCoord = ((long) (sx & 0xFFFFF) << 40) | ((long) (sy & 0xFFFFF) << 20) | (sz & 0xFFFFF);
+                        sig = (sig ^ packedCoord) * 1099511628211L;
                         sig = (sig ^ vox.revision) * 1099511628211L;
                     }
                 }
@@ -179,6 +206,7 @@ public class LightGridManager {
         }
 
         if (this.builtOnce && sig == this.lastSignature) {
+            this.activeEmissiveSections.clear();
             syncPerFrameLightsBuffer(frameIndex);
             return;
         }
@@ -191,16 +219,11 @@ public class LightGridManager {
 
         // Two-pass gather: inner sections within 40 blocks first so nearby lights are never starved by distant lava.
         int count = 0;
-        count = gatherPass(sectionGrid, levelMinSecY, camSecX, camSecZ, gridHalfWidth,
-                minSecX, maxSecX, minSecY, maxSecY, minSecZ, maxSecZ,
-                originBlockX, originBlockY, originBlockZ,
-                camX, camY, camZ, true, count);
+        count = gatherPass(originBlockX, originBlockY, originBlockZ, camX, camY, camZ, true, count);
         if (count < MAX_LIGHTS) {
-            count = gatherPass(sectionGrid, levelMinSecY, camSecX, camSecZ, gridHalfWidth,
-                    minSecX, maxSecX, minSecY, maxSecY, minSecZ, maxSecZ,
-                    originBlockX, originBlockY, originBlockZ,
-                    camX, camY, camZ, false, count);
+            count = gatherPass(originBlockX, originBlockY, originBlockZ, camX, camY, camZ, false, count);
         }
+        this.activeEmissiveSections.clear();
         this.activeLightCount = count;
         syncPerFrameLightsBuffer(frameIndex);
         StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
@@ -218,6 +241,20 @@ public class LightGridManager {
         this.paramsDesc.setBuffer(paramsBuf);
         this.lightsDesc.setBuffer(lightsBuf);
         this.gridDesc.setBuffer(this.lightGridBuffer);
+
+        try (MemoryStack stack = stackPush()) {
+            VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
+            barrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
+            barrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
+            barrier.srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
+            barrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+            barrier.dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            depInfo.pMemoryBarriers(barrier);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
+        }
 
         this.buildPipeline.dispatch(cmd, frameIndex, GRID_XZ / 4, GRID_Y / 4, GRID_XZ / 4);
 
@@ -263,85 +300,73 @@ public class LightGridManager {
     }
 
     private int gatherPass(
-            SectionGrid sectionGrid, int levelMinSecY, int camSecX, int camSecZ, int gridHalfWidth,
-            int minSecX, int maxSecX, int minSecY, int maxSecY, int minSecZ, int maxSecZ,
             int originBlockX, int originBlockY, int originBlockZ,
             double camX, double camY, double camZ,
             boolean nearRing, int count
     ) {
         final double nearThresholdSq = 40.0 * 40.0;
 
-        for (int sy = minSecY; sy <= maxSecY && count < MAX_LIGHTS; sy++) {
-            for (int sz = minSecZ; sz <= maxSecZ && count < MAX_LIGHTS; sz++) {
-                for (int sx = minSecX; sx <= maxSecX && count < MAX_LIGHTS; sx++) {
-                    if (Math.abs(sx - camSecX) > gridHalfWidth || Math.abs(sz - camSecZ) > gridHalfWidth) {
-                        continue;
-                    }
-                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy - levelMinSecY, sz);
-                    if (section == null || section.xOffset != (sx << 4) || section.yOffset != (sy << 4) || section.zOffset != (sz << 4)) {
-                        continue;
-                    }
-                    VoxelSectionData vox = section.getVoxelSectionData();
-                    if (vox == null || vox.emissiveCount() == 0) {
-                        continue;
-                    }
+        for (int s = 0, n = this.activeEmissiveSections.size(); s < n && count < MAX_LIGHTS; s++) {
+            RenderSection section = this.activeEmissiveSections.get(s);
+            VoxelSectionData vox = section.getVoxelSectionData();
+            if (vox == null || vox.emissiveCount() == 0) {
+                continue;
+            }
 
-                    double cx = (section.xOffset + 8.0) - camX;
-                    double cy = (section.yOffset + 8.0) - camY;
-                    double cz = (section.zOffset + 8.0) - camZ;
-                    boolean isNear = (cx * cx + cy * cy + cz * cz) <= nearThresholdSq;
-                    if (isNear != nearRing) {
-                        continue;
-                    }
+            double cx = (section.xOffset + 8.0) - camX;
+            double cy = (section.yOffset + 8.0) - camY;
+            double cz = (section.zOffset + 8.0) - camZ;
+            boolean isNear = (cx * cx + cy * cy + cz * cz) <= nearThresholdSq;
+            if (isNear != nearRing) {
+                continue;
+            }
 
-                    int[] packed = vox.packedEmissives;
-                    int emissiveCount = vox.emissiveCount();
-                    for (int i = 0; i < emissiveCount && count < MAX_LIGHTS; i++) {
-                        int packedBase = i * 3;
-                        int meta = packed[packedBase];
-                        int rgb24 = packed[packedBase + 1];
-                        int fogParams = packed[packedBase + 2];
+            int[] packed = vox.packedEmissives;
+            int emissiveCount = vox.emissiveCount();
+            for (int i = 0; i < emissiveCount && count < MAX_LIGHTS; i++) {
+                int packedBase = i * 3;
+                int meta = packed[packedBase];
+                int rgb24 = packed[packedBase + 1];
+                int fogParams = packed[packedBase + 2];
 
-                        int lx = meta & 0xF;
-                        int ly = (meta >> 4) & 0xF;
-                        int lz = (meta >> 8) & 0xF;
-                        int emission = (meta >> 12) & 0xF;
-                        if (emission <= 0) {
-                            continue;
-                        }
-
-                        boolean hasSubOffset = (meta & (1 << 28)) != 0;
-                        float offX = hasSubOffset ? (((meta >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                        float offY = hasSubOffset ? (((meta >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                        float offZ = hasSubOffset ? (((meta >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
-
-                        float relX = (section.xOffset + lx - originBlockX) + offX;
-                        float relY = (section.yOffset + ly - originBlockY) + offY;
-                        float relZ = (section.zOffset + lz - originBlockZ) + offZ;
-                        float radius = Math.min(48.0f, 10.0f + emission * 2.5f);
-
-                        float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
-                        float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
-                        float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
-
-                        int baseIdx = count * 8;
-                        this.cachedLightData[baseIdx] = relX;
-                        this.cachedLightData[baseIdx + 1] = relY;
-                        this.cachedLightData[baseIdx + 2] = relZ;
-                        this.cachedLightData[baseIdx + 3] = radius;
-                        this.cachedLightData[baseIdx + 4] = r;
-                        this.cachedLightData[baseIdx + 5] = g;
-                        this.cachedLightData[baseIdx + 6] = b;
-                        this.cachedLightData[baseIdx + 7] = (float) emission;
-
-                        int fogBaseIdx = count * 4;
-                        this.cachedFogData[fogBaseIdx] = VoxelSectionData.unpackFogStrength(fogParams);
-                        this.cachedFogData[fogBaseIdx + 1] = VoxelSectionData.unpackFogRadius(fogParams);
-                        this.cachedFogData[fogBaseIdx + 2] = 0.0f;
-                        this.cachedFogData[fogBaseIdx + 3] = 0.0f;
-                        count++;
-                    }
+                int lx = meta & 0xF;
+                int ly = (meta >> 4) & 0xF;
+                int lz = (meta >> 8) & 0xF;
+                int emission = (meta >> 12) & 0xF;
+                if (emission <= 0) {
+                    continue;
                 }
+
+                boolean hasSubOffset = (meta & (1 << 28)) != 0;
+                float offX = hasSubOffset ? (((meta >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                float offY = hasSubOffset ? (((meta >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                float offZ = hasSubOffset ? (((meta >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
+
+                float relX = (section.xOffset + lx - originBlockX) + offX;
+                float relY = (section.yOffset + ly - originBlockY) + offY;
+                float relZ = (section.zOffset + lz - originBlockZ) + offZ;
+                float radius = Math.min(48.0f, 10.0f + emission * 2.5f);
+
+                float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
+                float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
+                float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
+
+                int baseIdx = count * 8;
+                this.cachedLightData[baseIdx] = relX;
+                this.cachedLightData[baseIdx + 1] = relY;
+                this.cachedLightData[baseIdx + 2] = relZ;
+                this.cachedLightData[baseIdx + 3] = radius;
+                this.cachedLightData[baseIdx + 4] = r;
+                this.cachedLightData[baseIdx + 5] = g;
+                this.cachedLightData[baseIdx + 6] = b;
+                this.cachedLightData[baseIdx + 7] = (float) emission;
+
+                int fogBaseIdx = count * 4;
+                this.cachedFogData[fogBaseIdx] = VoxelSectionData.unpackFogStrength(fogParams);
+                this.cachedFogData[fogBaseIdx + 1] = VoxelSectionData.unpackFogRadius(fogParams);
+                this.cachedFogData[fogBaseIdx + 2] = 0.0f;
+                this.cachedFogData[fogBaseIdx + 3] = 0.0f;
+                count++;
             }
         }
         return count;
@@ -384,6 +409,8 @@ public class LightGridManager {
             this.lightGridBuffer.scheduleFree();
             this.lightGridBuffer = null;
         }
+        this.clearedOnce = false;
+        this.activeEmissiveSections.clear();
     }
 
     public StorageBuffer getLightGridBuffer() {

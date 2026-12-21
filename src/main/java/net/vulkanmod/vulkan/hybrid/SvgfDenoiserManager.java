@@ -187,14 +187,6 @@ public class SvgfDenoiserManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.temporalPipeline != null) {
-            this.temporalPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        for (ComputePipeline p : this.atrousPipelines) {
-            if (p != null) {
-                p.recreateDescriptorSets(newFramesNum);
-            }
-        }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
     }

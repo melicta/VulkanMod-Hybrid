@@ -210,12 +210,6 @@ public class DirectLightManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.temporalPipeline != null) {
-            this.temporalPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.directPipeline != null) {
-            this.directPipeline.recreateDescriptorSets(newFramesNum);
-        }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
     }

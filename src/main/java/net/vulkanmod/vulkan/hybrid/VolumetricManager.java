@@ -291,21 +291,6 @@ public class VolumetricManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.cloudNoiseInitPipeline != null) {
-            this.cloudNoiseInitPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.cloudPipeline != null) {
-            this.cloudPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.froxelInjectPipeline != null) {
-            this.froxelInjectPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.froxelRaymarchPipeline != null) {
-            this.froxelRaymarchPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.compositePipeline != null) {
-            this.compositePipeline.recreateDescriptorSets(newFramesNum);
-        }
         if (this.blockFog != null) {
             this.blockFog.recreateForFrames(newFramesNum);
         }

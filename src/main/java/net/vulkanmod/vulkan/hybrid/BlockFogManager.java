@@ -187,12 +187,6 @@ public class BlockFogManager {
     }
 
     public void recreateForFrames(int framesNum) {
-        if (this.updatePipeline != null) {
-            this.updatePipeline.recreateDescriptorSets(framesNum);
-        }
-        if (this.marchPipeline != null) {
-            this.marchPipeline.recreateDescriptorSets(framesNum);
-        }
     }
 
     /**

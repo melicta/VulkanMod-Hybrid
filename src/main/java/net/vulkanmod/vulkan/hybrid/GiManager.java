@@ -222,15 +222,6 @@ public class GiManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.ircPipeline != null) {
-            this.ircPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.diffusePipeline != null) {
-            this.diffusePipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.prefilterPipeline != null) {
-            this.prefilterPipeline.recreateDescriptorSets(newFramesNum);
-        }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
     }

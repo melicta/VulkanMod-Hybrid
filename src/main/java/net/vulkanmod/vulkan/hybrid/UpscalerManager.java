@@ -367,33 +367,6 @@ public class UpscalerManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        if (this.depthCopyPipeline != null) {
-            this.depthCopyPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.fallbackPipeline != null) {
-            this.fallbackPipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.exposurePipeline != null) {
-            this.exposurePipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.bloomDown0Pipeline != null) {
-            this.bloomDown0Pipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.bloomDown1Pipeline != null) {
-            this.bloomDown1Pipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.bloomDown2Pipeline != null) {
-            this.bloomDown2Pipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.bloomUp1Pipeline != null) {
-            this.bloomUp1Pipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.bloomUp0Pipeline != null) {
-            this.bloomUp0Pipeline.recreateDescriptorSets(newFramesNum);
-        }
-        if (this.tonemapPipeline != null) {
-            this.tonemapPipeline.recreateDescriptorSets(newFramesNum);
-        }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
     }
