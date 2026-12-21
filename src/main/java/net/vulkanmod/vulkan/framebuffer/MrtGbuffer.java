@@ -43,7 +43,8 @@ public class MrtGbuffer {
     private int height;
 
     private VulkanImage gAlbedo;
-    private VulkanImage gNormalMat;
+    private final VulkanImage[] gNormalMat = new VulkanImage[2];
+    private int normalPing = 0;
     private VulkanImage gMotion;
     private VulkanImage gEmissive;
     private VulkanImage gDepth;
@@ -64,7 +65,9 @@ public class MrtGbuffer {
         // Keep STORAGE_BIT on gMotion only when a native upscaler (FSR3/DLSS) may access it in GENERAL.
         boolean motionNeedsStorage = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE;
         this.gAlbedo = createColorAttachment("G-Buffer Albedo", ALBEDO_FORMAT, false);
-        this.gNormalMat = createColorAttachment("G-Buffer NormalMat", NORMAL_MAT_FORMAT, false);
+        this.gNormalMat[0] = createColorAttachment("G-Buffer NormalMat_0", NORMAL_MAT_FORMAT, false);
+        this.gNormalMat[1] = createColorAttachment("G-Buffer NormalMat_1", NORMAL_MAT_FORMAT, false);
+        this.normalPing = 0;
         this.gMotion = createColorAttachment("G-Buffer Motion", MOTION_FORMAT, motionNeedsStorage);
         this.gEmissive = createColorAttachment("G-Buffer Emissive", EMISSIVE_FORMAT, false);
 
@@ -110,13 +113,16 @@ public class MrtGbuffer {
     }
 
     public void beginDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, boolean clear) {
+        if (clear) {
+            this.normalPing = 1 - this.normalPing;
+        }
         transitionAllForRendering(stack, cmd, clear);
 
         int loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 
         VkRenderingAttachmentInfo.Buffer colorAttachments = VkRenderingAttachmentInfo.calloc(4, stack);
         VulkanImage[] colorImages = new VulkanImage[] {
-                this.gAlbedo, this.gNormalMat, this.gMotion, this.gEmissive
+                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive
         };
 
         for (int i = 0; i < colorImages.length; i++) {
@@ -191,9 +197,11 @@ public class MrtGbuffer {
             this.gAlbedo.free();
             this.gAlbedo = null;
         }
-        if (this.gNormalMat != null) {
-            this.gNormalMat.free();
-            this.gNormalMat = null;
+        for (int i = 0; i < 2; i++) {
+            if (this.gNormalMat[i] != null) {
+                this.gNormalMat[i].free();
+                this.gNormalMat[i] = null;
+            }
         }
         if (this.gMotion != null) {
             this.gMotion.free();
@@ -222,7 +230,11 @@ public class MrtGbuffer {
     }
 
     public VulkanImage getNormalMat() {
-        return this.gNormalMat;
+        return this.gNormalMat[this.normalPing];
+    }
+
+    public VulkanImage getPrevNormalMat() {
+        return this.gNormalMat[1 - this.normalPing];
     }
 
     public VulkanImage getMotion() {
@@ -254,10 +266,11 @@ public class MrtGbuffer {
     }
 
     public void transitionToShaderRead(MemoryStack stack, VkCommandBuffer cmd) {
+        VulkanImage prevNorm = getPrevNormalMat();
         VulkanImage[] images = new VulkanImage[] {
-                this.gAlbedo, this.gNormalMat, this.gMotion, this.gEmissive, this.gDepth
+                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive, this.gDepth, prevNorm
         };
-        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(5, stack);
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(6, stack);
         int count = 0;
 
         for (int i = 0; i < images.length; i++) {
@@ -302,7 +315,7 @@ public class MrtGbuffer {
 
     private void transitionAllForRendering(MemoryStack stack, VkCommandBuffer cmd, boolean clear) {
         VulkanImage[] images = new VulkanImage[] {
-                this.gAlbedo, this.gNormalMat, this.gMotion, this.gEmissive, this.gDepth
+                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive, this.gDepth
         };
         VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(5, stack);
         int count = 0;

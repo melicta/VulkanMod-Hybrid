@@ -37,7 +37,6 @@ public class DirectLightManager {
     private VulkanImage blockIrradiance;
     private VulkanImage sunIrradiance;
     private final VulkanImage[] distHistory = new VulkanImage[2];
-    private final VulkanImage[] normalHistory = new VulkanImage[2];
     private final VulkanImage[] resState = new VulkanImage[2];
     private final VulkanImage[] resStats = new VulkanImage[2];
     private VulkanImage resStateTmp;
@@ -73,7 +72,6 @@ public class DirectLightManager {
     private ImageDescriptor dOutResStateCurrDesc;
     private ImageDescriptor dOutResStatsCurrDesc;
     private ImageDescriptor dOutPrevDistDesc;
-    private ImageDescriptor dOutPrevNormDesc;
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
 
@@ -98,8 +96,6 @@ public class DirectLightManager {
         this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
         this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
-        this.normalHistory[0] = createComputeTarget("Hybrid NormalHistory_0", VK_FORMAT_R16G16B16A16_SFLOAT);
-        this.normalHistory[1] = createComputeTarget("Hybrid NormalHistory_1", VK_FORMAT_R16G16B16A16_SFLOAT);
         this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R32G32B32A32_SFLOAT);
         this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R32G32B32A32_SFLOAT);
         this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -172,7 +168,6 @@ public class DirectLightManager {
         this.dOutResStateCurrDesc = new ImageDescriptor(9, "image2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutResStatsCurrDesc = new ImageDescriptor(10, "image2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.dOutPrevNormDesc = new ImageDescriptor(12, "image2D", "outPrevNormalHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -191,7 +186,6 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutResStateCurrDesc)
                 .addImageDescriptor(this.dOutResStatsCurrDesc)
                 .addImageDescriptor(this.dOutPrevDistDesc)
-                .addImageDescriptor(this.dOutPrevNormDesc)
                 .addImageDescriptor(this.dOutSunDesc)
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
@@ -211,6 +205,12 @@ public class DirectLightManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
+        if (this.temporalPipeline != null) {
+            this.temporalPipeline.recreateDescriptorSets(newFramesNum);
+        }
+        if (this.directPipeline != null) {
+            this.directPipeline.recreateDescriptorSets(newFramesNum);
+        }
         freeParamsBuffers();
         allocateParamsBuffers(newFramesNum);
     }
@@ -239,9 +239,7 @@ public class DirectLightManager {
 
         int prevPing = 1 - this.currPing;
         VulkanImage prevDist = this.distHistory[prevPing];
-        VulkanImage prevNormal = this.normalHistory[prevPing];
         VulkanImage currDist = this.distHistory[this.currPing];
-        VulkanImage currNormal = this.normalHistory[this.currPing];
         VulkanImage resStatePrev = this.resState[prevPing];
         VulkanImage resStatsPrev = this.resStats[prevPing];
         VulkanImage resStateCurr = this.resState[this.currPing];
@@ -256,7 +254,6 @@ public class DirectLightManager {
         try (MemoryStack stack = stackPush()) {
             // Ensure previous history images are in SHADER_READ_ONLY_OPTIMAL before temporal pass reads them.
             transitionToComputeRead(cmd, stack, prevDist);
-            transitionToComputeRead(cmd, stack, prevNormal);
             transitionToComputeRead(cmd, stack, resStatePrev);
             transitionToComputeRead(cmd, stack, resStatsPrev);
 
@@ -270,7 +267,7 @@ public class DirectLightManager {
             this.tNormalDesc.setImage(gbuffer.getNormalMat());
             this.tMotionDesc.setImage(gbuffer.getMotion());
             this.tPrevDistDesc.setImage(prevDist);
-            this.tPrevNormDesc.setImage(prevNormal);
+            this.tPrevNormDesc.setImage(gbuffer.getPrevNormalMat());
             this.tResStatePrevDesc.setImage(resStatePrev);
             this.tResStatsPrevDesc.setImage(resStatsPrev);
             this.tResStateTmpDesc.setImage(this.resStateTmp);
@@ -287,7 +284,6 @@ public class DirectLightManager {
             transitionToComputeWrite(cmd, stack, resStateCurr);
             transitionToComputeWrite(cmd, stack, resStatsCurr);
             transitionToComputeWrite(cmd, stack, currDist);
-            transitionToComputeWrite(cmd, stack, currNormal);
 
             this.dParamsDesc.setBuffer(paramsBuf);
             this.dDepthDesc.setImage(gbuffer.getDepth());
@@ -301,7 +297,6 @@ public class DirectLightManager {
             this.dOutResStateCurrDesc.setImage(resStateCurr);
             this.dOutResStatsCurrDesc.setImage(resStatsCurr);
             this.dOutPrevDistDesc.setImage(currDist);
-            this.dOutPrevNormDesc.setImage(currNormal);
             this.dOutSunDesc.setImage(this.sunIrradiance);
             this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
@@ -314,7 +309,6 @@ public class DirectLightManager {
             transitionComputeWriteToShaderRead(cmd, stack, resStateCurr);
             transitionComputeWriteToShaderRead(cmd, stack, resStatsCurr);
             transitionComputeWriteToShaderRead(cmd, stack, currDist);
-            transitionComputeWriteToShaderRead(cmd, stack, currNormal);
         }
 
         Renderer.popDebugSection();
@@ -455,10 +449,6 @@ public class DirectLightManager {
         this.distHistory[0] = null;
         freeImage(this.distHistory[1]);
         this.distHistory[1] = null;
-        freeImage(this.normalHistory[0]);
-        this.normalHistory[0] = null;
-        freeImage(this.normalHistory[1]);
-        this.normalHistory[1] = null;
         freeImage(this.resState[0]);
         this.resState[0] = null;
         freeImage(this.resState[1]);
@@ -515,16 +505,8 @@ public class DirectLightManager {
         return this.distHistory[this.lastPrevPing];
     }
 
-    public VulkanImage getPrevNormalHistory() {
-        return this.normalHistory[this.lastPrevPing];
-    }
-
     public VulkanImage getCurrDistHistory() {
         return this.distHistory[this.lastCurrPing];
-    }
-
-    public VulkanImage getCurrNormalHistory() {
-        return this.normalHistory[this.lastCurrPing];
     }
 
     /** True once at least two frames have rendered without resize so prevDist/prevNormal hold frame N-1. */

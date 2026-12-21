@@ -243,7 +243,7 @@ public class SvgfDenoiserManager {
             this.tGiHalfDesc.setImage(giManager.getGiPrefilteredHalf());
             this.tCurrDistDesc.setImage(directLight.getCurrDistHistory());
             this.tPrevDistDesc.setImage(directLight.getPrevDistHistory());
-            this.tPrevNormDesc.setImage(directLight.getPrevNormalHistory());
+            this.tPrevNormDesc.setImage(gbuffer.getPrevNormalMat());
             this.tHistPrevDesc.setImage(histPrev);
             this.tMomPrevDesc.setImage(momPrev);
             this.tOutHistCurrDesc.setImage(histCurr);
