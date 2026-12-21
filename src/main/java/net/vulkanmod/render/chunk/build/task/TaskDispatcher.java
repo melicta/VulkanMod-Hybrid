@@ -15,6 +15,9 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Queue;
 
 public class TaskDispatcher {
+    private static final int MAX_SECTION_UPDATES_PER_FRAME = 32;
+    private static final long MAX_SECTION_UPDATE_BUDGET_NS = 2_500_000L;
+
     private final Queue<CompileResult> compileResults = Queues.newLinkedBlockingDeque();
     public final ThreadBuilderPack fixedBuffers;
 
@@ -140,9 +143,15 @@ public class TaskDispatcher {
     public boolean updateSections() {
         CompileResult result;
         boolean flag = false;
-        while ((result = this.compileResults.poll()) != null) {
+        int uploaded = 0;
+        long deadline = System.nanoTime() + MAX_SECTION_UPDATE_BUDGET_NS;
+        while (uploaded < MAX_SECTION_UPDATES_PER_FRAME && (result = this.compileResults.poll()) != null) {
             flag = true;
+            uploaded++;
             doSectionUpdate(result);
+            if (System.nanoTime() >= deadline) {
+                break;
+            }
         }
 
         return flag;
