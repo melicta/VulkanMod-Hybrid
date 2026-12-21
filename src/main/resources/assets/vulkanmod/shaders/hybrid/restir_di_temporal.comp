@@ -39,6 +39,16 @@ layout (binding = 9) uniform usampler2D resStatsPrev;
 
 layout (binding = 10, rgba16ui) uniform writeonly uimage2D outResStateTmp;
 layout (binding = 11, rg32ui) uniform writeonly uimage2D outResStatsTmp;
+layout (binding = 12) uniform usampler3D voxelOccupancy;
+
+bool sameMatClass(uint a, uint b) {
+    if (a == 0u || b == 0u) {
+        return false;
+    }
+    bool aFol = (a == 2u || a == 5u);
+    bool bFol = (b == 2u || b == 5u);
+    return aFol == bFol;
+}
 
 uvec4 packResState(vec3 lightPosCamRel, float power) {
     if (power <= 0.0) {
@@ -134,8 +144,7 @@ void main() {
 
     vec3 camRelPos = reconstructCamRelPos(uv, depth);
     float sunElev = params.sunDirAndElev.w;
-    bool brightDaySurface = (sunElev > 0.15 && skyLight > 0.60);
-    float maxLightRange = brightDaySurface ? 18.0 : 48.0;
+    float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * step(0.15, sunElev));
 
     // Look up LightGrid cell for camRelPos.
     vec3 posGridLocal = camRelPos + params.lightGridCamOffset.xyz;
@@ -211,17 +220,19 @@ void main() {
     // Temporal ReSTIR reuse
     if (params.lightGridOriginCell.w != 0) {
         vec2 motion = texelFetch(gMotion, px, 0).xy;
-        vec2 prevUV = uv - motion;
+        vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
+        vec2 prevUV = uv - motion + jitterDeltaUV;
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
             ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
             float prevDist = texelFetch(prevDistHistory, prevPx, 0).r;
             vec4 prevNm = texelFetch(prevNormalHistory, prevPx, 0);
             vec3 prevN = length(prevNm.rgb) > 0.001 ? normalize(prevNm.rgb) : vec3(0.0);
+            uint prevMatId = uint(floor(prevNm.a + 0.001));
 
             float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
             float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
 
-            if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80) {
+            if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80 && sameMatClass(matId, prevMatId)) {
                 uvec4 pState = texelFetch(resStatePrev, prevPx, 0);
                 uvec2 pStats = texelFetch(resStatsPrev, prevPx, 0).xy;
                 vec4 pColorM = unpackUnorm4x8(pStats.x);
@@ -230,17 +241,28 @@ void main() {
                 vec3 prevLightCamRel;
                 float prevPower;
 
-                if (prevM > 0.0 && prevW > 0.0 && unpackResState(pState, params.prevLightGridOriginDelta.xyz, prevLightCamRel, prevPower)) {
-                    float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
-                    float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pColorM.rgb, prevPower, prevRadius);
-                    float wTemporal = pHatPrev * prevW * prevM;
-                    wSum += wTemporal;
-                    M += prevM;
-                    if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
-                        selPosCamRel = prevLightCamRel;
-                        selPower = prevPower;
-                        selColor = pColorM.rgb;
-                        selTargetPdf = pHatPrev;
+                if (prevM > 0.0 && unpackResState(pState, params.prevLightGridOriginDelta.xyz, prevLightCamRel, prevPower) && prevPower > 0.0) {
+                    vec3 lightWin = prevLightCamRel + params.voxelCamOffset.xyz;
+                    bool lightStillValid = true;
+                    if (all(greaterThanEqual(lightWin, vec3(0.0))) && all(lessThan(lightWin, vec3(128.0)))) {
+                        ivec3 lCoord = (ivec3(floor(lightWin)) + params.voxelOriginMod.xyz) & 127;
+                        uint occ = texelFetch(voxelOccupancy, lCoord, 0).r;
+                        uint vt = occ >> 28u;
+                        uint em = (occ >> 24u) & 0xFu;
+                        lightStillValid = ((vt == 4u || vt == 6u || vt == 3u) && em > 0u);
+                    }
+                    if (lightStillValid) {
+                        float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
+                        float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pColorM.rgb, prevPower, prevRadius);
+                        float wTemporal = pHatPrev * prevW * prevM;
+                        wSum += wTemporal;
+                        M += prevM;
+                        if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
+                            selPosCamRel = prevLightCamRel;
+                            selPower = prevPower;
+                            selColor = pColorM.rgb;
+                            selTargetPdf = pHatPrev;
+                        }
                     }
                 }
             }

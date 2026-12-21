@@ -98,6 +98,8 @@ public class HybridWorldRenderer {
     private int renderHeight;
     private float currJitterX = 0.0f;
     private float currJitterY = 0.0f;
+    private float prevJitterX = 0.0f;
+    private float prevJitterY = 0.0f;
     private int frameCounter = 0;
     private int worldFrameCounter = 0;
 
@@ -311,6 +313,8 @@ public class HybridWorldRenderer {
             this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         }
         this.hasPrevFrame = false;
+        this.prevJitterX = this.currJitterX;
+        this.prevJitterY = this.currJitterY;
     }
 
     /**
@@ -348,6 +352,8 @@ public class HybridWorldRenderer {
 
         if (!this.hasPrevFrame) {
             this.prevUnjitteredVP.set(this.currUnjitteredVP);
+            this.prevJitterX = this.currJitterX;
+            this.prevJitterY = this.currJitterY;
             this.prevCamX = camX;
             this.prevCamY = camY;
             this.prevCamZ = camZ;
@@ -466,6 +472,8 @@ public class HybridWorldRenderer {
 
         int currentFrame = Renderer.getCurrentFrame();
         if (this.directLightManager != null) {
+            float jitterDeltaX = this.hasPrevFrame ? (this.currJitterX - this.prevJitterX) : 0.0f;
+            float jitterDeltaY = this.hasPrevFrame ? (this.currJitterY - this.prevJitterY) : 0.0f;
             this.directLightManager.render(
                     cmd,
                     currentFrame,
@@ -475,7 +483,8 @@ public class HybridWorldRenderer {
                     this.lightGridManager,
                     this.invCurrMVP,
                     this.cameraDelta,
-                    this.pendingCamX, this.pendingCamY, this.pendingCamZ
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                    jitterDeltaX, jitterDeltaY
             );
         }
 
@@ -593,6 +602,8 @@ public class HybridWorldRenderer {
         Renderer.popDebugSection();
 
         this.prevUnjitteredVP.set(this.currUnjitteredVP);
+        this.prevJitterX = this.currJitterX;
+        this.prevJitterY = this.currJitterY;
         this.prevCamX = this.pendingCamX;
         this.prevCamY = this.pendingCamY;
         this.prevCamZ = this.pendingCamZ;

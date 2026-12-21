@@ -32,6 +32,15 @@ layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outSunIrradiance
 layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
 
+bool sameMatClass(uint a, uint b) {
+    if (a == 0u || b == 0u) {
+        return false;
+    }
+    bool aFol = (a == 2u || a == 5u);
+    bool bFol = (b == 2u || b == 5u);
+    return aFol == bFol;
+}
+
 uvec4 packResState(vec3 lightPosCamRel, float power) {
     if (power <= 0.0) {
         return uvec4(0u);
@@ -390,8 +399,7 @@ void main() {
     float cW = uintBitsToFloat(cStats.y);
 
     float sunElev = params.sunDirAndElev.w;
-    bool brightDaySurface = (sunElev > 0.15 && skyLight > 0.60);
-    float maxLightRange = brightDaySurface ? 18.0 : 48.0;
+    float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * step(0.15, sunElev));
 
     float selPdf = (cValid && selPower > 0.0)
             ? evalLightContribAndPdf(camRelPos, N, matId, selPosCamRel, selColor, selPower, min(min(48.0, 10.0 + selPower * 2.5), maxLightRange)).w
@@ -415,7 +423,8 @@ void main() {
         }
         vec4 nbNm = texelFetch(gNormalMat, nbPx, 0);
         vec3 nbN = length(nbNm.rgb) > 0.001 ? normalize(nbNm.rgb) : vec3(0.0);
-        if (dot(N, nbN) < 0.85) {
+        uint nbMatId = uint(floor(nbNm.a + 0.001));
+        if (dot(N, nbN) < 0.85 || !sameMatClass(matId, nbMatId)) {
             continue;
         }
         vec3 nbPos = reconstructCamRelPos((vec2(nbPx) + 0.5) / vec2(size), nbDepth);
@@ -431,7 +440,7 @@ void main() {
         float nbM = min(nColorM.w * 255.0, 8.0);
         float nbW = uintBitsToFloat(nStats.y);
 
-        if (nbM > 0.0 && nbW > 0.0 && unpackResState(nState, ivec3(0), nbPosCamRel, nbPower)) {
+        if (nbM > 0.0 && unpackResState(nState, ivec3(0), nbPosCamRel, nbPower) && nbPower > 0.0) {
             float nbRad = min(min(48.0, 10.0 + nbPower * 2.5), maxLightRange);
             float pHatNb = evalLightContribAndPdf(camRelPos, N, matId, nbPosCamRel, nColorM.rgb, nbPower, nbRad).w;
             float wNb = pHatNb * nbW * nbM;
@@ -447,13 +456,11 @@ void main() {
     }
 
     float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 32.0) : 0.0;
-    uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
-    imageStore(outResStateCurr, px, packResState(selPosCamRel, selPower));
-    imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, floatBitsToUint(finalW), 0u, 0u));
 
-    // 2. Final 1-ray Voxel DDA visibility to the selected emissive block
+    // 2. Final 1-ray Voxel DDA visibility to the selected emissive block (before storing reservoir history)
     vec3 blockIrradiance = vec3(0.0);
     float blockVis = 0.0;
+    bool selOccluded = false;
     if (finalW > 0.0 && selPower > 0.0) {
         float selRad = min(min(48.0, 10.0 + selPower * 2.5), maxLightRange);
         vec4 contrib = evalLightContribAndPdf(camRelPos, N, matId, selPosCamRel, selColor, selPower, selRad);
@@ -461,8 +468,16 @@ void main() {
             vec3 visRgb = traceVoxelVisibility(camRelPos, N, selPosCamRel);
             blockIrradiance = contrib.rgb * (finalW * visRgb);
             blockVis = max(visRgb.r, max(visRgb.g, visRgb.b));
+            if (blockVis <= 0.0) {
+                finalW = 0.0;
+                selOccluded = true;
+            }
         }
     }
+
+    uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
+    imageStore(outResStateCurr, px, selOccluded ? uvec4(0u) : packResState(selPosCamRel, selPower));
+    imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, floatBitsToUint(finalW), 0u, 0u));
 
     // 3. Directional Sun/Moon ShadowMap deterministic 5x5 Tent PCF + LEAVES/FOLIAGE translucency
     // Evaluate sunTerm BEFORE sampling ShadowMap so backfaces, deep caves, and night skip PCF completely.

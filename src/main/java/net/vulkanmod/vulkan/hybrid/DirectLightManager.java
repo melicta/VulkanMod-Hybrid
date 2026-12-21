@@ -57,6 +57,7 @@ public class DirectLightManager {
     private ImageDescriptor tResStatsPrevDesc;
     private ImageDescriptor tResStateTmpDesc;
     private ImageDescriptor tResStatsTmpDesc;
+    private ImageDescriptor tVoxelOccDesc;
 
     private ComputePipeline directPipeline;
     private StorageBufferDescriptor dParamsDesc;
@@ -145,6 +146,7 @@ public class DirectLightManager {
         this.tResStatsPrevDesc = new ImageDescriptor(9, "usampler2D", "resStatsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tResStateTmpDesc = new ImageDescriptor(10, "uimage2D", "outResStateTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.tResStatsTmpDesc = new ImageDescriptor(11, "uimage2D", "outResStatsTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.tVoxelOccDesc = new ImageDescriptor(12, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/restir_di_temporal.comp")
@@ -160,6 +162,7 @@ public class DirectLightManager {
                 .addImageDescriptor(this.tResStatsPrevDesc)
                 .addImageDescriptor(this.tResStateTmpDesc)
                 .addImageDescriptor(this.tResStatsTmpDesc)
+                .addImageDescriptor(this.tVoxelOccDesc)
                 .build();
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -228,14 +231,15 @@ public class DirectLightManager {
             LightGridManager lightGrid,
             Matrix4f invCurrMVP,
             Vector3f cameraDelta,
-            double camX, double camY, double camZ
+            double camX, double camY, double camZ,
+            float jitterDeltaX, float jitterDeltaY
     ) {
         if (this.blockIrradiance == null || this.sunIrradiance == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, cameraDelta, camX, camY, camZ);
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
 
         int prevPing = 1 - this.currPing;
         VulkanImage prevDist = this.distHistory[prevPing];
@@ -272,6 +276,7 @@ public class DirectLightManager {
             this.tResStatsPrevDesc.setImage(resStatsPrev);
             this.tResStateTmpDesc.setImage(this.resStateTmp);
             this.tResStatsTmpDesc.setImage(this.resStatsTmp);
+            this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
 
             this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
@@ -328,7 +333,8 @@ public class DirectLightManager {
             LightGridManager lightGrid,
             Matrix4f invCurrMVP,
             Vector3f cameraDelta,
-            double camX, double camY, double camZ
+            double camX, double camY, double camZ,
+            float jitterDeltaX, float jitterDeltaY
     ) {
         long ptr = paramsBuf.getDataPtr();
         FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 32);
@@ -356,17 +362,17 @@ public class DirectLightManager {
         MemoryUtil.memPutFloat(ptr + 168L, cameraDelta.z);
         MemoryUtil.memPutFloat(ptr + 172L, (float) lightGrid.getActiveLightCount());
 
-        // offset 176: voxelCamOffset
+        // offset 176: voxelCamOffset (.w = jitterDeltaX)
         MemoryUtil.memPutFloat(ptr + 176L, (float) (camX - voxelWorld.getOriginBlockX()));
         MemoryUtil.memPutFloat(ptr + 180L, (float) (camY - voxelWorld.getOriginBlockY()));
         MemoryUtil.memPutFloat(ptr + 184L, (float) (camZ - voxelWorld.getOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 188L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 188L, jitterDeltaX);
 
-        // offset 192: lightGridCamOffset
+        // offset 192: lightGridCamOffset (.w = jitterDeltaY)
         MemoryUtil.memPutFloat(ptr + 192L, (float) (camX - lightGrid.getGridOriginBlockX()));
         MemoryUtil.memPutFloat(ptr + 196L, (float) (camY - lightGrid.getGridOriginBlockY()));
         MemoryUtil.memPutFloat(ptr + 200L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 204L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 204L, jitterDeltaY);
 
         // offset 208: voxelOriginMod + frameCounter
         MemoryUtil.memPutInt(ptr + 208L, voxelWorld.getOriginBlockX() & 127);
