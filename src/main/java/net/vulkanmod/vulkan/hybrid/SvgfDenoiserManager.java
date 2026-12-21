@@ -9,9 +9,13 @@ import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.nio.FloatBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
@@ -28,7 +32,8 @@ import static org.lwjgl.vulkan.VK10.*;
 public class SvgfDenoiserManager {
 
     private static final int[] ATROUS_STEPS = {1, 2, 4};
-    private static final int PARAMS_BYTES = 32; // ivec4 renderAndGiSize + ivec4 flags
+    // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111]
+    private static final int PARAMS_BYTES = 112;
 
     private int width;
     private int height;
@@ -193,7 +198,9 @@ public class SvgfDenoiserManager {
             int frameIndex,
             MrtGbuffer gbuffer,
             DirectLightManager directLight,
-            GiManager giManager
+            GiManager giManager,
+            Matrix4f invCurrMVP,
+            Vector3f cameraDelta
     ) {
         if (this.temporalParamsBuffers == null || frameIndex < 0 || frameIndex >= this.temporalParamsBuffers.length) {
             return;
@@ -209,9 +216,9 @@ public class SvgfDenoiserManager {
         int giW = giManager.getGiWidth();
         int giH = giManager.getGiHeight();
 
-        writeParams(this.temporalParamsBuffers[frameIndex], giW, giH, 0, validPrev);
+        writeParams(this.temporalParamsBuffers[frameIndex], giW, giH, 0, validPrev, invCurrMVP, cameraDelta);
         for (int s = 0; s < ATROUS_STEPS.length; s++) {
-            writeParams(this.atrousParamsBuffers[s][frameIndex], giW, giH, ATROUS_STEPS[s], validPrev);
+            writeParams(this.atrousParamsBuffers[s][frameIndex], giW, giH, ATROUS_STEPS[s], validPrev, null, null);
         }
 
         int gx = (this.width + 7) / 8;
@@ -277,7 +284,10 @@ public class SvgfDenoiserManager {
         this.frameCounter++;
     }
 
-    private void writeParams(StorageBuffer buf, int giW, int giH, int stepSize, boolean validPrev) {
+    private void writeParams(
+            StorageBuffer buf, int giW, int giH, int stepSize, boolean validPrev,
+            Matrix4f invCurrMVP, Vector3f cameraDelta
+    ) {
         long ptr = buf.getDataPtr();
         MemoryUtil.memPutInt(ptr, this.width);
         MemoryUtil.memPutInt(ptr + 4L, this.height);
@@ -287,6 +297,16 @@ public class SvgfDenoiserManager {
         MemoryUtil.memPutInt(ptr + 20L, validPrev ? 1 : 0);
         MemoryUtil.memPutInt(ptr + 24L, this.frameCounter);
         MemoryUtil.memPutInt(ptr + 28L, 0);
+        if (cameraDelta != null) {
+            MemoryUtil.memPutFloat(ptr + 32L, cameraDelta.x);
+            MemoryUtil.memPutFloat(ptr + 36L, cameraDelta.y);
+            MemoryUtil.memPutFloat(ptr + 40L, cameraDelta.z);
+            MemoryUtil.memPutFloat(ptr + 44L, 0.0f);
+        }
+        if (invCurrMVP != null) {
+            FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr + 48L, 16);
+            invCurrMVP.get(0, fb);
+        }
     }
 
     private static void transitionToComputeRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {

@@ -6,6 +6,8 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout (binding = 0, std430) readonly buffer SvgfParams {
     ivec4 renderAndGiSize;
     ivec4 flags; // x = stepSize, y = hasPrevHistory, z = frameCounter
+    vec4 cameraDelta;
+    mat4 invCurrMVP;
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -146,7 +148,15 @@ void main() {
             vec2 prevMomSum = vec2(0.0);
             float prevLenSum = 0.0;
             float16_t validWeightSum = 0.0hf;
-            float distTol = max(currDist, 1.0) * 0.10;
+            float expectedPrevDist = currDist;
+            if (dot(params.cameraDelta.xyz, params.cameraDelta.xyz) > 1e-8) {
+                float depth = texelFetch(gDepth, px, 0).r;
+                vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+                vec4 worldH = params.invCurrMVP * clip;
+                vec3 camRelPos = worldH.xyz / worldH.w;
+                expectedPrevDist = length(camRelPos + params.cameraDelta.xyz);
+            }
+            float distTol = max(expectedPrevDist, 1.0) * 0.10;
 
             for (int dy = 0; dy <= 1; ++dy) {
                 float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
@@ -156,7 +166,7 @@ void main() {
                         continue;
                     }
                     float prevDist = texelFetch(prevDistHistory, pp, 0).r;
-                    if (prevDist > 1e8 || abs(currDist - prevDist) > distTol) {
+                    if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
                         continue;
                     }
                     f16vec3 prevN = f16vec3(texelFetch(prevNormalHistory, pp, 0).rgb);

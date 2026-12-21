@@ -495,7 +495,9 @@ public class HybridWorldRenderer {
                     currentFrame,
                     this.mrtGbuffer,
                     this.directLightManager,
-                    this.giManager
+                    this.giManager,
+                    this.invCurrMVP,
+                    this.cameraDelta
             );
         }
 

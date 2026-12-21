@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -13,21 +14,22 @@ layout (binding = 3) uniform sampler2D inGiDiffuseHalf;
 
 layout (binding = 4, r11f_g11f_b10f) uniform writeonly image2D outGiPrefilteredHalf;
 
-const float SPATIAL_W[9] = float[9](
-    1.0,
-    0.77880078, // exp(-1 * 0.25)
-    0.60653066, // exp(-2 * 0.25)
-    0.47236655, // unused
-    0.36787944, // exp(-4 * 0.25)
-    0.28650480, // exp(-5 * 0.25)
-    0.22313016, // unused
-    0.17377394, // unused
-    0.13533528  // exp(-8 * 0.25)
+const float16_t SPATIAL_W[9] = float16_t[9](
+    1.0hf,
+    0.7788hf, // exp(-1 * 0.25)
+    0.6065hf, // exp(-2 * 0.25)
+    0.4724hf, // unused
+    0.3679hf, // exp(-4 * 0.25)
+    0.2865hf, // exp(-5 * 0.25)
+    0.2231hf, // unused
+    0.1738hf, // unused
+    0.1353hf  // exp(-8 * 0.25)
 );
 
-// 12x12 shared-memory tile for 8x8 workgroup + 2px apron (reduces 75 texelFetch/px -> ~6.75)
-shared vec4 sNormDepth[144]; // xyz = normalized normal, w = linDepth (negative for sky/OOB)
-shared vec3 sRad[144];
+// Compact FP16 12x12 shared-memory tile for 8x8 workgroup + 2px apron
+shared f16vec3 sNorm[144];
+shared float sLinDepth[144]; // FP32 linDepth (negative for sky/OOB)
+shared f16vec3 sRad[144];
 
 void main() {
     ivec2 giSize = params.renderAndGiSize.zw;
@@ -40,20 +42,22 @@ void main() {
         int tx = idx - ty * 12;
         ivec2 p = tileOrigin + ivec2(tx, ty);
         if (p.x < 0 || p.y < 0 || p.x >= giSize.x || p.y >= giSize.y) {
-            sNormDepth[idx] = vec4(0.0, 0.0, 0.0, -1.0);
-            sRad[idx] = vec3(0.0);
+            sNorm[idx] = f16vec3(0.0hf);
+            sLinDepth[idx] = -1.0;
+            sRad[idx] = f16vec3(0.0hf);
         } else {
             ivec2 fullPx = clamp(p * 2, ivec2(0), renderSize - 1);
             float d = texelFetch(gDepth, fullPx, 0).r;
             if (d >= 0.999999) {
-                sNormDepth[idx] = vec4(0.0, 0.0, 0.0, -1.0);
-                sRad[idx] = vec3(0.0);
+                sNorm[idx] = f16vec3(0.0hf);
+                sLinDepth[idx] = -1.0;
+                sRad[idx] = f16vec3(0.0hf);
             } else {
-                vec3 nRaw = texelFetch(gNormalMat, fullPx, 0).rgb;
-                float nLen2 = dot(nRaw, nRaw);
-                vec3 n = (nLen2 > 1e-6) ? (nRaw * inversesqrt(nLen2)) : vec3(0.0, 1.0, 0.0);
-                sNormDepth[idx] = vec4(n, max(1.0 - d, 1e-5));
-                sRad[idx] = texelFetch(inGiDiffuseHalf, p, 0).rgb;
+                f16vec3 nRaw = f16vec3(texelFetch(gNormalMat, fullPx, 0).rgb);
+                float16_t nLen2 = dot(nRaw, nRaw);
+                sNorm[idx] = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+                sLinDepth[idx] = max(1.0 - d, 1e-5);
+                sRad[idx] = f16vec3(texelFetch(inGiDiffuseHalf, p, 0).rgb);
             }
         }
     }
@@ -67,16 +71,15 @@ void main() {
     int cx = int(gl_LocalInvocationID.x) + 2;
     int cy = int(gl_LocalInvocationID.y) + 2;
     int cIdx = cy * 12 + cx;
-    vec4 centerND = sNormDepth[cIdx];
-    float linCenter = centerND.w;
+    float linCenter = sLinDepth[cIdx];
     if (linCenter < 0.0) {
         imageStore(outGiPrefilteredHalf, giPx, vec4(0.0));
         return;
     }
 
-    vec3 centerN = centerND.xyz;
-    vec3 sumRad = sRad[cIdx];
-    float sumW = 1.0;
+    f16vec3 centerN = sNorm[cIdx];
+    f16vec3 sumRad = sRad[cIdx];
+    float16_t sumW = 1.0hf;
     float invDepthScale = -1.44269504 / (linCenter * 0.12);
 
     // 5x5 edge-aware bilateral prefilter from shared memory
@@ -88,23 +91,23 @@ void main() {
                 continue;
             }
             int nbIdx = rowBase + dx;
-            vec4 nbND = sNormDepth[nbIdx];
-            if (nbND.w < 0.0) {
+            float nbDepth = sLinDepth[nbIdx];
+            if (nbDepth < 0.0) {
                 continue;
             }
 
-            float nd = max(dot(centerN, nbND.xyz), 0.0);
-            float nd2 = nd * nd;
-            float nd4 = nd2 * nd2;
-            float nd8 = nd4 * nd4;
-            float wNorm = nd8 * nd8;
-            float wDepth = exp2(abs(nbND.w - linCenter) * invDepthScale);
-            float w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
+            float16_t nd = max(dot(centerN, sNorm[nbIdx]), 0.0hf);
+            float16_t nd2 = nd * nd;
+            float16_t nd4 = nd2 * nd2;
+            float16_t nd8 = nd4 * nd4;
+            float16_t wNorm = nd8 * nd8;
+            float16_t wDepth = float16_t(exp2(abs(nbDepth - linCenter) * invDepthScale));
+            float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
             sumRad += sRad[nbIdx] * w;
             sumW += w;
         }
     }
 
-    imageStore(outGiPrefilteredHalf, giPx, vec4(sumRad / max(sumW, 1e-4), 1.0));
+    imageStore(outGiPrefilteredHalf, giPx, vec4(vec3(sumRad) / max(float(sumW), 1e-4), 1.0));
 }
