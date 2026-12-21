@@ -165,13 +165,13 @@ public class LightGridManager {
         int originBlockY = originCellY * CELL_SIZE;
         int originBlockZ = originCellZ * CELL_SIZE;
 
-        // Include +/-32 block border around the 128x64x128 LightGrid so distant bright emitters (radius up to 48m) reach edge cells.
-        int minSecX = Math.floorDiv(originBlockX - 32, 16);
-        int maxSecX = Math.floorDiv(originBlockX + 128 + 31, 16);
-        int minSecY = Math.floorDiv(originBlockY - 32, 16);
-        int maxSecY = Math.floorDiv(originBlockY + 64 + 31, 16);
-        int minSecZ = Math.floorDiv(originBlockZ - 32, 16);
-        int maxSecZ = Math.floorDiv(originBlockZ + 128 + 31, 16);
+        // Include +/-48 block border around the 128x64x128 LightGrid so distant bright emitters (radius up to 48m) reach edge cells.
+        int minSecX = Math.floorDiv(originBlockX - 48, 16);
+        int maxSecX = Math.floorDiv(originBlockX + 128 + 47, 16);
+        int minSecY = Math.floorDiv(originBlockY - 48, 16);
+        int maxSecY = Math.floorDiv(originBlockY + 64 + 47, 16);
+        int minSecZ = Math.floorDiv(originBlockZ - 48, 16);
+        int maxSecZ = Math.floorDiv(originBlockZ + 128 + 47, 16);
 
         int camSecX = camBlockX >> 4;
         int camSecZ = camBlockZ >> 4;

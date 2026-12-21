@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
 import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -101,6 +102,7 @@ public class BuildTask extends ChunkTask {
         FluidRenderer fluidRenderer = builderResources.fluidRenderer;
 
         BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
 
         final boolean collectVoxels = HybridConfig.ENABLED;
         int[] voxelData = null;
@@ -152,16 +154,32 @@ public class BuildTask extends ChunkTask {
                             int vtype = packedVoxel >>> 28;
                             if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
                                 voxelHasColoredGlass = true;
-                            } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
-                                if (emissiveBuf == null) {
-                                    emissiveBuf = new int[48];
-                                } else if (emissiveIntCount + 3 > emissiveBuf.length) {
-                                    emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                            } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE
+                                    || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE
+                                    || ((packedVoxel >>> 24) & 0xF) > 0) {
+                                boolean occludedEmitter = false;
+                                if (blockState.is(Blocks.LAVA) || blockState.isSolidRender()) {
+                                    int bx = blockPos.getX();
+                                    int by = blockPos.getY();
+                                    int bz = blockPos.getZ();
+                                    occludedEmitter = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx + 1, by, bz))
+                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx - 1, by, bz))
+                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by + 1, bz))
+                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by - 1, bz))
+                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz + 1))
+                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz - 1));
                                 }
-                                int emission = (packedVoxel >>> 24) & 0xF;
-                                emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
-                                emissiveBuf[emissiveIntCount++] = packedVoxel & 0x00FFFFFF;
-                                emissiveBuf[emissiveIntCount++] = voxelExtra[2];
+                                if (!occludedEmitter) {
+                                    if (emissiveBuf == null) {
+                                        emissiveBuf = new int[48];
+                                    } else if (emissiveIntCount + 3 > emissiveBuf.length) {
+                                        emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                                    }
+                                    int emission = (packedVoxel >>> 24) & 0xF;
+                                    emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
+                                    emissiveBuf[emissiveIntCount++] = packedVoxel & 0x00FFFFFF;
+                                    emissiveBuf[emissiveIntCount++] = voxelExtra[2];
+                                }
                             }
                         }
                     }
@@ -202,6 +220,11 @@ public class BuildTask extends ChunkTask {
         compileResult.visibilitySet = visGraph.resolve();
         this.region = null;
         return compileResult;
+    }
+
+    private boolean isEmitterOccludingNeighbor(BlockState emitterState, BlockPos neighborPos) {
+        BlockState nState = this.region.getBlockState(neighborPos);
+        return nState.isSolidRender() || nState.getBlock() == emitterState.getBlock();
     }
 
     private void setupBufferBuilders(ThreadBuilderPack builderPack) {

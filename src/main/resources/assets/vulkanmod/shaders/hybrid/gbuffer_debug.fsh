@@ -100,7 +100,7 @@ vec3 raymarchVoxelVolume(vec2 uv) {
         ivec3 brickTex = (bCoord + brickOriginMod) & 31;
         uint brickMask = texelFetch(VoxelSupermask, brickTex, 0).r;
 
-        if ((brickMask & 1u) == 0u) {
+        if ((brickMask & 0xFFu) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
             vec3 tMax = (nextBrick - p) * invDir;
             float dt = min(tMax.x, min(tMax.y, tMax.z));

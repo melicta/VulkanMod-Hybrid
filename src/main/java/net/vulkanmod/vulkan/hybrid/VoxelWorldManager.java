@@ -65,6 +65,8 @@ public class VoxelWorldManager {
     private final int[] slotWorldSecY = new int[TOTAL_SLOTS];
     private final int[] slotWorldSecZ = new int[TOTAL_SLOTS];
     private final long[] slotRevision = new long[TOTAL_SLOTS];
+    private final int[] sortedSlotOffsets = new int[TOTAL_SLOTS];
+    private final int[] sortedSlotDistSq = new int[TOTAL_SLOTS];
 
     private final VulkanImage[] uploadWriteBatch = new VulkanImage[2];
     private final VulkanImage[] supermaskReadBatch = new VulkanImage[1];
@@ -74,6 +76,10 @@ public class VoxelWorldManager {
     private int originSecX;
     private int originSecY;
     private int originSecZ;
+    private int prevOriginSecX;
+    private int prevOriginSecY;
+    private int prevOriginSecZ;
+    private boolean hasPrevOrigin = false;
     private boolean initializedLayouts = false;
 
     public void init(int framesNum) {
@@ -125,6 +131,15 @@ public class VoxelWorldManager {
                 .addImageDescriptor(this.supermaskOutDesc)
                 .build();
 
+        int initIdx = 0;
+        for (int dy = 0; dy < WINDOW_SECTIONS; dy++) {
+            for (int dz = 0; dz < WINDOW_SECTIONS; dz++) {
+                for (int dx = 0; dx < WINDOW_SECTIONS; dx++) {
+                    this.sortedSlotOffsets[initIdx++] = dx | (dy << 4) | (dz << 8);
+                }
+            }
+        }
+
         allocateStagingBuffers(framesNum);
         resetTracking();
     }
@@ -150,6 +165,7 @@ public class VoxelWorldManager {
         Arrays.fill(this.slotWorldSecX, Integer.MIN_VALUE);
         Arrays.fill(this.slotWorldSecY, Integer.MIN_VALUE);
         Arrays.fill(this.slotWorldSecZ, Integer.MIN_VALUE);
+        this.hasPrevOrigin = false;
     }
 
     public void update(VkCommandBuffer cmd, int frameIndex, ClientLevel level, double camX, double camY, double camZ) {
@@ -175,10 +191,43 @@ public class VoxelWorldManager {
         this.originSecY = Math.floorDiv(camBlockY - 56, 16);
         this.originSecZ = Math.floorDiv(camBlockZ - 56, 16);
 
+        if (this.hasPrevOrigin
+                && (Math.abs(this.originSecX - this.prevOriginSecX) >= 4
+                || Math.abs(this.originSecY - this.prevOriginSecY) >= 4
+                || Math.abs(this.originSecZ - this.prevOriginSecZ) >= 4)) {
+            clearInitialVolumes(cmd);
+            resetTracking();
+        }
+        this.prevOriginSecX = this.originSecX;
+        this.prevOriginSecY = this.originSecY;
+        this.prevOriginSecZ = this.originSecZ;
+        this.hasPrevOrigin = true;
+
         int camSecX = camBlockX >> 4;
+        int camSecY = camBlockY >> 4;
         int camSecZ = camBlockZ >> 4;
         int minSecY = level.getMinSectionY();
         int gridHalfWidth = (sectionGrid.getGridWidth() - 1) >> 1;
+
+        for (int i = 0; i < TOTAL_SLOTS; i++) {
+            int off = this.sortedSlotOffsets[i];
+            int dx = (this.originSecX + (off & 0xF)) - camSecX;
+            int dy = (this.originSecY + ((off >> 4) & 0xF)) - camSecY;
+            int dz = (this.originSecZ + ((off >> 8) & 0xF)) - camSecZ;
+            this.sortedSlotDistSq[i] = dx * dx + dy * dy + dz * dz;
+        }
+        for (int i = 1; i < TOTAL_SLOTS; i++) {
+            int keyDist = this.sortedSlotDistSq[i];
+            int keyOff = this.sortedSlotOffsets[i];
+            int j = i - 1;
+            while (j >= 0 && this.sortedSlotDistSq[j] > keyDist) {
+                this.sortedSlotDistSq[j + 1] = this.sortedSlotDistSq[j];
+                this.sortedSlotOffsets[j + 1] = this.sortedSlotOffsets[j];
+                j--;
+            }
+            this.sortedSlotDistSq[j + 1] = keyDist;
+            this.sortedSlotOffsets[j + 1] = keyOff;
+        }
 
         StorageBuffer headerBuf = this.uploadHeaderBuffers[frameIndex];
         StorageBuffer payloadBuf = this.uploadPayloadBuffers[frameIndex];
@@ -189,70 +238,72 @@ public class VoxelWorldManager {
         int dataUploads = 0;
         int payloadIntOffset = 0;
 
-        scan:
-        for (int sy = this.originSecY; sy < this.originSecY + WINDOW_SECTIONS; sy++) {
-            for (int sz = this.originSecZ; sz < this.originSecZ + WINDOW_SECTIONS; sz++) {
-                for (int sx = this.originSecX; sx < this.originSecX + WINDOW_SECTIONS; sx++) {
-                    if (batchCount >= MAX_BATCH_SECTIONS) {
-                        break scan;
-                    }
+        for (int i = 0; i < TOTAL_SLOTS; i++) {
+            if (batchCount >= MAX_BATCH_SECTIONS) {
+                break;
+            }
+            int off = this.sortedSlotOffsets[i];
+            int sx = this.originSecX + (off & 0xF);
+            int sy = this.originSecY + ((off >> 4) & 0xF);
+            int sz = this.originSecZ + ((off >> 8) & 0xF);
 
-                    int slot = slotIndex(sx, sy, sz);
-                    boolean sameCoords = (this.slotWorldSecX[slot] == sx
-                            && this.slotWorldSecY[slot] == sy
-                            && this.slotWorldSecZ[slot] == sz);
+            int slot = slotIndex(sx, sy, sz);
+            boolean sameCoords = (this.slotWorldSecX[slot] == sx
+                    && this.slotWorldSecY[slot] == sy
+                    && this.slotWorldSecZ[slot] == sz);
 
-                    RenderSection section = null;
-                    if (Math.abs(sx - camSecX) <= gridHalfWidth && Math.abs(sz - camSecZ) <= gridHalfWidth) {
-                        RenderSection candidate = sectionGrid.getSectionAtSectionPos(sx, sy - minSecY, sz);
-                        if (candidate != null
-                                && candidate.xOffset == (sx << 4)
-                                && candidate.yOffset == (sy << 4)
-                                && candidate.zOffset == (sz << 4)) {
-                            section = candidate;
-                        }
-                    }
+            RenderSection section = null;
+            if (Math.abs(sx - camSecX) <= gridHalfWidth && Math.abs(sz - camSecZ) <= gridHalfWidth) {
+                RenderSection candidate = sectionGrid.getSectionAtSectionPos(sx, sy - minSecY, sz);
+                if (candidate != null
+                        && candidate.xOffset == (sx << 4)
+                        && candidate.yOffset == (sy << 4)
+                        && candidate.zOffset == (sz << 4)) {
+                    section = candidate;
+                }
+            }
 
-                    if (section == null) {
-                        if (!sameCoords || this.slotRevision[slot] != REVISION_OUT_OF_WORLD) {
-                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
-                            setSlotState(slot, sx, sy, sz, REVISION_OUT_OF_WORLD);
-                        }
-                        continue;
-                    }
+            if (section == null) {
+                if (!sameCoords || this.slotRevision[slot] != REVISION_OUT_OF_WORLD) {
+                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    setSlotState(slot, sx, sy, sz, REVISION_OUT_OF_WORLD);
+                }
+                continue;
+            }
 
-                    VoxelSectionData vox = section.getVoxelSectionData();
-                    if (vox == null) {
-                        if (!sameCoords || this.slotRevision[slot] != REVISION_UNCOMPILED) {
-                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
-                            setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
-                        }
-                        continue;
-                    }
+            VoxelSectionData vox = section.getVoxelSectionData();
+            if (vox == null) {
+                if (!sameCoords || this.slotRevision[slot] != REVISION_UNCOMPILED) {
+                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
+                }
+                continue;
+            }
 
-                    if (!sameCoords || this.slotRevision[slot] != vox.revision) {
-                        if (!vox.nonEmpty) {
-                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
-                            setSlotState(slot, sx, sy, sz, vox.revision);
-                        } else if (dataUploads < MAX_DATA_UPLOADS_PER_FRAME) {
-                            int[] aabbData = vox.aabbData;
-                            long dstAddr = payloadPtr + (long) payloadIntOffset * Integer.BYTES;
-                            MemoryUtil.memIntBuffer(dstAddr, VoxelSectionData.VOXELS_PER_SECTION).put(vox.voxelData);
-                            int headerOffset;
-                            if (aabbData != null) {
-                                MemoryUtil.memIntBuffer(dstAddr + (long) VoxelSectionData.VOXELS_PER_SECTION * Integer.BYTES,
-                                        VoxelSectionData.VOXELS_PER_SECTION).put(aabbData);
-                                headerOffset = payloadIntOffset | 0x40000000;
-                                payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION * 2;
-                            } else {
-                                headerOffset = payloadIntOffset;
-                                payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION;
-                            }
-                            writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, headerOffset);
-                            setSlotState(slot, sx, sy, sz, vox.revision);
-                            dataUploads++;
-                        }
+            if (!sameCoords || this.slotRevision[slot] != vox.revision) {
+                if (!vox.nonEmpty) {
+                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    setSlotState(slot, sx, sy, sz, vox.revision);
+                } else if (dataUploads < MAX_DATA_UPLOADS_PER_FRAME) {
+                    int[] aabbData = vox.aabbData;
+                    long dstAddr = payloadPtr + (long) payloadIntOffset * Integer.BYTES;
+                    MemoryUtil.memIntBuffer(dstAddr, VoxelSectionData.VOXELS_PER_SECTION).put(vox.voxelData);
+                    int headerOffset;
+                    if (aabbData != null) {
+                        MemoryUtil.memIntBuffer(dstAddr + (long) VoxelSectionData.VOXELS_PER_SECTION * Integer.BYTES,
+                                VoxelSectionData.VOXELS_PER_SECTION).put(aabbData);
+                        headerOffset = payloadIntOffset | 0x40000000;
+                        payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION * 2;
+                    } else {
+                        headerOffset = payloadIntOffset;
+                        payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION;
                     }
+                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, headerOffset);
+                    setSlotState(slot, sx, sy, sz, vox.revision);
+                    dataUploads++;
+                } else if (!sameCoords && batchCount < MAX_BATCH_SECTIONS) {
+                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
                 }
             }
         }
@@ -410,6 +461,7 @@ public class VoxelWorldManager {
             this.voxelSupermask.free();
             this.voxelSupermask = null;
         }
+        this.hasPrevOrigin = false;
         this.initializedLayouts = false;
     }
 

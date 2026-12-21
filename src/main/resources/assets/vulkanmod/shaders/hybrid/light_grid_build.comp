@@ -25,7 +25,7 @@ const uint CELL_INTS = 16u;
 const uint MAX_CELL_LIGHTS = 15u;
 
 shared vec4 sPosRadius[64];
-shared float sPower[64];
+shared float sEffectivePower[64];
 shared uint sLightId[64];
 shared uint sHitCount;
 
@@ -72,8 +72,10 @@ void main() {
             float r = pr.w;
             if (dot(diffWg, diffWg) <= r * r) {
                 uint slot = atomicAdd(sHitCount, 1u);
+                vec4 cp = lights[idx].colorAndPower;
+                float lum = dot(cp.rgb, vec3(0.2126, 0.7152, 0.0722));
                 sPosRadius[slot] = pr;
-                sPower[slot] = lights[idx].colorAndPower.w;
+                sEffectivePower[slot] = cp.w * clamp(lum * 2.5, 0.15, 1.5);
                 sLightId[slot] = uint(idx);
             }
         }
@@ -87,7 +89,9 @@ void main() {
             float dist2 = dot(diff, diff);
             float r = pr.w;
             if (dist2 <= r * r) {
-                float score = sPower[j] / (dist2 + 0.5);
+                float rRatio2 = dist2 / max(r * r, 1.0);
+                float w = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
+                float score = (sEffectivePower[j] / (dist2 + 0.65)) * (w * w);
                 if (count < MAX_CELL_LIGHTS) {
                     bestIdx[count] = sLightId[j];
                     bestScore[count] = score;
