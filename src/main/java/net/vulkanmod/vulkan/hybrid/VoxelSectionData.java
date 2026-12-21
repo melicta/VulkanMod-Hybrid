@@ -13,6 +13,7 @@ public final class VoxelSectionData {
 
     public static final int VOXELS_PER_SECTION = 16 * 16 * 16;
     public static final int FULL_AABB = 0x00FFF000;
+    public static final int VOXEL_TYPE_PARTIAL_OCTANT = 8;
 
     /** Shared zero-allocation singleton for empty air sections (revision = 1L, distinct from 0L/-1L). */
     public static final VoxelSectionData EMPTY = new VoxelSectionData(null, null, null, 0, false, false);

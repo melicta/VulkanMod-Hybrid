@@ -152,6 +152,86 @@ bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, vec3 fal
     return true;
 }
 
+bool intersectSubVoxelOctants(vec3 p, vec3 rayDir, vec3 invDir, ivec3 vCoord, uint occ, vec3 fallbackNormal, out float hitT, out vec3 hitN) {
+    uint mask = occ & 0xFFu;
+    if (mask == 0u) {
+        return false;
+    }
+    vec3 bmin = vec3(vCoord);
+    vec3 bmax = bmin + vec3(1.0);
+    vec3 t0 = (bmin - p) * invDir;
+    vec3 t1 = (bmax - p) * invDir;
+    vec3 tSmall = min(t0, t1);
+    vec3 tBig = max(t0, t1);
+    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
+    float tExit = min(tBig.x, min(tBig.y, tBig.z));
+    if (tExit < max(tEnter, 0.0)) {
+        return false;
+    }
+
+    float tCurr = max(tEnter, 0.0);
+    vec3 currN;
+    if (tEnter <= 0.0) {
+        currN = fallbackNormal;
+    } else if (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) {
+        currN = vec3(invDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+    } else if (tSmall.y >= tSmall.z) {
+        currN = vec3(0.0, invDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
+    } else {
+        currN = vec3(0.0, 0.0, invDir.z >= 0.0 ? -1.0 : 1.0);
+    }
+
+    vec3 entryPos = p + rayDir * tCurr;
+    vec3 localPos = clamp(entryPos - bmin, vec3(0.0), vec3(0.99999)) * 2.0;
+    ivec3 cell = ivec3(floor(localPos));
+    ivec3 stepDir = ivec3(
+        rayDir.x >= 0.0 ? 1 : -1,
+        rayDir.y >= 0.0 ? 1 : -1,
+        rayDir.z >= 0.0 ? 1 : -1
+    );
+
+    vec3 nextBoundary = bmin + vec3(
+        rayDir.x >= 0.0 ? float(cell.x + 1) : float(cell.x),
+        rayDir.y >= 0.0 ? float(cell.y + 1) : float(cell.y),
+        rayDir.z >= 0.0 ? float(cell.z + 1) : float(cell.z)
+    ) * 0.5;
+    vec3 tMax = vec3(
+        abs(rayDir.x) < 1e-5 ? 1e30 : (nextBoundary.x - p.x) * invDir.x,
+        abs(rayDir.y) < 1e-5 ? 1e30 : (nextBoundary.y - p.y) * invDir.y,
+        abs(rayDir.z) < 1e-5 ? 1e30 : (nextBoundary.z - p.z) * invDir.z
+    );
+    vec3 tDelta = abs(invDir) * 0.5;
+
+    for (int i = 0; i < 4; ++i) {
+        uint bit = uint(cell.x | (cell.y << 1) | (cell.z << 2));
+        if (((mask >> bit) & 1u) != 0u) {
+            hitT = tCurr;
+            hitN = currN;
+            return true;
+        }
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            tCurr = max(tMax.x, tCurr);
+            tMax.x += tDelta.x;
+            cell.x += stepDir.x;
+            currN = vec3(float(-stepDir.x), 0.0, 0.0);
+            if (cell.x < 0 || cell.x > 1) break;
+        } else if (tMax.y <= tMax.z) {
+            tCurr = max(tMax.y, tCurr);
+            tMax.y += tDelta.y;
+            cell.y += stepDir.y;
+            currN = vec3(0.0, float(-stepDir.y), 0.0);
+            if (cell.y < 0 || cell.y > 1) break;
+        } else {
+            tCurr = max(tMax.z, tCurr);
+            tMax.z += tDelta.z;
+            cell.z += stepDir.z;
+            currN = vec3(0.0, 0.0, float(-stepDir.z));
+            if (cell.z < 0 || cell.z > 1) break;
+        }
+    }
+    return false;
+}
+
 vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
     // Solid voxels store vec4(0.0) in inIrc and air voxels store vec4(rad, 1.0),
     // so hardware trilinear filtering + alpha normalization discards solid corners in 1 fetch.
@@ -235,6 +315,12 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
                     float subT;
                     vec3 subN;
                     if (intersectSubVoxelAabb(p, invDir, vCoord, occ, -rayDir, subT, subN) && (t + subT < targetDist)) {
+                        return vec3(0.0);
+                    }
+                } else if (vtype == 8u) {
+                    float subT;
+                    vec3 subN;
+                    if (intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, -rayDir, subT, subN) && (t + subT < targetDist)) {
                         return vec3(0.0);
                     }
                 } else if (vtype != 3u && vtype != 6u) {
@@ -468,6 +554,14 @@ vec3 traceDiffuseRay(
                     float subT;
                     vec3 subN;
                     subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
+                    if (subHit) {
+                        hitP = p + rayDir * subT;
+                        surfN = subN;
+                    }
+                } else if (vType == 8u) {
+                    float subT;
+                    vec3 subN;
+                    subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
                     if (subHit) {
                         hitP = p + rayDir * subT;
                         surfN = subN;

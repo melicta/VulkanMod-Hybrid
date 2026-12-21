@@ -35,5 +35,5 @@ void main() {
         }
     }
 
-    imageStore(uVoxelSupermask, brick, uvec4((nonAirCount << 8u) | flags, 0u, 0u, 0u));
+    imageStore(uVoxelSupermask, brick, uvec4((nonAirCount << 16u) | flags, 0u, 0u, 0u));
 }

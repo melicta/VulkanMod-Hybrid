@@ -23,6 +23,7 @@ import net.vulkanmod.render.chunk.build.RenderRegion;
 
 import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -341,10 +342,8 @@ public final class VoxelBlockClassifier {
                 if (partialOut == null) {
                     return DYNAMIC_ENTRY;
                 }
-                if (partialOut[0] != VoxelSectionData.FULL_AABB) {
-                    type = HybridConfig.VOXEL_TYPE_PARTIAL;
-                    aabb24 = partialOut[0];
-                }
+                type = partialOut[0];
+                aabb24 = partialOut[1];
             }
         } else if (state.is(Blocks.POWDER_SNOW)) {
             type = HybridConfig.VOXEL_TYPE_SOLID;
@@ -384,11 +383,10 @@ public final class VoxelBlockClassifier {
                     if (state.hasOffsetFunction()) {
                         return DYNAMIC_ENTRY;
                     }
-                    int computedAabb = packAabbFromBox(shape.bounds());
-                    if (computedAabb != VoxelSectionData.FULL_AABB) {
-                        type = HybridConfig.VOXEL_TYPE_PARTIAL;
-                        aabb24 = computedAabb;
-                    }
+                    int[] partialOut = new int[2];
+                    classifyPartialShape(shape, partialOut);
+                    type = partialOut[0];
+                    aabb24 = partialOut[1];
                 }
             }
         }
@@ -518,9 +516,76 @@ public final class VoxelBlockClassifier {
             if (state.hasOffsetFunction()) {
                 return null;
             }
-            return new int[]{packAabbFromBox(shape.bounds())};
+            int[] out = new int[2];
+            classifyPartialShape(shape, out);
+            return out;
         }
-        return new int[]{VoxelSectionData.FULL_AABB};
+        return new int[]{HybridConfig.VOXEL_TYPE_SOLID, VoxelSectionData.FULL_AABB};
+    }
+
+    /**
+     * Classifies a non-empty, non-full partial solid {@link VoxelShape}.
+     * Writes {@code outResult[0] = vtype} and {@code outResult[1] = aabb24 or 8-bit octant mask}.
+     */
+    private static void classifyPartialShape(VoxelShape shape, int[] outResult) {
+        List<AABB> boxes = shape.toAabbs();
+        if (boxes.isEmpty()) {
+            outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
+            outResult[1] = VoxelSectionData.FULL_AABB;
+            return;
+        }
+        if (boxes.size() == 1) {
+            int aabb24 = packAabbFromBox(boxes.get(0));
+            if (aabb24 == VoxelSectionData.FULL_AABB) {
+                outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
+                outResult[1] = VoxelSectionData.FULL_AABB;
+            } else {
+                outResult[0] = HybridConfig.VOXEL_TYPE_PARTIAL;
+                outResult[1] = aabb24;
+            }
+            return;
+        }
+
+        int mask = 0;
+        int boxCount = boxes.size();
+        for (int oy = 0; oy < 2; oy++) {
+            double oy0 = oy * 0.5;
+            double oy1 = oy0 + 0.5;
+            for (int oz = 0; oz < 2; oz++) {
+                double oz0 = oz * 0.5;
+                double oz1 = oz0 + 0.5;
+                for (int ox = 0; ox < 2; ox++) {
+                    double ox0 = ox * 0.5;
+                    double ox1 = ox0 + 0.5;
+                    for (int i = 0; i < boxCount; i++) {
+                        AABB b = boxes.get(i);
+                        if (Math.min(b.maxX, ox1) - Math.max(b.minX, ox0) > 0.05
+                                && Math.min(b.maxY, oy1) - Math.max(b.minY, oy0) > 0.05
+                                && Math.min(b.maxZ, oz1) - Math.max(b.minZ, oz0) > 0.05) {
+                            mask |= 1 << (ox | (oy << 1) | (oz << 2));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mask == 0xFF) {
+            outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
+            outResult[1] = VoxelSectionData.FULL_AABB;
+        } else if (mask == 0) {
+            int aabb24 = packAabbFromBox(shape.bounds());
+            if (aabb24 == VoxelSectionData.FULL_AABB) {
+                outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
+                outResult[1] = VoxelSectionData.FULL_AABB;
+            } else {
+                outResult[0] = HybridConfig.VOXEL_TYPE_PARTIAL;
+                outResult[1] = aabb24;
+            }
+        } else {
+            outResult[0] = VoxelSectionData.VOXEL_TYPE_PARTIAL_OCTANT;
+            outResult[1] = mask;
+        }
     }
 
     private static int resolveStaticLeafTint(BlockState state) {
@@ -683,12 +748,11 @@ public final class VoxelBlockClassifier {
             type = HybridConfig.VOXEL_TYPE_SOLID;
             VoxelShape shape = state.getShape(region, pos);
             if (!shape.isEmpty() && shape != Shapes.block()) {
-                int aabb24 = packAabbFromBox(shape.bounds());
-                if (aabb24 != VoxelSectionData.FULL_AABB) {
-                    type = HybridConfig.VOXEL_TYPE_PARTIAL;
-                    if (outExtra != null && outExtra.length >= 1) {
-                        outExtra[0] = aabb24;
-                    }
+                int[] partialOut = new int[2];
+                classifyPartialShape(shape, partialOut);
+                type = partialOut[0];
+                if (type != HybridConfig.VOXEL_TYPE_SOLID && outExtra != null && outExtra.length >= 1) {
+                    outExtra[0] = partialOut[1];
                 }
             }
         }
