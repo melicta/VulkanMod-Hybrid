@@ -149,7 +149,9 @@ void main() {
         if (prevClip.w > 0.001 && prevDist >= nearD && prevDist <= farD) {
             vec2 prevNdc = prevClip.xy / prevClip.w;
             vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-            float prevW = sqrt(clamp((prevDist - nearD) / (farD - nearD), 0.0, 1.0));
+            float minPrevW = 0.5 / float(max(fSize.z, 1));
+            float maxPrevW = 1.0 - minPrevW;
+            float prevW = clamp(sqrt(clamp((prevDist - nearD) / (farD - nearD), 0.0, 1.0)), minPrevW, maxPrevW);
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
                 vec4 prevVal = texture(inFroxelPrev, vec3(prevUV, prevW));
                 currVal = mix(prevVal, currVal, 0.18);

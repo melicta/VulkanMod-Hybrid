@@ -32,6 +32,7 @@ public abstract class SamplerManager {
     public static final int COMPARE_OP_OFFSET = 9;
     public static final int REDUCTION_MODE_ENABLE_OFFSET = 12;
     public static final int REDUCTION_MODE_OFFSET = 13;
+    public static final int ADDRESS_MODE_W_OFFSET = 15;
 
     static final float MIP_BIAS = -0.5f;
 
@@ -46,14 +47,23 @@ public abstract class SamplerManager {
         int filter = linearFiltering ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         int mipmapMode = linearFiltering ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 
-        return getSampler(addressMode, addressMode, filter, filter, mipmapMode, maxLod, anisotropy, maxAnisotropy, -1);
+        return getSampler(addressMode, addressMode, addressMode, filter, filter, mipmapMode, maxLod, anisotropy, maxAnisotropy, -1);
     }
 
     public static long getSampler(int addressModeU, int addressModeV,
                                   int minFilter, int magFilter, int mipmapMode, float maxLod,
                                   boolean anisotropy, float maxAnisotropy, int reductionMode)
     {
-        SamplerInfo samplerInfo = new SamplerInfo(addressModeU, addressModeV,
+        return getSampler(addressModeU, addressModeV, addressModeV,
+                          minFilter, magFilter, mipmapMode, maxLod,
+                          anisotropy, maxAnisotropy, reductionMode);
+    }
+
+    public static long getSampler(int addressModeU, int addressModeV, int addressModeW,
+                                  int minFilter, int magFilter, int mipmapMode, float maxLod,
+                                  boolean anisotropy, float maxAnisotropy, int reductionMode)
+    {
+        SamplerInfo samplerInfo = new SamplerInfo(addressModeU, addressModeV, addressModeW,
                                                   minFilter, magFilter, mipmapMode, maxLod,
                                                   anisotropy, maxAnisotropy, reductionMode);
 
@@ -87,7 +97,7 @@ public abstract class SamplerManager {
 
             samplerInfo.addressModeU(sampler.getAddressModeU());
             samplerInfo.addressModeV(sampler.getAddressModeV());
-            samplerInfo.addressModeW(VK_SAMPLER_ADDRESS_MODE_REPEAT);
+            samplerInfo.addressModeW(sampler.getAddressModeW());
 
             samplerInfo.anisotropyEnable(sampler.getAnisotropy());
             samplerInfo.maxAnisotropy(sampler.getMaxAnisotropy());
@@ -131,8 +141,20 @@ public abstract class SamplerManager {
                                boolean compare, int compareOp,
                                int reductionMode)
     {
+        return getEncodedState(addressModeU, addressModeV, addressModeV,
+                               minFilter, magFilter, mipmapMode,
+                               anisotropy, compare, compareOp, reductionMode);
+    }
+
+    static int getEncodedState(int addressModeU, int addressModeV, int addressModeW,
+                               int minFilter, int magFilter, int mipmapMode,
+                               boolean anisotropy,
+                               boolean compare, int compareOp,
+                               int reductionMode)
+    {
         int encodedState = (addressModeU & ADDRESS_MODE_MASK) << ADDRESS_MODE_U_OFFSET;
         encodedState |= (addressModeV & ADDRESS_MODE_MASK) << ADDRESS_MODE_V_OFFSET;
+        encodedState |= (addressModeW & ADDRESS_MODE_MASK) << ADDRESS_MODE_W_OFFSET;
         encodedState |= (minFilter & 1) << MIN_FILTER_OFFSET;
         encodedState |= (magFilter & 1) << MAG_FILTER_OFFSET;
         encodedState |= (mipmapMode & 1) << MIPMAP_MODE_OFFSET;

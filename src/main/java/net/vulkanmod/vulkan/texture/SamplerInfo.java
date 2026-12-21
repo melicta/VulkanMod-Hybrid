@@ -24,7 +24,16 @@ public class SamplerInfo {
                        float maxLod, boolean anisotropy, float maxAnisotropy,
                        int reductionMode)
     {
-        this(addressModeU, addressModeV, minFilter, magFilter, mipmapMode, maxLod,
+        this(addressModeU, addressModeV, addressModeV, minFilter, magFilter, mipmapMode, maxLod,
+             anisotropy, maxAnisotropy, false, 0, reductionMode);
+    }
+
+    public SamplerInfo(int addressModeU, int addressModeV, int addressModeW,
+                       int minFilter, int magFilter, int mipmapMode,
+                       float maxLod, boolean anisotropy, float maxAnisotropy,
+                       int reductionMode)
+    {
+        this(addressModeU, addressModeV, addressModeW, minFilter, magFilter, mipmapMode, maxLod,
              anisotropy, maxAnisotropy, false, 0, reductionMode);
     }
 
@@ -34,10 +43,20 @@ public class SamplerInfo {
                        boolean compare, int compareOp,
                        int reductionMode)
     {
+        this(addressModeU, addressModeV, addressModeV, minFilter, magFilter, mipmapMode, maxLod,
+             anisotropy, maxAnisotropy, compare, compareOp, reductionMode);
+    }
+
+    public SamplerInfo(int addressModeU, int addressModeV, int addressModeW,
+                       int minFilter, int magFilter, int mipmapMode,
+                       float maxLod, boolean anisotropy, float maxAnisotropy,
+                       boolean compare, int compareOp,
+                       int reductionMode)
+    {
         this.maxLod = (int) maxLod;
         this.maxAnisotropy = (int) maxAnisotropy;
 
-        this.encodedState = getEncodedState(addressModeU, addressModeV, minFilter, magFilter, mipmapMode,
+        this.encodedState = getEncodedState(addressModeU, addressModeV, addressModeW, minFilter, magFilter, mipmapMode,
                                             anisotropy, compare, compareOp, reductionMode);
     }
 
@@ -47,6 +66,10 @@ public class SamplerInfo {
 
     public int getAddressModeV() {
         return (this.encodedState >> ADDRESS_MODE_V_OFFSET) & ADDRESS_MODE_MASK;
+    }
+
+    public int getAddressModeW() {
+        return (this.encodedState >> ADDRESS_MODE_W_OFFSET) & ADDRESS_MODE_MASK;
     }
 
     public int getMinFilter() {
@@ -112,6 +135,7 @@ public class SamplerInfo {
     public static class Builder {
         int addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         int addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        int addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
         int minFilter = VK_FILTER_LINEAR;
         int magFilter = VK_FILTER_LINEAR;
@@ -131,6 +155,13 @@ public class SamplerInfo {
         public Builder setAddressMode(int addressMode) {
             this.addressModeU = addressMode;
             this.addressModeV = addressMode;
+            this.addressModeW = addressMode;
+
+            return this;
+        }
+
+        public Builder setAddressModeW(int addressModeW) {
+            this.addressModeW = addressModeW;
 
             return this;
         }
@@ -170,7 +201,7 @@ public class SamplerInfo {
         }
 
         public SamplerInfo createSamplerInfo() {
-            return new SamplerInfo(addressModeU, addressModeV,
+            return new SamplerInfo(addressModeU, addressModeV, addressModeW,
                                    minFilter, magFilter,
                                    mipmapMode, maxLod,
                                    anisotropy, maxAnisotropy,

@@ -132,6 +132,8 @@ void main() {
 
     float nearD = params.cameraDeltaAndNear.w;
     float farD = params.fogParams.x;
+    float minFroxelW = 0.5 / float(max(params.froxelSize.z, 1));
+    float maxFroxelW = 1.0 - minFroxelW;
 
     vec3 hdr;
     vec3 rayDir;
@@ -157,7 +159,7 @@ void main() {
             vec4 cloud = texture(cloudHalf, uv);
             hdr = hdr * cloud.a + cloud.rgb;
         }
-        fogSliceW = 1.0;
+        fogSliceW = maxFroxelW;
     } else {
         vec4 nm = texelFetch(gNormalMat, px, 0);
         uint matId = uint(floor(nm.a + 0.001));
@@ -184,6 +186,7 @@ void main() {
         }
     }
 
+    fogSliceW = clamp(fogSliceW, minFroxelW, maxFroxelW);
     vec4 fog = texture(froxelAccum, vec3(uv, fogSliceW));
     hdr = hdr * fog.a + fog.rgb;
 
@@ -197,7 +200,7 @@ void main() {
             }
         } else if (worldDist > 210.0) {
             // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
-            vec4 skyFog = texture(froxelAccum, vec3(uv, 1.0));
+            vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
             vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
             vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
             float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
