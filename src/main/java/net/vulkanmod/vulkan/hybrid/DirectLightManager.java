@@ -96,12 +96,12 @@ public class DirectLightManager {
         this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
         this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
-        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R16G16B16A16_SFLOAT);
-        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R16G16B16A16_SFLOAT);
-        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R32G32B32A32_SFLOAT);
-        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R32G32_UINT);
+        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R32G32_UINT);
+        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R16G16B16A16_SFLOAT);
+        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R32G32_UINT);
         this.currPing = 0;
         this.lastPrevPing = 1;
         this.lastCurrPing = 0;
@@ -136,9 +136,9 @@ public class DirectLightManager {
         this.tPrevDistDesc = new ImageDescriptor(6, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tPrevNormDesc = new ImageDescriptor(7, "sampler2D", "prevNormalHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tResStatePrevDesc = new ImageDescriptor(8, "sampler2D", "resStatePrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tResStatsPrevDesc = new ImageDescriptor(9, "sampler2D", "resStatsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tResStatsPrevDesc = new ImageDescriptor(9, "usampler2D", "resStatsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tResStateTmpDesc = new ImageDescriptor(10, "image2D", "outResStateTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.tResStatsTmpDesc = new ImageDescriptor(11, "image2D", "outResStatsTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.tResStatsTmpDesc = new ImageDescriptor(11, "uimage2D", "outResStatsTmp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/restir_di_temporal.comp")
@@ -163,10 +163,10 @@ public class DirectLightManager {
         this.dVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dResStateTmpDesc = new ImageDescriptor(6, "sampler2D", "resStateTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.dResStatsTmpDesc = new ImageDescriptor(7, "sampler2D", "resStatsTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dResStatsTmpDesc = new ImageDescriptor(7, "usampler2D", "resStatsTmp", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dOutDirectDesc = new ImageDescriptor(8, "image2D", "outBlockIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutResStateCurrDesc = new ImageDescriptor(9, "image2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.dOutResStatsCurrDesc = new ImageDescriptor(10, "image2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dOutResStatsCurrDesc = new ImageDescriptor(10, "uimage2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);

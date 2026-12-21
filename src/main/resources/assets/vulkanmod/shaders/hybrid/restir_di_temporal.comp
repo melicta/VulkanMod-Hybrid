@@ -34,10 +34,10 @@ layout (binding = 5) uniform sampler2D gMotion;
 layout (binding = 6) uniform sampler2D prevDistHistory;
 layout (binding = 7) uniform sampler2D prevNormalHistory;
 layout (binding = 8) uniform sampler2D resStatePrev;
-layout (binding = 9) uniform sampler2D resStatsPrev;
+layout (binding = 9) uniform usampler2D resStatsPrev;
 
-layout (binding = 10, rgba32f) uniform writeonly image2D outResStateTmp;
-layout (binding = 11, rgba16f) uniform writeonly image2D outResStatsTmp;
+layout (binding = 10, rgba16f) uniform writeonly image2D outResStateTmp;
+layout (binding = 11, rg32ui) uniform writeonly uimage2D outResStatsTmp;
 
 uint hashUint(uint x) {
     x ^= x >> 16u;
@@ -95,7 +95,7 @@ void main() {
     int totalLights = int(params.cameraDeltaAndLightCnt.w + 0.5);
     if (depth >= 0.999999 || totalLights <= 0) {
         imageStore(outResStateTmp, px, vec4(0.0));
-        imageStore(outResStatsTmp, px, vec4(0.0));
+        imageStore(outResStatsTmp, px, uvec4(0u));
         return;
     }
 
@@ -195,23 +195,23 @@ void main() {
 
             if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80) {
                 vec4 pState = texelFetch(resStatePrev, prevPx, 0);
-                vec4 pStats = texelFetch(resStatsPrev, prevPx, 0);
-                vec2 pPowerM = unpackHalf2x16(floatBitsToUint(pState.w));
-                float prevPower = pPowerM.x;
-                float prevM = min(pPowerM.y, 16.0);
-                float prevW = pStats.w;
+                uvec2 pStats = texelFetch(resStatsPrev, prevPx, 0).xy;
+                vec4 pColorM = unpackUnorm4x8(pStats.x);
+                float prevPower = pState.w;
+                float prevM = min(pColorM.w * 255.0, 16.0);
+                float prevW = uintBitsToFloat(pStats.y);
 
                 if (prevM > 0.0 && prevW > 0.0 && prevPower > 0.0) {
                     vec3 prevLightCamRel = pState.xyz - params.cameraDeltaAndLightCnt.xyz;
                     float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
-                    float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pStats.rgb, prevPower, prevRadius);
+                    float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pColorM.rgb, prevPower, prevRadius);
                     float wTemporal = pHatPrev * prevW * prevM;
                     wSum += wTemporal;
                     M += prevM;
                     if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
                         selPosCamRel = prevLightCamRel;
                         selPower = prevPower;
-                        selColor = pStats.rgb;
+                        selColor = pColorM.rgb;
                         selTargetPdf = pHatPrev;
                     }
                 }
@@ -221,8 +221,8 @@ void main() {
 
     float W = (selTargetPdf > 1e-6 && M > 0.0) ? (wSum / (M * selTargetPdf)) : 0.0;
     W = min(W, 32.0);
-    float packedPowerM = uintBitsToFloat(packHalf2x16(vec2(selPower, min(M, 32.0))));
+    uint packedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 32.0) * (1.0 / 255.0)));
 
-    imageStore(outResStateTmp, px, vec4(selPosCamRel, packedPowerM));
-    imageStore(outResStatsTmp, px, vec4(selColor, W));
+    imageStore(outResStateTmp, px, vec4(selPosCamRel, selPower));
+    imageStore(outResStatsTmp, px, uvec4(packedColorM, floatBitsToUint(W), 0u, 0u));
 }

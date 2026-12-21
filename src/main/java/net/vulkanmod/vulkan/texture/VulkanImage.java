@@ -667,7 +667,7 @@ public class VulkanImage {
                      VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
                 case VK_FORMAT_R16_SFLOAT, VK_FORMAT_D16_UNORM -> 2;
                 case VK_FORMAT_R8_UNORM -> 1;
-                case VK_FORMAT_R16G16B16A16_SFLOAT -> 8;
+                case VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32_UINT -> 8;
                 case VK_FORMAT_R32G32B32A32_SFLOAT -> 16;
 
                 default -> throw new IllegalArgumentException(String.format("Unxepcted format: %s", format));
