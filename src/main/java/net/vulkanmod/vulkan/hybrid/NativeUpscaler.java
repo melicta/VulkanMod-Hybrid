@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Locale;
 
 /**
  * JNI bridge to {@code libvulkanmod_upscaler.so} providing AMD FidelityFX FSR 3.1
@@ -28,19 +29,26 @@ public final class NativeUpscaler {
     }
 
     private static boolean loadNativeLibrary() {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        if (!os.contains("linux")) {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("linux") || (!arch.equals("amd64") && !arch.equals("x86_64"))) {
             return false;
         }
 
         try (InputStream in = NativeUpscaler.class.getResourceAsStream(RESOURCE_PATH)) {
             if (in != null) {
                 Path tempFile = Files.createTempFile("libvulkanmod_upscaler_", ".so");
-                tempFile.toFile().deleteOnExit();
-                Files.copy(in, tempFile, StandardCopyOption.REPLACE_EXISTING);
-                System.load(tempFile.toAbsolutePath().toString());
-                Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {}", RESOURCE_PATH);
-                return true;
+                try {
+                    Files.copy(in, tempFile, StandardCopyOption.REPLACE_EXISTING);
+                    System.load(tempFile.toAbsolutePath().toString());
+                    Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {}", RESOURCE_PATH);
+                    return true;
+                } finally {
+                    try {
+                        Files.deleteIfExists(tempFile);
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         } catch (IOException | UnsatisfiedLinkError e) {
             Initializer.LOGGER.warn("[NativeUpscaler] Failed loading embedded library {}: {}", RESOURCE_PATH, e.getMessage());
@@ -170,6 +178,13 @@ public final class NativeUpscaler {
         );
     }
 
+    public static boolean resizeContext(long handle, int renderW, int renderH, int displayW, int displayH) {
+        if (!LOADED || handle == 0L) {
+            return false;
+        }
+        return nResizeContext(handle, renderW, renderH, displayW, displayH);
+    }
+
     public static void destroyContext(long handle) {
         if (LOADED && handle != 0L) {
             nDestroyContext(handle);
@@ -231,6 +246,8 @@ public final class NativeUpscaler {
             float fovVerticalRad,
             boolean reset
     );
+
+    private static native boolean nResizeContext(long handle, int renderW, int renderH, int displayW, int displayH);
 
     private static native void nDestroyContext(long handle);
 }

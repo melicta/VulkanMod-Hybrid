@@ -43,6 +43,10 @@ public class UploadManager {
     }
 
     public void recordUpload(Buffer buffer, long dstOffset, long bufferSize, ByteBuffer src) {
+        if (bufferSize < 0 || bufferSize > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Upload bufferSize out of range: " + bufferSize);
+        }
+
         StagingBuffer stagingBuffer = Vulkan.getStagingBuffer();
         stagingBuffer.copyBuffer((int) bufferSize, src);
 
@@ -65,6 +69,7 @@ public class UploadManager {
             }
 
             this.dstBuffers.clear();
+            this.dstBuffers.add(buffer.getId());
         }
 
         TransferQueue.uploadBufferCmd(commandBuffer, stagingBuffer.getId(), stagingBuffer.getOffset(), buffer.getId(), dstOffset, bufferSize);
@@ -79,27 +84,39 @@ public class UploadManager {
 
         VkCommandBuffer commandBuffer = this.commandBuffer.getHandle();
 
+        boolean dstNeedsWawBarrier = !this.dstBuffers.add(dst.getId());
+
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
-            barrier.sType$Default();
+            VkMemoryBarrier.Buffer memoryBarriers = null;
+            if (dstNeedsWawBarrier) {
+                memoryBarriers = VkMemoryBarrier.calloc(1, stack);
+                memoryBarriers.sType$Default();
+                memoryBarriers.srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
+                memoryBarriers.dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
+            }
 
             VkBufferMemoryBarrier.Buffer bufferMemoryBarriers = VkBufferMemoryBarrier.calloc(1, stack);
             VkBufferMemoryBarrier bufferMemoryBarrier = bufferMemoryBarriers.get(0);
             bufferMemoryBarrier.sType$Default();
-            bufferMemoryBarrier.buffer(src.getId());
             bufferMemoryBarrier.srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
             bufferMemoryBarrier.dstAccessMask(VK_ACCESS_TRANSFER_READ_BIT);
+            bufferMemoryBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            bufferMemoryBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            bufferMemoryBarrier.buffer(src.getId());
             bufferMemoryBarrier.size(VK_WHOLE_SIZE);
 
             vkCmdPipelineBarrier(commandBuffer,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0,
-                    barrier,
+                    memoryBarriers,
                     bufferMemoryBarriers,
                     null);
         }
 
-        this.dstBuffers.add(dst.getId());
+        if (dstNeedsWawBarrier) {
+            this.dstBuffers.clear();
+            this.dstBuffers.add(dst.getId());
+        }
 
         TransferQueue.uploadBufferCmd(commandBuffer, src.getId(), srcOffset, dst.getId(), dstOffset, size);
     }

@@ -56,12 +56,22 @@ public:
     Fsr3Backend &operator=(const Fsr3Backend &) = delete;
 
     bool init(const Fsr3InitConfig &config);
+    bool resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH);
     bool dispatch(const UpscaleDispatchParams &params);
     void destroy();
 
     const std::string &providerInfo() const { return providerInfo_; }
 
 private:
+    bool initUnlocked(const Fsr3InitConfig &config);
+    void destroyUnlocked();
+
+    Fsr3InitConfig config_{};
+    uint32_t maxRenderWidth_ = 0;
+    uint32_t maxRenderHeight_ = 0;
+    uint32_t maxDisplayWidth_ = 0;
+    uint32_t maxDisplayHeight_ = 0;
+    bool initialized_ = false;
     void *context_ = nullptr;
     std::string providerInfo_;
 };

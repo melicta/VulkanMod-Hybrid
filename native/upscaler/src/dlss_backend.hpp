@@ -37,15 +37,22 @@ public:
     static std::vector<std::string> queryRequiredDeviceExtensions(VkInstance instance, VkPhysicalDevice physicalDevice);
 
     bool init(const DlssInitConfig &config);
+    bool resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH);
     bool dispatch(const UpscaleDispatchParams &params);
     void destroy();
 
     const std::string &providerInfo() const { return providerInfo_; }
 
 private:
+    bool createDlssFeatureOnCurrentStack(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH);
     void destroyOnCurrentStack();
 
     VkDevice device_ = VK_NULL_HANDLE;
+    uint32_t graphicsQueueFamily_ = 0;
+    VkQueue graphicsQueue_ = VK_NULL_HANDLE;
+    int presetCode_ = 0;
+    const char *presetName_ = "Default";
+    bool initialized_ = false;
     NVSDK_NGX_Parameter *ngxParams_ = nullptr;
     NVSDK_NGX_Handle *dlssHandle_ = nullptr;
     std::string providerInfo_;

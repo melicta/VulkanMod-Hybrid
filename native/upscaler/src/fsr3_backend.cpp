@@ -125,7 +125,8 @@ Fsr3Backend::~Fsr3Backend() {
 }
 
 bool Fsr3Backend::init(const Fsr3InitConfig &config) {
-    destroy();
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    destroyUnlocked();
 
     if (config.instance == VK_NULL_HANDLE || config.physicalDevice == VK_NULL_HANDLE ||
         config.device == VK_NULL_HANDLE || config.renderWidth == 0 || config.renderHeight == 0 ||
@@ -133,7 +134,11 @@ bool Fsr3Backend::init(const Fsr3InitConfig &config) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    return initUnlocked(config);
+}
+
+// Must be called with g_fsrLifecycleMutex held.
+bool Fsr3Backend::initUnlocked(const Fsr3InitConfig &config) {
     g_fsrInstance.store(config.instance, std::memory_order_release);
 
     if (!hasExtension(config.physicalDevice, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
@@ -166,6 +171,12 @@ bool Fsr3Backend::init(const Fsr3InitConfig &config) {
     }
     context_ = static_cast<void *>(ctx);
     g_fsrContextDevices[context_] = config.device;
+    config_ = config;
+    maxRenderWidth_ = config.renderWidth;
+    maxRenderHeight_ = config.renderHeight;
+    maxDisplayWidth_ = config.displayWidth;
+    maxDisplayHeight_ = config.displayHeight;
+    initialized_ = true;
 
     ffx::InitHelper<ffxQueryGetProviderVersion> provider{};
     if (ffx::Query(ctx, provider) == ffx::ReturnCode::Ok && provider.versionName != nullptr) {
@@ -176,6 +187,42 @@ bool Fsr3Backend::init(const Fsr3InitConfig &config) {
         providerInfo_ = "FSR3.1";
     }
     std::cout << "FSR3: Active provider = " << providerInfo_ << std::endl;
+    return true;
+}
+
+bool Fsr3Backend::resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH) {
+    if (renderW == 0 || renderH == 0 || displayW == 0 || displayH == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    if (!initialized_ || context_ == nullptr) {
+        return false;
+    }
+
+    if (renderW <= maxRenderWidth_ && renderH <= maxRenderHeight_ &&
+        displayW <= maxDisplayWidth_ && displayH <= maxDisplayHeight_) {
+        config_.renderWidth = renderW;
+        config_.renderHeight = renderH;
+        config_.displayWidth = displayW;
+        config_.displayHeight = displayH;
+        return true;
+    }
+
+    Fsr3InitConfig nextCfg = config_;
+    nextCfg.renderWidth = std::max(maxRenderWidth_, renderW);
+    nextCfg.renderHeight = std::max(maxRenderHeight_, renderH);
+    nextCfg.displayWidth = std::max(maxDisplayWidth_, displayW);
+    nextCfg.displayHeight = std::max(maxDisplayHeight_, displayH);
+
+    destroyUnlocked();
+    if (!initUnlocked(nextCfg)) {
+        return false;
+    }
+    config_.renderWidth = renderW;
+    config_.renderHeight = renderH;
+    config_.displayWidth = displayW;
+    config_.displayHeight = displayH;
     return true;
 }
 
@@ -229,8 +276,9 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
     return true;
 }
 
-void Fsr3Backend::destroy() {
-    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+// Must be called with g_fsrLifecycleMutex held.
+void Fsr3Backend::destroyUnlocked() {
+    initialized_ = false;
     if (context_ != nullptr) {
         void *rawCtx = context_;
         context_ = nullptr;
@@ -251,7 +299,17 @@ void Fsr3Backend::destroy() {
             g_fsrInstance.store(VK_NULL_HANDLE, std::memory_order_release);
         }
     }
+    config_ = {};
+    maxRenderWidth_ = 0;
+    maxRenderHeight_ = 0;
+    maxDisplayWidth_ = 0;
+    maxDisplayHeight_ = 0;
     providerInfo_.clear();
+}
+
+void Fsr3Backend::destroy() {
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    destroyUnlocked();
 }
 
 } // namespace vkmod::upscaler

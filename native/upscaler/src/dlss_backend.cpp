@@ -403,109 +403,154 @@ bool DlssBackend::init(const DlssInitConfig &config) {
             return false;
         }
 
-        const char *presetName = "E";
-        int presetCode = parsePresetCode(config.dlssPreset, searchDirs, &presetName);
-        applyDlssPresetHints(ngxParams_, presetCode);
+        presetName_ = "E";
+        presetCode_ = parsePresetCode(config.dlssPreset, searchDirs, &presetName_);
+        graphicsQueueFamily_ = config.graphicsQueueFamily;
+        graphicsQueue_ = config.graphicsQueue;
+        applyDlssPresetHints(ngxParams_, presetCode_);
 
-        VkCommandPoolCreateInfo poolInfo{};
-        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.queueFamilyIndex = config.graphicsQueueFamily;
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-
-        VkCommandPool tempPool = VK_NULL_HANDLE;
-        if (vkCreateCommandPool(config.device, &poolInfo, nullptr, &tempPool) != VK_SUCCESS) {
+        if (!createDlssFeatureOnCurrentStack(
+                config.renderWidth, config.renderHeight, config.displayWidth, config.displayHeight)) {
             destroyOnCurrentStack();
             return false;
         }
 
-        VkCommandBufferAllocateInfo allocInfo{};
-        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool = tempPool;
-        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
-
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        if (vkAllocateCommandBuffers(config.device, &allocInfo, &cmd) != VK_SUCCESS) {
-            vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        VkCommandBufferBeginInfo beginInfo{};
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
-            vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        NVSDK_NGX_DLSS_Create_Params createParams{};
-        createParams.Feature.InWidth = config.renderWidth;
-        createParams.Feature.InHeight = config.renderHeight;
-        createParams.Feature.InTargetWidth = config.displayWidth;
-        createParams.Feature.InTargetHeight = config.displayHeight;
-        createParams.Feature.InPerfQualityValue = qualityForScale(config.renderWidth, config.displayWidth);
-        createParams.InFeatureCreateFlags =
-            NVSDK_NGX_DLSS_Feature_Flags_IsHDR
-            | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
-
-        res = NGX_VULKAN_CREATE_DLSS_EXT1(
-            config.device, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
-        if (NVSDK_NGX_FAILED(res) && presetCode != static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default)) {
-            std::cerr << "[DLSS] Preset " << presetName << " rejected (" << toNarrow(GetNGXResultAsString(res))
-                      << "), retrying Default preset" << std::endl;
-            presetName = "Default";
-            presetCode = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
-            applyDlssPresetHints(ngxParams_, presetCode);
-            res = NGX_VULKAN_CREATE_DLSS_EXT1(
-                config.device, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
-        }
-
-        if (NVSDK_NGX_FAILED(res) || dlssHandle_ == nullptr) {
-            std::cerr << "[DLSS] NGX_VULKAN_CREATE_DLSS_EXT1 failed: " << toNarrow(GetNGXResultAsString(res))
-                      << std::endl;
-            vkEndCommandBuffer(cmd);
-            vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-            vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        VkFenceCreateInfo fenceInfo{};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VkFence fence = VK_NULL_HANDLE;
-        if (vkCreateFence(config.device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
-            vkDestroyCommandPool(config.device, tempPool, nullptr);
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        VkSubmitInfo submitInfo{};
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &cmd;
-        VkResult submitRes = vkQueueSubmit(config.graphicsQueue, 1, &submitInfo, fence);
-        if (submitRes == VK_SUCCESS) {
-            vkWaitForFences(config.device, 1, &fence, VK_TRUE, UINT64_MAX);
-        }
-        vkDestroyFence(config.device, fence, nullptr);
-        vkDestroyCommandPool(config.device, tempPool, nullptr);
-        if (submitRes != VK_SUCCESS) {
-            std::cerr << "[DLSS] vkQueueSubmit failed during init: " << submitRes << std::endl;
-            destroyOnCurrentStack();
-            return false;
-        }
-
-        std::ostringstream oss;
-        oss << "NGX DLSS SR (preset=" << presetName << ", code=" << presetCode << ")";
-        providerInfo_ = oss.str();
+        initialized_ = true;
         std::cout << "[DLSS] Active provider = " << providerInfo_ << std::endl;
+        return true;
+    });
+}
+
+// Must be called with g_dlssLifecycleMutex held and on large stack.
+bool DlssBackend::createDlssFeatureOnCurrentStack(
+        uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH) {
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = graphicsQueueFamily_;
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+
+    VkCommandPool tempPool = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(device_, &poolInfo, nullptr, &tempPool) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.commandPool = tempPool;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &allocInfo, &cmd) != VK_SUCCESS) {
+        vkDestroyCommandPool(device_, tempPool, nullptr);
+        return false;
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+        vkDestroyCommandPool(device_, tempPool, nullptr);
+        return false;
+    }
+
+    NVSDK_NGX_DLSS_Create_Params createParams{};
+    createParams.Feature.InWidth = renderW;
+    createParams.Feature.InHeight = renderH;
+    createParams.Feature.InTargetWidth = displayW;
+    createParams.Feature.InTargetHeight = displayH;
+    createParams.Feature.InPerfQualityValue = qualityForScale(renderW, displayW);
+    createParams.InFeatureCreateFlags =
+        NVSDK_NGX_DLSS_Feature_Flags_IsHDR
+        | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+
+    NVSDK_NGX_Result res = NGX_VULKAN_CREATE_DLSS_EXT1(
+        device_, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
+    if (NVSDK_NGX_FAILED(res) && presetCode_ != static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default)) {
+        std::cerr << "[DLSS] Preset " << presetName_ << " rejected (" << toNarrow(GetNGXResultAsString(res))
+                  << "), retrying Default preset" << std::endl;
+        presetName_ = "Default";
+        presetCode_ = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
+        applyDlssPresetHints(ngxParams_, presetCode_);
+        res = NGX_VULKAN_CREATE_DLSS_EXT1(
+            device_, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
+    }
+
+    if (NVSDK_NGX_FAILED(res) || dlssHandle_ == nullptr) {
+        std::cerr << "[DLSS] NGX_VULKAN_CREATE_DLSS_EXT1 failed: " << toNarrow(GetNGXResultAsString(res))
+                  << std::endl;
+        if (dlssHandle_ != nullptr) {
+            NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+            dlssHandle_ = nullptr;
+        }
+        vkEndCommandBuffer(cmd);
+        vkDestroyCommandPool(device_, tempPool, nullptr);
+        return false;
+    }
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+        dlssHandle_ = nullptr;
+        vkDestroyCommandPool(device_, tempPool, nullptr);
+        return false;
+    }
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(device_, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+        dlssHandle_ = nullptr;
+        vkDestroyCommandPool(device_, tempPool, nullptr);
+        return false;
+    }
+
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd;
+    VkResult submitRes = vkQueueSubmit(graphicsQueue_, 1, &submitInfo, fence);
+    if (submitRes == VK_SUCCESS) {
+        vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    vkDestroyFence(device_, fence, nullptr);
+    vkDestroyCommandPool(device_, tempPool, nullptr);
+    if (submitRes != VK_SUCCESS) {
+        std::cerr << "[DLSS] vkQueueSubmit failed during DLSS feature create: " << submitRes << std::endl;
+        NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+        dlssHandle_ = nullptr;
+        return false;
+    }
+
+    std::ostringstream oss;
+    oss << "NGX DLSS SR (preset=" << presetName_ << ", code=" << presetCode_ << ")";
+    providerInfo_ = oss.str();
+    return true;
+}
+
+bool DlssBackend::resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, uint32_t displayH) {
+    if (renderW == 0 || renderH == 0 || displayW == 0 || displayH == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
+    if (!initialized_ || device_ == VK_NULL_HANDLE || ngxParams_ == nullptr || graphicsQueue_ == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    return runOnLargeStack([this, renderW, renderH, displayW, displayH]() -> bool {
+        if (vkDeviceWaitIdle != nullptr) {
+            vkDeviceWaitIdle(device_);
+        }
+        if (dlssHandle_ != nullptr) {
+            NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+            dlssHandle_ = nullptr;
+        }
+        applyDlssPresetHints(ngxParams_, presetCode_);
+        if (!createDlssFeatureOnCurrentStack(renderW, renderH, displayW, displayH)) {
+            dlssHandle_ = nullptr;
+            return false;
+        }
         return true;
     });
 }
@@ -558,6 +603,7 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
 
 // Must be called with g_dlssLifecycleMutex held.
 void DlssBackend::destroyOnCurrentStack() {
+    initialized_ = false;
     if (device_ != VK_NULL_HANDLE && vkDeviceWaitIdle != nullptr) {
         vkDeviceWaitIdle(device_);
     }
@@ -569,6 +615,11 @@ void DlssBackend::destroyOnCurrentStack() {
         NVSDK_NGX_VULKAN_DestroyParameters(ngxParams_);
         ngxParams_ = nullptr;
     }
+    graphicsQueue_ = VK_NULL_HANDLE;
+    graphicsQueueFamily_ = 0;
+    presetCode_ = 0;
+    presetName_ = "Default";
+    providerInfo_.clear();
     if (device_ != VK_NULL_HANDLE) {
         VkDevice dev = device_;
         device_ = VK_NULL_HANDLE;

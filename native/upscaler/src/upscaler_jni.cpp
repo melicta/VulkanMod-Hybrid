@@ -418,6 +418,39 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
     return JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nResizeContext(
+        JNIEnv *, jclass, jlong handle, jint renderW, jint renderH, jint displayW, jint displayH) {
+    try {
+        if (!validDimensions(renderW, renderH, displayW, displayH)) {
+            return JNI_FALSE;
+        }
+        auto ctx = findContext(handle);
+        if (!ctx) {
+            return JNI_FALSE;
+        }
+        if (ctx->activeMode == 2 && ctx->dlss) {
+            return ctx->dlss->resize(
+                    static_cast<uint32_t>(renderW),
+                    static_cast<uint32_t>(renderH),
+                    static_cast<uint32_t>(displayW),
+                    static_cast<uint32_t>(displayH)) ? JNI_TRUE : JNI_FALSE;
+        }
+        if (ctx->activeMode == 1 && ctx->fsr3) {
+            return ctx->fsr3->resize(
+                    static_cast<uint32_t>(renderW),
+                    static_cast<uint32_t>(renderH),
+                    static_cast<uint32_t>(displayW),
+                    static_cast<uint32_t>(displayH)) ? JNI_TRUE : JNI_FALSE;
+        }
+    } catch (const std::exception &e) {
+        std::cerr << "[NativeUpscaler] nResizeContext exception: " << e.what() << std::endl;
+    } catch (...) {
+        std::cerr << "[NativeUpscaler] nResizeContext unknown exception" << std::endl;
+    }
+    return JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDestroyContext(JNIEnv *, jclass, jlong handle) {
     try {
