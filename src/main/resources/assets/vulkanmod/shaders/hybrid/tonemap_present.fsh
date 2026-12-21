@@ -3,6 +3,7 @@
 layout (binding = 0, std430) readonly buffer TonemapParams {
     ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
     vec4 exposureParams;        // x = sunElevation, y = instantReset, z = fallbackExposure, w = emaAlpha
+    ivec4 swapchainFlags;       // x = isSrgbSwapchain
 } params;
 
 layout (binding = 1) uniform sampler2D InUpscaledHdr;
@@ -69,5 +70,9 @@ void main() {
             ? clamp(rawExposure, 0.75, 2.35)
             : params.exposureParams.z;
     hdr *= exposure * 1.15;
-    fragColor = vec4(agxTonemap(hdr), 1.0);
+    vec3 srgb = agxTonemap(hdr);
+    if (params.swapchainFlags.x != 0) {
+        srgb = pow(max(srgb, vec3(0.0)), vec3(2.2));
+    }
+    fragColor = vec4(srgb, 1.0);
 }

@@ -100,6 +100,7 @@ public class TranslucentPassManager {
                         .addUniform("vec4", "VoxelOriginMod")
                         .addUniform("vec4", "LightGridCamOffset")
                         .addUniform("vec4", "LightGridOriginInfo")
+                        .addUniform("mat4", "ModelViewMat")
                         .build())
                 .addUB(PipelineConfigs.TERRAIN_UB2)
                 .setPushConstants(PipelineConfigs.TERRAIN_PC)
@@ -109,6 +110,7 @@ public class TranslucentPassManager {
                 .addImageDescriptor(6, "sampler2D", "ShadowMap", 3)
                 .addImageDescriptor(7, "sampler2D", "ColoredShadowMap", 4)
                 .addImageDescriptor(8, "sampler3D", "InIrc", 5)
+                .addImageDescriptor(11, "sampler3D", "FroxelAccum", 6)
                 .build();
 
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -148,6 +150,7 @@ public class TranslucentPassManager {
             int frameIndex,
             MrtGbuffer gbuffer,
             VulkanImage hdrColor,
+            VulkanImage froxelAccum,
             ShadowMap shadowMap,
             GiManager giManager,
             LightGridManager lightGrid,
@@ -167,11 +170,18 @@ public class TranslucentPassManager {
             return;
         }
 
-        boolean hasColoredGlass = shadowMap != null && shadowMap.hasColoredShadow();
-        updateUniformBuffers(shadowMap, hasColoredGlass, camX, camY, camZ, timeSec, 0.0f);
+        boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
+        updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 0.0f);
 
         Renderer renderer = Renderer.getInstance();
         renderer.endRenderPass(cmd);
+
+        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+        AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
+        var atlasTexView = atlasTexture.getTextureView();
+        var atlasGpuTex = (VkGpuTexture) atlasTexView.texture();
+        VulkanImage atlasImg = atlasGpuTex.getVulkanImage();
+        long prevAtlasSampler = atlasImg.getSampler();
 
         try (MemoryStack stack = stackPush()) {
             // Snapshot opaque HDR before forward translucent blending; sample gDepth directly
@@ -183,20 +193,18 @@ public class TranslucentPassManager {
 
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
 
-            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, shadowMap, giManager, lightGrid);
+            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
             drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
 
-            if (hasColoredGlass) {
-                vkCmdEndRenderingKHR(cmd);
-                // Re-snapshot hdrColor (which now includes portals/water/gels) so stained glass tints them accurately.
-                copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
-                transitionColorForAttachment(stack, cmd, hdrColor);
+            // Always run Pass 2 so stained glass beyond shadow range still renders and tints portals/water/gels.
+            vkCmdEndRenderingKHR(cmd);
+            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
+            transitionColorForAttachment(stack, cmd, hdrColor);
 
-                beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
-                updateUniformBuffers(shadowMap, true, camX, camY, camZ, timeSec, 1.0f);
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, shadowMap, giManager, lightGrid);
-                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
-            }
+            beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
+            updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 1.0f);
+            bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
+            drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
 
             vkCmdEndRenderingKHR(cmd);
 
@@ -219,6 +227,8 @@ public class TranslucentPassManager {
                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             );
         } finally {
+            atlasImg.setSampler(prevAtlasSampler);
+            VRenderSystem.enableCull();
             GlStateManager._disableBlend();
             GlStateManager._depthMask(true);
             VkGlFramebuffer.resetBoundFramebuffer();
@@ -228,22 +238,21 @@ public class TranslucentPassManager {
     private void bindTranslucentTexturesAndSsbos(
             int frameIndex,
             MrtGbuffer gbuffer,
+            VulkanImage froxelAccum,
             ShadowMap shadowMap,
             GiManager giManager,
-            LightGridManager lightGrid
+            LightGridManager lightGrid,
+            com.mojang.blaze3d.textures.GpuTextureView atlasTexView,
+            VulkanImage atlasImg
     ) {
         this.lightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.lightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
 
-        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
-        AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
-        var texView = atlasTexture.getTextureView();
-        var atlasGpuTex = (VkGpuTexture) texView.texture();
         if (this.translucentAtlasSampler == 0L) {
             this.translucentAtlasSampler = SamplerManager.getSampler(true, false, 0, false, 0);
         }
-        atlasGpuTex.getVulkanImage().setSampler(this.translucentAtlasSampler);
-        VRenderSystem.setShaderTexture(0, texView);
+        atlasImg.setSampler(this.translucentAtlasSampler);
+        VRenderSystem.setShaderTexture(0, atlasTexView);
         VTextureSelector.bindShaderTextures(this.translucentPipeline);
 
         VTextureSelector.bindTexture(1, this.hdrOpaqueBg);
@@ -251,6 +260,9 @@ public class TranslucentPassManager {
         VTextureSelector.bindTexture(3, shadowMap.getDepthImage());
         VTextureSelector.bindTexture(4, shadowMap.getColoredShadowImage());
         VTextureSelector.bindTexture(5, giManager.getIrcReadImage());
+        if (froxelAccum != null) {
+            VTextureSelector.bindTexture(6, froxelAccum);
+        }
     }
 
     private void drawTranslucentGeometry(
@@ -261,7 +273,7 @@ public class TranslucentPassManager {
         GlStateManager._enableBlend();
         VRenderSystem.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
                 GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
-        VRenderSystem.enableCull();
+        VRenderSystem.disableCull();
         VRenderSystem.glDepthFun(GL11.GL_LEQUAL);
         GlStateManager._enableDepthTest();
         GlStateManager._depthMask(false);

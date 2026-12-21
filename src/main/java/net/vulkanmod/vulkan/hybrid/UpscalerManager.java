@@ -32,7 +32,7 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class UpscalerManager {
 
-    private static final int PARAMS_BYTES = 32; // ivec4 displayAndRenderSize + vec4 exposureParams
+    private static final int PARAMS_BYTES = 48; // ivec4 displayAndRenderSize + vec4 exposureParams + ivec4 swapchainFlags
     private static final float EXPOSURE_SCALE = 0.85f;
 
     private int renderWidth;
@@ -102,6 +102,7 @@ public class UpscalerManager {
     private String activeInfo = "BilinearFallback";
     private boolean forceReset = true;
     private long lastFrameNs = 0L;
+    private float lastFrameTimeSec = 1.0f / 60.0f;
 
     public void init(int renderWidth, int renderHeight, int displayWidth, int displayHeight, int framesNum) {
         this.renderWidth = Math.max(1, renderWidth);
@@ -372,13 +373,14 @@ public class UpscalerManager {
         }
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, 0.2f, false);
+        writeUpscaleParams(paramsBuf);
 
         long nowNs = System.nanoTime();
         float frameTimeMs = this.lastFrameNs != 0L
                 ? Math.clamp((nowNs - this.lastFrameNs) / 1_000_000.0f, 1.0f, 100.0f)
                 : 16.67f;
         this.lastFrameNs = nowNs;
+        this.lastFrameTimeSec = frameTimeMs * 0.001f;
 
         boolean reset = this.forceReset || cameraCut;
         this.forceReset = false;
@@ -483,7 +485,7 @@ public class UpscalerManager {
             return;
         }
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, sunElevation, cameraCut);
+        writeTonemapParams(paramsBuf, sunElevation, cameraCut);
         try (MemoryStack stack = stackPush()) {
             ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
@@ -669,16 +671,27 @@ public class UpscalerManager {
         }
     }
 
-    private void writeParams(StorageBuffer paramsBuf, float sunElevation, boolean cameraCut) {
+    private void writeUpscaleParams(StorageBuffer paramsBuf) {
         long ptr = paramsBuf.getDataPtr();
         MemoryUtil.memPutInt(ptr, this.displayWidth);
         MemoryUtil.memPutInt(ptr + 4L, this.displayHeight);
         MemoryUtil.memPutInt(ptr + 8L, this.renderWidth);
         MemoryUtil.memPutInt(ptr + 12L, this.renderHeight);
+    }
+
+    private void writeTonemapParams(StorageBuffer paramsBuf, float sunElevation, boolean cameraCut) {
+        long ptr = paramsBuf.getDataPtr();
+        float emaAlpha = Math.clamp((float) (1.0 - Math.exp(-this.lastFrameTimeSec / 0.40)), 0.005f, 0.35f);
+        var swapChain = Renderer.getInstance().getSwapChain();
+        int isSrgb = (swapChain != null && swapChain.isSrgbFormat()) ? 1 : 0;
         MemoryUtil.memPutFloat(ptr + 16L, sunElevation);
         MemoryUtil.memPutFloat(ptr + 20L, cameraCut ? 1.0f : 0.0f);
         MemoryUtil.memPutFloat(ptr + 24L, EXPOSURE_SCALE);
-        MemoryUtil.memPutFloat(ptr + 28L, 0.04f);
+        MemoryUtil.memPutFloat(ptr + 28L, emaAlpha);
+        MemoryUtil.memPutInt(ptr + 32L, isSrgb);
+        MemoryUtil.memPutInt(ptr + 36L, 0);
+        MemoryUtil.memPutInt(ptr + 40L, 0);
+        MemoryUtil.memPutInt(ptr + 44L, 0);
     }
 
     public float getLastAdaptedExposure() {

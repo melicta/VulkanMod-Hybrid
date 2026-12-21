@@ -250,9 +250,13 @@ public class SwapChain extends Framebuffer {
             }
         }
 
-        if (format.format() == VK_FORMAT_B8G8R8A8_UNORM)
+        if (format.format() == VK_FORMAT_B8G8R8A8_UNORM || format.format() == VK_FORMAT_B8G8R8A8_SRGB)
             isBGRAformat = true;
         return format;
+    }
+
+    public boolean isSrgbFormat() {
+        return this.format == VK_FORMAT_R8G8B8A8_SRGB || this.format == VK_FORMAT_B8G8R8A8_SRGB;
     }
 
     private int getPresentMode(IntBuffer availablePresentModes) {

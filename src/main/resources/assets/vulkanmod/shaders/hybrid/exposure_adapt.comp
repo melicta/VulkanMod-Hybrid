@@ -18,20 +18,35 @@ shared float sWeight[256];
 
 void main() {
     uint idx = gl_LocalInvocationIndex;
-    vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0;
-
-    vec3 hdr = texture(inUpscaledHdr, uv).rgb;
-    hdr = vec3(
-        isnan(hdr.r) || isinf(hdr.r) ? 0.0 : clamp(hdr.r, 0.0, 64.0),
-        isnan(hdr.g) || isinf(hdr.g) ? 0.0 : clamp(hdr.g, 0.0, 64.0),
-        isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 64.0)
+    vec2 baseUV = vec2(gl_LocalInvocationID.xy) / 16.0;
+    const vec2 subOffsets[4] = vec2[4](
+        vec2(0.25, 0.25) / 16.0,
+        vec2(0.75, 0.25) / 16.0,
+        vec2(0.25, 0.75) / 16.0,
+        vec2(0.75, 0.75) / 16.0
     );
 
-    float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
-    float w = 1.0 - 0.35 * clamp(length(uv - 0.5) * 1.414, 0.0, 1.0);
-    sLogLum[idx] = log(max(lum, 0.002)) * w;
-    sLinLum[idx] = min(lum, 8.0) * w;
-    sWeight[idx] = w;
+    float logSum = 0.0;
+    float linSum = 0.0;
+    float wLocal = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        vec2 uv = baseUV + subOffsets[s];
+        vec3 hdr = texture(inUpscaledHdr, uv).rgb;
+        hdr = vec3(
+            isnan(hdr.r) || isinf(hdr.r) ? 0.0 : clamp(hdr.r, 0.0, 64.0),
+            isnan(hdr.g) || isinf(hdr.g) ? 0.0 : clamp(hdr.g, 0.0, 64.0),
+            isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 64.0)
+        );
+        float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+        float w = 1.0 - 0.35 * clamp(length(uv - 0.5) * 1.414, 0.0, 1.0);
+        logSum += log(max(lum, 0.002)) * w;
+        linSum += min(lum, 8.0) * w;
+        wLocal += w;
+    }
+
+    sLogLum[idx] = logSum * 0.25;
+    sLinLum[idx] = linSum * 0.25;
+    sWeight[idx] = wLocal * 0.25;
     barrier();
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -57,9 +72,14 @@ void main() {
         float targetExp = mix(0.95, desired, darkFactor);
 
         bool instant = (exposureOut.state.z < 0.5) || (params.exposureParams.y > 0.5);
-        float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.01, 1.0);
-        float prevExp = (exposureOut.state.z < 0.5) ? targetExp : clamp(exposureOut.state.x, 0.75, 2.35);
+        float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.005, 1.0);
+        float rawPrev = exposureOut.state.x;
+        bool prevValid = (exposureOut.state.z >= 0.5) && !isnan(rawPrev) && !isinf(rawPrev);
+        float prevExp = prevValid ? clamp(rawPrev, 0.75, 2.35) : targetExp;
         float newExp = mix(prevExp, targetExp, alpha);
+        if (isnan(newExp) || isinf(newExp)) {
+            newExp = targetExp;
+        }
 
         exposureOut.state = vec4(newExp, sceneLum, 1.0, maxExp);
     }

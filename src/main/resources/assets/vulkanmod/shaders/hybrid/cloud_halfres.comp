@@ -30,8 +30,8 @@ float sampleCloudDensity(vec3 worldPos, float bottomY, float topY, float timeSec
         return 0.0;
     }
 
-    vec3 wind = vec3(timeSec * 1.4, 0.0, timeSec * 0.55);
-    vec3 uvw = (worldPos + wind) * vec3(0.0013, 0.00275, 0.0013);
+    vec3 wind = vec3(timeSec * (1024.0 / 600.0), 0.0, timeSec * (1024.0 / 600.0));
+    vec3 uvw = (worldPos + wind) * vec3(0.0009765625, 0.00275, 0.0009765625);
     vec4 oct = texture(cloudNoise3D, uvw);
     float n = oct.r * 0.58 + oct.g * 0.28 + oct.b * 0.14;
 
@@ -64,8 +64,9 @@ void main() {
     float d11 = texelFetch(gDepth, clamp(fp + ivec2(1, 1), ivec2(0), renderSize - 1), 0).r;
 
     // Fast forest early-exit when all 4 covered G-Buffer pixels are opaque geometry
+    // Negative alpha sentinel distinguishes opaque pixels from clear sky (alpha = 1.0)
     if (max(max(d00, d10), max(d01, d11)) < 0.999999) {
-        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, -1.0));
         return;
     }
 
@@ -122,6 +123,8 @@ void main() {
 
     vec3 accumScatter = vec3(0.0);
     float transmittance = 1.0;
+    float tHitAccum = 0.0;
+    float tHitWeight = 0.0;
 
     for (int s = 0; s < 10; ++s) {
         float t = tEnter + (float(s) + ign) * stepLen;
@@ -143,6 +146,10 @@ void main() {
             float stepT = exp(-sigma);
             vec3 stepScat = inScatter * (1.0 - stepT);
 
+            float contrib = transmittance * (1.0 - stepT);
+            tHitAccum += t * contrib;
+            tHitWeight += contrib;
+
             accumScatter += transmittance * stepScat;
             transmittance *= stepT;
             if (transmittance < 0.02) {
@@ -155,16 +162,41 @@ void main() {
     // Horizon distance fade so clouds blend gently into distant sky
     float horizonFade = 1.0 - smoothstep(550.0, 1750.0, tEnter);
     vec4 currCloud = vec4(accumScatter * horizonFade, mix(1.0, transmittance, horizonFade));
+    float tHit = (tHitWeight > 1e-4) ? (tHitAccum / tHitWeight) : 500.0;
 
-    // Temporal reprojection of sky direction via PrevUnjitteredVP
+    // Temporal reprojection using weighted cloud hit distance + camera delta
     if (params.lightGridOriginCell.w != 0) {
-        vec4 prevClip = params.prevUnjitteredVP * vec4(rayDir * 500.0, 1.0);
+        vec4 prevClip = params.prevUnjitteredVP * vec4(rayDir * tHit + params.cameraDeltaAndNear.xyz, 1.0);
         if (prevClip.w > 0.001) {
             vec2 prevNdc = prevClip.xy / prevClip.w;
             vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-                vec4 prevCloud = texture(inCloudHistory, prevUV);
-                currCloud = mix(prevCloud, currCloud, 0.14);
+                vec2 fpPrev = prevUV * vec2(giSize) - 0.5;
+                ivec2 basePx = ivec2(floor(fpPrev));
+                vec4 h00 = texelFetch(inCloudHistory, clamp(basePx + ivec2(0, 0), ivec2(0), giSize - 1), 0);
+                vec4 h10 = texelFetch(inCloudHistory, clamp(basePx + ivec2(1, 0), ivec2(0), giSize - 1), 0);
+                vec4 h01 = texelFetch(inCloudHistory, clamp(basePx + ivec2(0, 1), ivec2(0), giSize - 1), 0);
+                vec4 h11 = texelFetch(inCloudHistory, clamp(basePx + ivec2(1, 1), ivec2(0), giSize - 1), 0);
+                // Reject history if any bilinear tap carries the opaque sentinel (alpha < 0)
+                if (min(min(h00.a, h10.a), min(h01.a, h11.a)) >= 0.0) {
+                    vec4 prevCloud = texture(inCloudHistory, prevUV);
+                    if (prevCloud.a >= 0.0) {
+                        vec4 nMin = currCloud;
+                        vec4 nMax = currCloud;
+                        ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(giSize))), ivec2(0), giSize - 1);
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                vec4 s = texelFetch(inCloudHistory, clamp(prevPx + ivec2(dx, dy), ivec2(0), giSize - 1), 0);
+                                if (s.a >= 0.0) {
+                                    nMin = min(nMin, s);
+                                    nMax = max(nMax, s);
+                                }
+                            }
+                        }
+                        prevCloud = clamp(prevCloud, nMin, nMax);
+                        currCloud = mix(prevCloud, currCloud, 0.14);
+                    }
+                }
             }
         }
     }

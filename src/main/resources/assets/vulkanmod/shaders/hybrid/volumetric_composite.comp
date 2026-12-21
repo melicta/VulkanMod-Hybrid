@@ -82,7 +82,30 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
 vec3 reconstructCamRelPos(vec2 uv, float depth) {
     vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     vec4 worldH = params.invCurrMVP * clip;
-    return worldH.xyz / worldH.w;
+    return abs(worldH.w) > 1e-6 ? (worldH.xyz / worldH.w) : vec3(0.0);
+}
+
+// Bilinear upsample of cloudHalf that ignores opaque-sentinel texels (alpha < 0).
+vec4 sampleCloudSafe(vec2 uv) {
+    vec2 giSize = vec2(params.renderAndGiSize.zw);
+    vec2 hp = uv * giSize - 0.5;
+    ivec2 base = ivec2(floor(hp));
+    vec2 f = hp - vec2(base);
+
+    vec4 accum = vec4(0.0);
+    float wSum = 0.0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(giSize) - 1);
+            vec4 s = texelFetch(cloudHalf, tap, 0);
+            if (s.a >= 0.0) {
+                float w = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+                accum += s * w;
+                wSum += w;
+            }
+        }
+    }
+    return (wSum > 1e-4) ? (accum / wSum) : vec4(0.0, 0.0, 0.0, 1.0);
 }
 
 vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
@@ -107,10 +130,16 @@ vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
     }
 
     // Preserve vanilla sky features (stars/sun/moon) above the horizon without painting a flat horizon band
+    // or doubling the procedural solar disc lobe.
     if (albedoSample.a > 0.001) {
         vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
         float skyVanillaMask = smoothstep(0.05, 0.22, rayDir.y);
-        procSky = mix(procSky, vanillaLin, 0.25 * skyVanillaMask);
+        float vanillaBlend = 0.25 * skyVanillaMask;
+        if (rawElev > 0.0) {
+            float sunMask = 1.0 - smoothstep(0.985, 0.996, dot(rayDir, sunDir));
+            vanillaBlend *= sunMask;
+        }
+        procSky = mix(procSky, vanillaLin, vanillaBlend);
     }
     return procSky;
 }
@@ -156,8 +185,10 @@ void main() {
             hdr += vec3(0.20, 0.70, 0.88) * upSun;
         } else {
             hdr = evalAtmosphericSky(rayDir, albedoSample);
-            vec4 cloud = texture(cloudHalf, uv);
-            hdr = hdr * cloud.a + cloud.rgb;
+            vec4 cloud = sampleCloudSafe(uv);
+            if (cloud.a >= 0.0) {
+                hdr = hdr * cloud.a + cloud.rgb;
+            }
         }
         fogSliceW = maxFroxelW;
     } else {
@@ -192,19 +223,24 @@ void main() {
 
     if (!isSky) {
         if (isUnderwater) {
-            if (worldDist > 36.0) {
+            float tailBlend = smoothstep(24.0, 48.0, worldDist);
+            if (tailBlend > 0.0) {
                 float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
                 vec3 abyss = vec3(0.015, 0.09, 0.18) * mix(0.25, 1.0, dayFactor);
-                float tailTrans = exp(-(worldDist - 36.0) * 0.035);
-                hdr = mix(abyss, hdr, tailTrans);
+                float tailTrans = exp(-max(worldDist - 24.0, 0.0) * 0.035);
+                hdr = mix(hdr, mix(abyss, hdr, tailTrans), tailBlend);
             }
-        } else if (worldDist > 210.0) {
-            // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
-            vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
-            vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
-            vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
-            float tailTrans = exp(-(worldDist - 210.0) * 0.0055 - extraDist * 0.0025);
-            hdr = mix(horizonHaze, hdr, tailTrans);
+        } else {
+            float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
+            float horizonStart = renderDistBlocks * 0.82;
+            if (worldDist > horizonStart) {
+                // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
+                vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
+                vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
+                vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
+                float tailTrans = exp(-(worldDist - horizonStart) * 0.0055 - extraDist * 0.0025);
+                hdr = mix(horizonHaze, hdr, tailTrans);
+            }
         }
     }
 
@@ -213,6 +249,12 @@ void main() {
     if (params.blockFogParams.y > 0.5) {
         hdr += sampleBlockFogUpsampled(px, worldDist, isSky);
     }
+
+    hdr = vec3(
+        (isnan(hdr.r) || isinf(hdr.r)) ? 0.0 : clamp(hdr.r, 0.0, 60000.0),
+        (isnan(hdr.g) || isinf(hdr.g)) ? 0.0 : clamp(hdr.g, 0.0, 60000.0),
+        (isnan(hdr.b) || isinf(hdr.b)) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
+    );
 
     imageStore(outHdrColor, px, vec4(hdr, 1.0));
 }

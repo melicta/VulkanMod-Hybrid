@@ -522,6 +522,8 @@ public class HybridWorldRenderer {
             );
         }
 
+        boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
+
         if (this.volumetricManager != null && this.directLightManager != null
                 && this.giManager != null && this.svgfDenoiserManager != null) {
             this.volumetricManager.render(
@@ -539,7 +541,8 @@ public class HybridWorldRenderer {
                     this.prevUnjitteredVP,
                     this.cameraDelta,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
-                    timeSec
+                    timeSec,
+                    cameraCut
             );
         }
 
@@ -559,6 +562,7 @@ public class HybridWorldRenderer {
                     currentFrame,
                     this.mrtGbuffer,
                     this.volumetricManager.getHdrColor(),
+                    this.volumetricManager.getFroxelAccum(),
                     this.shadowMap,
                     this.giManager,
                     this.lightGridManager,
@@ -571,7 +575,6 @@ public class HybridWorldRenderer {
 
         if (this.upscalerManager != null && this.volumetricManager != null) {
             float fovVerticalRad = 2.0f * (float) Math.atan(1.0 / Math.max(1e-4, Math.abs(this.currUnjitteredProj.m11())));
-            boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
             this.upscalerManager.upscale(
                     cmd,
                     currentFrame,
@@ -587,7 +590,6 @@ public class HybridWorldRenderer {
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
         this.tonemapHudActive = true;
         if (this.upscalerManager != null && this.volumetricManager != null) {
-            boolean cameraCut = (this.worldFrameCounter <= 2) || (this.cameraDelta.lengthSquared() > 64.0f);
             this.upscalerManager.tonemap(
                     cmd,
                     currentFrame,

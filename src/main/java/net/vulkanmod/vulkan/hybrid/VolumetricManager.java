@@ -121,6 +121,7 @@ public class VolumetricManager {
     private int lastCurrPing = 0;
     private int frameCounter = 0;
     private boolean hasHistory = false;
+    private boolean prevUnderwater = false;
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -314,16 +315,26 @@ public class VolumetricManager {
             Matrix4f prevUnjitteredVP,
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
-            float timeSec
+            float timeSec,
+            boolean cameraCut
     ) {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length) {
             return;
         }
 
+        boolean isUnderwater = false;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
+            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
+        }
+        if (cameraCut || isUnderwater != this.prevUnderwater) {
+            this.hasHistory = false;
+        }
+
         updateCameraCells(camX, camY, camZ);
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec);
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, isUnderwater);
 
         int prevPing = 1 - this.ping;
         VulkanImage inCloud = this.cloudHistory[prevPing];
@@ -432,6 +443,7 @@ public class VolumetricManager {
         this.lastCurrPing = this.ping;
         this.ping = prevPing;
         this.hasHistory = true;
+        this.prevUnderwater = isUnderwater;
         this.frameCounter++;
     }
 
@@ -444,7 +456,8 @@ public class VolumetricManager {
             Matrix4f prevUnjitteredVP,
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
-            float timeSec
+            float timeSec,
+            boolean isUnderwater
     ) {
         long ptr = paramsBuf.getDataPtr();
         FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
@@ -454,11 +467,10 @@ public class VolumetricManager {
 
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
-        boolean isUnderwater = false;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
-            isUnderwater = mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
-        }
+        float renderDistanceBlocks = (mc.options != null)
+                ? (mc.options.getEffectiveRenderDistance() * 16.0f)
+                : 256.0f;
 
         // offset 192: sunDirAndElev
         MemoryUtil.memPutFloat(ptr + 192L, sunDir.x);
@@ -544,10 +556,10 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 408L, this.camFracCellZ);
         MemoryUtil.memPutFloat(ptr + 412L, 0.0f);
 
-        // offset 416: blockFogParams (calibration, enabled)
+        // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks)
         MemoryUtil.memPutFloat(ptr + 416L, HybridConfig.BLOCK_FOG_CALIBRATION);
         MemoryUtil.memPutFloat(ptr + 420L, HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f);
-        MemoryUtil.memPutFloat(ptr + 424L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 424L, renderDistanceBlocks);
         MemoryUtil.memPutFloat(ptr + 428L, 0.0f);
     }
 

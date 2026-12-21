@@ -143,7 +143,10 @@ void main() {
     vec4 currVal = vec4(totalScatter, density);
 
     if (params.lightGridOriginCell.w != 0) {
-        vec3 prevCamRel = camRelPos + params.cameraDeltaAndNear.xyz;
+        // Reproject using unjittered slice center to avoid recursive Z-blur
+        float tCenter = (float(fCoord.z) + 0.5) / float(fSize.z);
+        float distCenter = nearD + (farD - nearD) * (tCenter * tCenter);
+        vec3 prevCamRel = rayDir * distCenter + params.cameraDeltaAndNear.xyz;
         float prevDist = length(prevCamRel);
         vec4 prevClip = params.prevUnjitteredVP * vec4(prevCamRel, 1.0);
         if (prevClip.w > 0.001 && prevDist >= nearD && prevDist <= farD) {
