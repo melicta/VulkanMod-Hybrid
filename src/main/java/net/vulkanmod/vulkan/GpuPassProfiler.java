@@ -184,6 +184,7 @@ public class GpuPassProfiler {
         Arrays.fill(this.writtenStartMask, 0);
         Arrays.fill(this.writtenEndMask, 0);
         Arrays.fill(this.frameReset, false);
+        this.lastWallNs = 0L;
     }
 
     public void onFrameFenceCompleted(int frameIndex) {
@@ -242,10 +243,10 @@ public class GpuPassProfiler {
 
             long maskedStart = startTs & this.timestampValidMask;
             long maskedEnd = endTs & this.timestampValidMask;
-            if (Long.compareUnsigned(maskedEnd, maskedStart) <= 0) {
+            long deltaTicks = (maskedEnd - maskedStart) & this.timestampValidMask;
+            if (deltaTicks == 0L) {
                 continue;
             }
-            long deltaTicks = maskedEnd - maskedStart;
             double deltaMs = deltaTicks * (double) this.timestampPeriod * 1e-6;
             if (!Double.isFinite(deltaMs) || deltaMs <= 0.0 || deltaMs > 10000.0) {
                 continue;
@@ -270,7 +271,11 @@ public class GpuPassProfiler {
             }
 
             if ((this.completedFrames % LOG_INTERVAL) == 0 && !this.cachedSummary.isEmpty()) {
-                Initializer.LOGGER.info("[GpuPassProfiler] (60f avg) {}", this.cachedSummary);
+                if (HybridConfig.BENCH_LOG_FRAMES) {
+                    Initializer.LOGGER.info("[GpuPassProfiler] (60f avg) {}", this.cachedSummary);
+                } else {
+                    Initializer.LOGGER.debug("[GpuPassProfiler] (60f avg) {}", this.cachedSummary);
+                }
             }
         }
     }

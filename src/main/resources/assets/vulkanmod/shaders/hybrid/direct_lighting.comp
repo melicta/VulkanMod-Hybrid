@@ -96,7 +96,8 @@ float nextRand(inout uint rng) {
 vec3 reconstructCamRelPos(vec2 uv, float depth) {
     vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     vec4 worldH = params.invCurrMVP * clip;
-    return worldH.xyz / worldH.w;
+    float invW = (abs(worldH.w) > 1e-6) ? (1.0 / worldH.w) : 0.0;
+    return worldH.xyz * invW;
 }
 
 float evalDirectionalEmitterWeight(vec3 lightPosGrid, vec3 lightToSurfDir) {
@@ -681,6 +682,17 @@ void main() {
         }
         sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
     }
+
+    blockIrradiance = vec3(
+        isnan(blockIrradiance.r) || isinf(blockIrradiance.r) ? 0.0 : clamp(blockIrradiance.r, 0.0, 65000.0),
+        isnan(blockIrradiance.g) || isinf(blockIrradiance.g) ? 0.0 : clamp(blockIrradiance.g, 0.0, 65000.0),
+        isnan(blockIrradiance.b) || isinf(blockIrradiance.b) ? 0.0 : clamp(blockIrradiance.b, 0.0, 65000.0)
+    );
+    sunIrradiance = vec3(
+        isnan(sunIrradiance.r) || isinf(sunIrradiance.r) ? 0.0 : clamp(sunIrradiance.r, 0.0, 65000.0),
+        isnan(sunIrradiance.g) || isinf(sunIrradiance.g) ? 0.0 : clamp(sunIrradiance.g, 0.0, 65000.0),
+        isnan(sunIrradiance.b) || isinf(sunIrradiance.b) ? 0.0 : clamp(sunIrradiance.b, 0.0, 65000.0)
+    );
 
     imageStore(outBlockIrradiance, px, vec4(blockIrradiance, blockVis));
     imageStore(outSunIrradiance, px, vec4(sunIrradiance, sunVis));

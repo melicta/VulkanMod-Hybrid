@@ -103,6 +103,7 @@ public class Renderer {
     private static int lastReset = -1;
     private VkCommandBuffer currentCmdBuffer;
     private boolean recordingCmds = false;
+    private boolean imageAcquireWaited = false;
     int recursion = 0;
 
     MainPass mainPass;
@@ -313,6 +314,7 @@ public class Renderer {
 
                 imageIndex = pImageIndex.get(0);
                 swapChain.setAcquired(true);
+                this.imageAcquireWaited = false;
             }
 
             this.beginMainRenderPass(stack);
@@ -397,13 +399,8 @@ public class Renderer {
 
             // Submitted commands waited before main command buffer
             int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-            int totalWaitSemaphores = waitSemaphoreCount;
-
-            // Swapchain has an acquired image,
-            // the corresponding acquire operation has to be waited before running this command buffer
-            if (swapChain.isAcquired()) {
-                totalWaitSemaphores += 1;
-            }
+            boolean waitAcquire = swapChain.isAcquired() && !this.imageAcquireWaited;
+            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0);
 
             LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
             IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
@@ -414,7 +411,7 @@ public class Renderer {
                 waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
             }
 
-            if (swapChain.isAcquired()) {
+            if (waitAcquire) {
                 waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
                 waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
             }
@@ -467,6 +464,7 @@ public class Renderer {
 
                 currentFrame = (currentFrame + 1) % framesNum;
                 swapChain.setAcquired(false);
+                this.imageAcquireWaited = false;
             }
         }
     }
@@ -504,18 +502,24 @@ public class Renderer {
             submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
 
             int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-            if (waitSemaphoreCount > 0) {
-                LongBuffer waitSemaphores = stack.mallocLong(waitSemaphoreCount);
-                IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
+            boolean waitAcquire = swapChain.isAcquired() && !this.imageAcquireWaited;
+            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0);
+            if (totalWaitSemaphores > 0) {
+                LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
+                IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
 
                 Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
                 for (int i = 0; i < waitSemaphoreCount; i++) {
                     waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
                 }
+                if (waitAcquire) {
+                    waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
+                    waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                }
                 waitSemaphores.position(0);
-                waitSemaphores.limit(waitSemaphoreCount);
+                waitSemaphores.limit(totalWaitSemaphores);
 
-                submitInfo.waitSemaphoreCount(waitSemaphoreCount);
+                submitInfo.waitSemaphoreCount(totalWaitSemaphores);
                 submitInfo.pWaitSemaphores(waitSemaphores);
                 submitInfo.pWaitDstStageMask(waitDstStageMask);
             }
@@ -523,6 +527,9 @@ public class Renderer {
             vkResetFences(device, inFlightFences.get(currentFrame));
             if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
+            }
+            if (waitAcquire) {
+                this.imageAcquireWaited = true;
             }
 
             Synchronization.INSTANCE.scheduleCbReset();
@@ -867,7 +874,7 @@ public class Renderer {
         }
 
         PipelineManager.destroyPipelines();
-        destroyRemainingPipelines();
+        Pipeline.destroyAllRemaining();
 
         if (usedPipelines != null) {
             for (Set<Pipeline> framePipelines : usedPipelines) {
@@ -882,26 +889,6 @@ public class Renderer {
         VulkanImage whiteTexture = VTextureSelector.getWhiteTexture();
         if (whiteTexture != null) {
             whiteTexture.free();
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private void destroyRemainingPipelines() {
-        try {
-            java.lang.reflect.Field field = Pipeline.class.getDeclaredField("PIPELINES");
-            field.setAccessible(true);
-            List<Pipeline> pipelines = (List<Pipeline>) field.get(null);
-            if (pipelines != null && !pipelines.isEmpty()) {
-                List<Pipeline> snapshot = new ArrayList<>(pipelines);
-                Initializer.LOGGER.warn("Cleaning up {} remaining leaked pipeline(s) during shutdown", snapshot.size());
-                for (Pipeline pipeline : snapshot) {
-                    if (pipeline != null) {
-                        pipeline.cleanUp();
-                    }
-                }
-            }
-        } catch (ReflectiveOperationException e) {
-            Initializer.LOGGER.error("Failed to flush remaining Pipeline.PIPELINES during shutdown", e);
         }
     }
 

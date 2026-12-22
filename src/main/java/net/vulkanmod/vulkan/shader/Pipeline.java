@@ -167,6 +167,18 @@ public abstract class Pipeline {
         });
     }
 
+    public static void destroyAllRemaining() {
+        if (!PIPELINES.isEmpty()) {
+            List<Pipeline> snapshot = new ArrayList<>(PIPELINES);
+            Initializer.LOGGER.warn("Cleaning up {} remaining leaked pipeline(s) during shutdown", snapshot.size());
+            for (Pipeline pipeline : snapshot) {
+                if (pipeline != null) {
+                    pipeline.cleanUp();
+                }
+            }
+        }
+    }
+
     public final String name;
 
     protected long descriptorSetLayout;

@@ -101,6 +101,7 @@ public class MemoryManager {
             this.freeBuffers(frame);
             this.freeImages(frame);
             this.doFrameOps(frame);
+            this.freeSegments(frame);
         }
 
 //        buffers.values().forEach(buffer -> freeBuffer(buffer.getId(), buffer.getAllocation()));
@@ -236,7 +237,14 @@ public class MemoryManager {
         }
         vmaDestroyBuffer(ALLOCATOR, buffer, allocation);
 
-        buffers.remove(buffer);
+        Buffer removed = buffers.remove(buffer);
+        if (removed != null) {
+            if (removed.type.getType() == MemoryType.Type.DEVICE_LOCAL) {
+                deviceMemory -= removed.getBufferSize();
+            } else {
+                nativeMemory -= removed.getBufferSize();
+            }
+        }
     }
 
     private static synchronized void freeBuffer(Buffer.BufferInfo bufferInfo) {

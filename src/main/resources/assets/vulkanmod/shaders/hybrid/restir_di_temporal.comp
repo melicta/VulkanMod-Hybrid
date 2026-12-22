@@ -97,7 +97,8 @@ float nextRand(inout uint rng) {
 vec3 reconstructCamRelPos(vec2 uv, float depth) {
     vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     vec4 worldH = params.invCurrMVP * clip;
-    return worldH.xyz / worldH.w;
+    float invW = (abs(worldH.w) > 1e-6) ? (1.0 / worldH.w) : 0.0;
+    return worldH.xyz * invW;
 }
 
 float evalDirectionalEmitterWeight(vec3 lightPosGrid, vec3 lightToSurfDir) {

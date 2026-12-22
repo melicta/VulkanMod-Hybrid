@@ -547,10 +547,10 @@ public abstract class Options {
                                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFog.tooltip"))
                                 .setImpact(PerformanceImpact.MEDIUM),
                         new RangeOption(Component.translatable("vulkanmod.options.hybrid.blockFogCalibration"),
-                                0, 200, 5,
+                                0, 400, 5,
                                 v -> Component.literal(String.valueOf(v)),
                                 v -> HybridConfig.setBlockFogCalibration((float) v),
-                                () -> Math.clamp(Math.round(HybridConfig.BLOCK_FOG_CALIBRATION), 0, 200))
+                                () -> Math.clamp(Math.round(HybridConfig.BLOCK_FOG_CALIBRATION), 0, 400))
                                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFogCalibration.tooltip"))
                                 .setImpact(PerformanceImpact.LOW),
                         new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.debugView"),

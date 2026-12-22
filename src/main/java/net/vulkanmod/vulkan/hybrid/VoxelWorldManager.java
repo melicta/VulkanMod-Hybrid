@@ -17,6 +17,8 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 
 import java.util.Arrays;
@@ -353,9 +355,15 @@ public class VoxelWorldManager {
 
     private void clearInitialVolumes(VkCommandBuffer cmd) {
         try (MemoryStack stack = stackPush()) {
-            transitionForTransferDst(cmd, stack, this.voxelOccupancy);
-            transitionForTransferDst(cmd, stack, this.voxelAlbedoEmit);
-            transitionForTransferDst(cmd, stack, this.voxelSupermask);
+            VkImageMemoryBarrier2.Buffer preBarriers = VkImageMemoryBarrier2.calloc(3, stack);
+            fillTransferDstBarrier(preBarriers.get(0), this.voxelOccupancy);
+            fillTransferDstBarrier(preBarriers.get(1), this.voxelAlbedoEmit);
+            fillTransferDstBarrier(preBarriers.get(2), this.voxelSupermask);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+            depInfo.sType$Default();
+            depInfo.pImageMemoryBarriers(preBarriers);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
 
             VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
             range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
@@ -373,36 +381,60 @@ public class VoxelWorldManager {
             clearFloat.float32().put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
             vkCmdClearColorImage(cmd, this.voxelAlbedoEmit.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearFloat, range);
 
-            transitionTransferDstToShaderRead(cmd, stack, this.voxelOccupancy);
-            transitionTransferDstToShaderRead(cmd, stack, this.voxelAlbedoEmit);
-            transitionTransferDstToShaderRead(cmd, stack, this.voxelSupermask);
+            VkImageMemoryBarrier2.Buffer postBarriers = VkImageMemoryBarrier2.calloc(3, stack);
+            fillTransferDstToShaderReadBarrier(postBarriers.get(0), this.voxelOccupancy);
+            fillTransferDstToShaderReadBarrier(postBarriers.get(1), this.voxelAlbedoEmit);
+            fillTransferDstToShaderReadBarrier(postBarriers.get(2), this.voxelSupermask);
+
+            depInfo.pImageMemoryBarriers(postBarriers);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
+
             this.initializedLayouts = true;
             this.pendingVolumeClear = false;
         }
     }
 
-    private static void transitionForTransferDst(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
+    private static void fillTransferDstBarrier(VkImageMemoryBarrier2 barrier, VulkanImage image) {
         int oldLayout = image.getCurrentLayout();
         long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
                 : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
         long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        image.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                oldLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        );
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR);
+        barrier.dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(image.getId());
+        barrier.subresourceRange().aspectMask(image.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+        image.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
 
-    private static void transitionTransferDstToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image) {
-        image.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
+    private static void fillTransferDstToShaderReadBarrier(VkImageMemoryBarrier2 barrier, VulkanImage image) {
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR);
+        barrier.srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+        barrier.dstStageMask(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+        barrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
+        barrier.oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        barrier.newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(image.getId());
+        barrier.subresourceRange().aspectMask(image.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+        image.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     private static void writeBatchHeader(long headerPtr, int index, int sx, int sy, int sz, int payloadOffset) {

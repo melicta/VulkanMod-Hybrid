@@ -345,7 +345,7 @@ public class BlockFogManager {
                 || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
             return;
         }
-        VulkanImage volImg = (this.volume != null) ? this.volume : fallbackVolume3D;
+        VulkanImage volImg = (isVolumeActive() && this.volume != null) ? this.volume : fallbackVolume3D;
         if (volImg == null) {
             return;
         }

@@ -42,9 +42,10 @@ public class Config {
     public String hybridDebugView = "LIT";
 
     public void write() {
-        if (!Files.exists(CONFIG_PATH.getParent())) {
+        Path parent = CONFIG_PATH.getParent();
+        if (parent != null && !Files.exists(parent)) {
             try {
-                Files.createDirectories(CONFIG_PATH);
+                Files.createDirectories(parent);
             } catch (IOException e) {
                 e.printStackTrace();
             }
@@ -73,6 +74,9 @@ public class Config {
                 config = GSON.fromJson(fileReader, Config.class);
             } catch (IOException exception) {
                 throw new RuntimeException(exception.getMessage());
+            }
+            if (config == null) {
+                config = new Config();
             }
         }
         else {

@@ -18,6 +18,7 @@ import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
@@ -146,6 +147,7 @@ public class HybridWorldRenderer {
     private boolean hasPrevForward = false;
     private CameraType prevCameraType = null;
     private boolean pendingLevelReset = true;
+    private volatile boolean pendingRenderScaleResize = false;
     private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
@@ -387,7 +389,14 @@ public class HybridWorldRenderer {
         this.hasSmoothEyeSkyLight = false;
     }
 
+    public void scheduleRenderScaleResize() {
+        this.pendingRenderScaleResize = true;
+    }
+
     public void recreateForFrames(int newFramesNum) {
+        if (this.shadowMap != null) {
+            this.shadowMap.recreateForFrames(newFramesNum);
+        }
         if (this.voxelWorldManager != null) {
             this.voxelWorldManager.recreateForFrames(newFramesNum);
         }
@@ -545,15 +554,24 @@ public class HybridWorldRenderer {
         }
         SwapChain swapChain = renderer.getSwapChain();
         if (swapChain == null || !swapChain.hasImages()
-                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0
-                || this.renderWidth <= 0 || this.renderHeight <= 0
-                || this.displayWidth <= 0 || this.displayHeight <= 0) {
+                || swapChain.getWidth() <= 0 || swapChain.getHeight() <= 0) {
             return;
         }
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         int frameIndex = Renderer.getCurrentFrame();
 
         renderer.endRenderPass(cmd);
+
+        if (this.pendingRenderScaleResize) {
+            this.pendingRenderScaleResize = false;
+            Vulkan.waitIdle();
+            onResize(swapChain.getWidth(), swapChain.getHeight());
+        }
+
+        if (this.renderWidth <= 0 || this.renderHeight <= 0
+                || this.displayWidth <= 0 || this.displayHeight <= 0) {
+            return;
+        }
 
         if (this.voxelWorldManager != null) {
             this.voxelWorldManager.update(cmd, frameIndex, level, camX, camY, camZ);
@@ -790,6 +808,7 @@ public class HybridWorldRenderer {
         float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
         float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
 
+        boolean pipelineReady = false;
         if (this.directLightManager != null && this.giManager != null && this.volumetricManager != null) {
             // 1. Prepare params & rare/one-time clears upfront (cloudNoiseInit + blockFog clear)
             boolean directReady = this.directLightManager.prepareParams(
@@ -828,6 +847,7 @@ public class HybridWorldRenderer {
             );
 
             if (directReady && giReady && volReady) {
+                pipelineReady = true;
                 BlockFogManager blockFog = this.volumetricManager.getBlockFog();
                 boolean bfActive = blockFog != null && blockFog.isVolumeActive();
                 boolean bfMarchActive = bfActive
@@ -971,7 +991,7 @@ public class HybridWorldRenderer {
                     .put(3, this.shadowMap.getRawSunElevation());
         }
 
-        if (this.translucentPassManager != null && this.volumetricManager != null) {
+        if (pipelineReady && this.translucentPassManager != null && this.volumetricManager != null) {
             this.translucentPassManager.render(
                     cmd,
                     currentFrame,
@@ -997,7 +1017,7 @@ public class HybridWorldRenderer {
             );
         }
 
-        if (this.upscalerManager != null && this.volumetricManager != null) {
+        if (pipelineReady && this.upscalerManager != null && this.volumetricManager != null) {
             float fovVerticalRad = 2.0f * (float) Math.atan(1.0 / Math.max(1e-4, Math.abs(this.currUnjitteredProj.m11())));
             this.upscalerManager.upscale(
                     cmd,
@@ -1013,24 +1033,28 @@ public class HybridWorldRenderer {
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
         this.tonemapHudActive = true;
-        if (this.upscalerManager != null && this.volumetricManager != null) {
+        if (pipelineReady && this.upscalerManager != null && this.volumetricManager != null) {
             this.upscalerManager.tonemap(
                     cmd,
                     currentFrame,
                     this.volumetricManager.getHdrColor(),
-                    this.shadowMap.getRawSunElevation(),
+                    this.shadowMap != null ? this.shadowMap.getRawSunElevation() : 0.0f,
                     cameraCut
             );
         }
 
+        ensureCompositePipelinesMatchFormat();
+
         // Switch back to native SwapChain for final full-res composite / debug view and vanilla HUD/GUI.
         renderer.getMainPass().rebindMainTarget();
 
-        Renderer.pushDebugSection("Hybrid_DebugComposite");
+        if (pipelineReady) {
+            Renderer.pushDebugSection("Hybrid_DebugComposite");
 
-        drawDebugComposite(renderer, cmd);
+            drawDebugComposite(renderer, cmd);
 
-        Renderer.popDebugSection();
+            Renderer.popDebugSection();
+        }
 
         this.prevUnjitteredVP.set(this.currUnjitteredVP);
         this.prevJitterX = this.currJitterX;
@@ -1048,7 +1072,6 @@ public class HybridWorldRenderer {
     }
 
     private void drawDebugComposite(Renderer renderer, VkCommandBuffer cmd) {
-        ensureCompositePipelinesMatchFormat();
         boolean useDirectTonemap = (HybridConfig.DEBUG_VIEW == HybridConfig.DebugView.LIT
                 && this.tonemapPresentPipeline != null
                 && this.upscalerManager != null);

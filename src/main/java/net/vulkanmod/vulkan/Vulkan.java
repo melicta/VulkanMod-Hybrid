@@ -74,8 +74,6 @@ public class Vulkan {
     private static long surface;
 
     private static long commandPool;
-    private static VkCommandBuffer immediateCmdBuffer;
-    private static long immediateFence;
 
     private static long allocator;
 
@@ -131,7 +129,6 @@ public class Vulkan {
         Pipeline.destroyPipelineCache();
 
         vkDestroyCommandPool(DeviceManager.vkDevice, commandPool, null);
-        vkDestroyFence(DeviceManager.vkDevice, immediateFence, null);
 
         freeStagingBuffers();
 

@@ -68,6 +68,11 @@ public final class HybridBenchmarkHelper {
 
     public static void reset() {
         sceneScheduled.set(false);
+        crossDimTeleportIssued.set(false);
+        crossDimActive = false;
+        deathKillIssued.set(false);
+        deathRespawnIssued.set(false);
+        deathRespawnTick = 0;
         sceneBuilt = false;
         statsReset = false;
         restoreOptionsIfSaved();

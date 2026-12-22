@@ -3,8 +3,6 @@ package net.vulkanmod.vulkan.hybrid;
 import java.util.Locale;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.config.Config;
-import net.vulkanmod.vulkan.Renderer;
-import net.vulkanmod.vulkan.framebuffer.SwapChain;
 
 /**
  * Runtime configuration for the hybrid G-Buffer / path-tracer pipeline.
@@ -246,16 +244,8 @@ public final class HybridConfig {
 			Initializer.CONFIG.hybridRenderScale = clamped;
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
-		Renderer renderer = Renderer.getInstance();
-		if (hwr != null && renderer != null) {
-			SwapChain swapChain = renderer.getSwapChain();
-			if (swapChain != null) {
-				int swapW = swapChain.getWidth();
-				int swapH = swapChain.getHeight();
-				if (swapW > 0 && swapH > 0) {
-					hwr.onResize(swapW, swapH);
-				}
-			}
+		if (hwr != null) {
+			hwr.scheduleRenderScaleResize();
 		}
 	}
 

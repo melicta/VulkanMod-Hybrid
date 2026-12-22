@@ -89,6 +89,11 @@ public class StagingBuffers {
         while (!availableBuffers.isEmpty()) {
             availableBuffers.pop().scheduleFree();
         }
+
+        if (this.currentBuffer != null) {
+            this.currentBuffer.scheduleFree();
+            this.currentBuffer = null;
+        }
     }
 
 

@@ -101,6 +101,7 @@ public class UpscalerManager {
     private int activeMode = NativeUpscaler.MODE_NONE;
     private String activeInfo = "BilinearFallback";
     private boolean forceReset = true;
+    private boolean pendingExposureReset = true;
     private long lastFrameNs = 0L;
     private float lastFrameTimeSec = 1.0f / 60.0f;
 
@@ -187,15 +188,17 @@ public class UpscalerManager {
         for (int i = 0; i < framesNum; i++) {
             this.paramsBuffers[i] = new StorageBuffer("Hybrid UpscalerParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
         }
-        this.exposureStateBuffer = new StorageBuffer("Hybrid ExposureState", 16, MemoryTypes.HOST_MEM);
-        resetExposureState();
+        if (this.exposureStateBuffer == null) {
+            this.exposureStateBuffer = new StorageBuffer("Hybrid ExposureState", 16, MemoryTypes.HOST_MEM);
+            resetExposureState();
+        }
     }
 
     public void requestReset(boolean resetExposure) {
         this.forceReset = true;
         if (resetExposure) {
+            this.pendingExposureReset = true;
             this.lastFrameNs = 0L;
-            resetExposureState();
         }
     }
 
@@ -389,7 +392,14 @@ public class UpscalerManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        freeParamsBuffers();
+        if (this.paramsBuffers != null) {
+            for (StorageBuffer buf : this.paramsBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.paramsBuffers = null;
+        }
         allocateParamsBuffers(newFramesNum);
     }
 
@@ -788,11 +798,17 @@ public class UpscalerManager {
 
     private void writeTonemapParams(StorageBuffer paramsBuf, float sunElevation, boolean cameraCut) {
         long ptr = paramsBuf.getDataPtr();
+        MemoryUtil.memPutInt(ptr, this.displayWidth);
+        MemoryUtil.memPutInt(ptr + 4L, this.displayHeight);
+        MemoryUtil.memPutInt(ptr + 8L, this.renderWidth);
+        MemoryUtil.memPutInt(ptr + 12L, this.renderHeight);
+        boolean instantReset = cameraCut || this.pendingExposureReset;
+        this.pendingExposureReset = false;
         float emaAlpha = Math.clamp((float) (1.0 - Math.exp(-this.lastFrameTimeSec / 0.40)), 0.005f, 0.35f);
         var swapChain = Renderer.getInstance().getSwapChain();
         int isSrgb = (swapChain != null && swapChain.isSrgbFormat()) ? 1 : 0;
         MemoryUtil.memPutFloat(ptr + 16L, sunElevation);
-        MemoryUtil.memPutFloat(ptr + 20L, cameraCut ? 1.0f : 0.0f);
+        MemoryUtil.memPutFloat(ptr + 20L, instantReset ? 1.0f : 0.0f);
         MemoryUtil.memPutFloat(ptr + 24L, EXPOSURE_SCALE);
         MemoryUtil.memPutFloat(ptr + 28L, emaAlpha);
         Minecraft mc = Minecraft.getInstance();

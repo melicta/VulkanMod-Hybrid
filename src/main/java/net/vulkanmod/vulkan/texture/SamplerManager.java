@@ -133,6 +133,7 @@ public abstract class SamplerManager {
         for (long id : SAMPLERS.values()) {
             vkDestroySampler(DeviceManager.vkDevice, id, null);
         }
+        SAMPLERS.clear();
     }
 
     static int getEncodedState(int addressModeU, int addressModeV,

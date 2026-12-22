@@ -415,31 +415,55 @@ public class ShadowMap {
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
         Renderer.pushDebugSection("Hybrid_ShadowMap");
+        try {
+            // Cascade 1 (Far, amortized 2048^2, up to +-256m)
+            if (refreshFar) {
+                Minecraft mc = Minecraft.getInstance();
+                float renderDistBlocks = (mc != null && mc.options != null)
+                        ? mc.options.getEffectiveRenderDistance() * 16.0f
+                        : FAR_DISTANCE;
+                float farDist = Math.clamp(renderDistBlocks, 96.0f, FAR_DISTANCE);
+                buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, farDist, FAR_RESOLUTION, FAR_Z_NEAR, FAR_Z_FAR,
+                        this.farShadowView, this.farShadowProj, this.farShadowVP);
+                this.farCamX = camX;
+                this.farCamY = camY;
+                this.farCamZ = camZ;
+                this.farCamOffset.zero();
+                this.farInitialized = true;
+                this.farActive = true;
 
-        // Cascade 1 (Far, amortized 2048^2, up to +-256m)
-        if (refreshFar) {
-            Minecraft mc = Minecraft.getInstance();
-            float renderDistBlocks = (mc != null && mc.options != null)
-                    ? mc.options.getEffectiveRenderDistance() * 16.0f
-                    : FAR_DISTANCE;
-            float farDist = Math.clamp(renderDistBlocks, 96.0f, FAR_DISTANCE);
-            buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, farDist, FAR_RESOLUTION, FAR_Z_NEAR, FAR_Z_FAR,
-                    this.farShadowView, this.farShadowProj, this.farShadowVP);
-            this.farCamX = camX;
-            this.farCamY = camY;
-            this.farCamZ = camZ;
-            this.farCamOffset.zero();
-            this.farInitialized = true;
-            this.farActive = true;
+                gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
+                        farDist, FAR_Z_NEAR, FAR_Z_FAR, this.farShadowView, this.farShadowVP, false);
+                this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
+                try (MemoryStack stack = stackPush()) {
+                    boolean prevDyn = renderer.isDynamicRenderingActive();
+                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                    try {
+                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex));
+                    } finally {
+                        try {
+                            vkCmdEndRenderingKHR(cmd);
+                        } finally {
+                            renderer.setDynamicRenderingActive(prevDyn);
+                        }
+                    }
+                    transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
+                }
+                clearAreaQueues();
+                this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+            }
 
+            // Cascade 0 (Near, every frame, 4096^2, +-64m)
             gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                    farDist, FAR_Z_NEAR, FAR_Z_FAR, this.farShadowView, this.farShadowVP, false);
-            this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
+                    DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, true);
+            int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+
             try (MemoryStack stack = stackPush()) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
                 try {
-                    drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex));
+                    drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
+                    drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
                 } finally {
                     try {
                         vkCmdEndRenderingKHR(cmd);
@@ -447,61 +471,37 @@ public class ShadowMap {
                         renderer.setDynamicRenderingActive(prevDyn);
                     }
                 }
-                transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
+                transitionDepthToShaderRead(cmd, stack, this.depthImage);
+
+                boolean needColoredClear = this.hasColoredGlassInRange
+                        || this.prevHasColoredGlass
+                        || !this.coloredClearedOnce
+                        || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+                if (needColoredClear) {
+                    prevDyn = renderer.isDynamicRenderingActive();
+                    beginColoredDynamicRendering(cmd, stack);
+                    try {
+                        if (this.hasColoredGlassInRange) {
+                            drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
+                        }
+                    } finally {
+                        try {
+                            vkCmdEndRenderingKHR(cmd);
+                        } finally {
+                            renderer.setDynamicRenderingActive(prevDyn);
+                        }
+                    }
+                    transitionColoredToShaderRead(cmd, stack);
+                    this.coloredClearedOnce = true;
+                }
+                this.prevHasColoredGlass = this.hasColoredGlassInRange;
             }
+        } finally {
+            Renderer.popDebugSection();
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
+            renderer.setActiveTargetSignature(0);
             clearAreaQueues();
-            this.shadowVP.getToAddress(shadowVPBuffer.ptr);
         }
-
-        // Cascade 0 (Near, every frame, 4096^2, +-64m)
-        gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, true);
-        int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
-
-        try (MemoryStack stack = stackPush()) {
-            boolean prevDyn = renderer.isDynamicRenderingActive();
-            beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
-            try {
-                drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
-                drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
-            } finally {
-                try {
-                    vkCmdEndRenderingKHR(cmd);
-                } finally {
-                    renderer.setDynamicRenderingActive(prevDyn);
-                }
-            }
-            transitionDepthToShaderRead(cmd, stack, this.depthImage);
-
-            boolean needColoredClear = this.hasColoredGlassInRange
-                    || this.prevHasColoredGlass
-                    || !this.coloredClearedOnce
-                    || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
-            if (needColoredClear) {
-                prevDyn = renderer.isDynamicRenderingActive();
-                beginColoredDynamicRendering(cmd, stack);
-                try {
-                    if (this.hasColoredGlassInRange) {
-                        drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
-                    }
-                } finally {
-                    try {
-                        vkCmdEndRenderingKHR(cmd);
-                    } finally {
-                        renderer.setDynamicRenderingActive(prevDyn);
-                    }
-                }
-                transitionColoredToShaderRead(cmd, stack);
-                this.coloredClearedOnce = true;
-            }
-            this.prevHasColoredGlass = this.hasColoredGlassInRange;
-        }
-
-        Renderer.popDebugSection();
-        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
-
-        renderer.setActiveTargetSignature(0);
-        clearAreaQueues();
     }
 
     public void resetTracking() {
@@ -1544,6 +1544,33 @@ public class ShadowMap {
             }
         }
         return this.farIndirectBuffers[frameIndex];
+    }
+
+    public void recreateForFrames(int newFramesNum) {
+        if (this.farIndirectBuffers != null) {
+            for (IndirectBuffer buf : this.farIndirectBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.farIndirectBuffers = null;
+        }
+        if (this.indirectBuffers != null) {
+            for (IndirectBuffer buf : this.indirectBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.indirectBuffers = null;
+        }
+        if (this.proxyBuffers != null) {
+            for (StorageBuffer buf : this.proxyBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.proxyBuffers = null;
+        }
     }
 
     public void cleanUp() {

@@ -37,7 +37,7 @@ public class DescriptorSets {
     private final long[] boundSSBOs;
     private final long[] boundSSBOOffsets;
     private final long[] boundSSBORanges;
-    private final IntBuffer dynamicOffsets;
+    private IntBuffer dynamicOffsets;
 
     DescriptorSets(Pipeline pipeline) {
         this.pipeline = pipeline;
@@ -380,10 +380,16 @@ public class DescriptorSets {
     }
 
     public void cleanUp() {
-        vkResetDescriptorPool(DEVICE, descriptorPool, 0);
-        vkDestroyDescriptorPool(DEVICE, descriptorPool, null);
+        if (this.descriptorPool != VK_NULL_HANDLE) {
+            vkResetDescriptorPool(DEVICE, this.descriptorPool, 0);
+            vkDestroyDescriptorPool(DEVICE, this.descriptorPool, null);
+            this.descriptorPool = VK_NULL_HANDLE;
+        }
 
-        MemoryUtil.memFree(this.dynamicOffsets);
+        if (this.dynamicOffsets != null) {
+            MemoryUtil.memFree(this.dynamicOffsets);
+            this.dynamicOffsets = null;
+        }
     }
 
 }
