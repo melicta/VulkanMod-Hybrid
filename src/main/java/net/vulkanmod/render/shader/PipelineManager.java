@@ -8,6 +8,7 @@ import net.vulkanmod.render.chunk.build.thread.ThreadBuilderPack;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.shader.*;
@@ -26,7 +27,7 @@ public abstract class PipelineManager {
     private static Function<TerrainRenderType, GraphicsPipeline> shaderGetter;
 
     public static void init() {
-        VertexFormat format = HybridConfig.ENABLED
+        VertexFormat format = DeviceManager.hybridSupported
                 ? CustomVertexFormat.COMPRESSED_TERRAIN_HYBRID
                 : CustomVertexFormat.COMPRESSED_TERRAIN;
         setTerrainVertexFormat(format);
@@ -37,7 +38,8 @@ public abstract class PipelineManager {
 
     public static void setDefaultTerrainShaderGetter() {
         setShaderGetter(renderType -> {
-            if (HybridConfig.ENABLED && Renderer.getInstance().isMrtBound()) {
+            if (HybridConfig.ENABLED && Renderer.getInstance().isMrtBound()
+                    && terrainGbufferPipeline != null && terrainGbufferSolidPipeline != null) {
                 return (renderType == TerrainRenderType.SOLID)
                         ? terrainGbufferSolidPipeline
                         : terrainGbufferPipeline;
@@ -46,16 +48,27 @@ public abstract class PipelineManager {
         });
     }
 
+    public static void ensureHybridPipelines() {
+        if (!DeviceManager.hybridSupported) {
+            return;
+        }
+        if (terrainGbufferPipeline == null) {
+            terrainGbufferPipeline = createHybridPipeline(
+                    "terrain_gbuffer", "hybrid", PipelineConfigs.TERRAIN_GBUFFER, terrainVertexFormat,
+                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
+        }
+        if (terrainGbufferSolidPipeline == null) {
+            terrainGbufferSolidPipeline = createHybridPipeline(
+                    "terrain_gbuffer_solid", "hybrid", PipelineConfigs.TERRAIN_GBUFFER_SOLID, terrainVertexFormat,
+                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
+        }
+    }
+
     private static void createBasicPipelines() {
         terrainShader = createPipeline("terrain", "basic", PipelineConfigs.TERRAIN, terrainVertexFormat);
         terrainShaderEarlyZ = createPipeline("terrain_earlyZ", "basic", terrainVertexFormat);
         if (HybridConfig.ENABLED) {
-            terrainGbufferPipeline = createHybridPipeline(
-                    "terrain_gbuffer", "hybrid", PipelineConfigs.TERRAIN_GBUFFER, terrainVertexFormat,
-                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
-            terrainGbufferSolidPipeline = createHybridPipeline(
-                    "terrain_gbuffer_solid", "hybrid", PipelineConfigs.TERRAIN_GBUFFER_SOLID, terrainVertexFormat,
-                    MrtGbuffer.getDefaultColorFormats(), MrtGbuffer.DEPTH_FORMAT);
+            ensureHybridPipelines();
         }
         fastBlitPipeline = createPipeline("blit", "basic/blit", CustomVertexFormat.NONE);
         cloudsPipeline = createPipeline("clouds", "basic/clouds", DefaultVertexFormat.POSITION_COLOR);

@@ -30,10 +30,12 @@ public class Config {
     public boolean backFaceCulling = true;
     public boolean textureAnimations = true;
 
-    public boolean hybridEnabled = false;
+    public boolean hybridEnabled = true;
     public float hybridRenderScale = 0.5f;
     public String hybridUpscaler = "fsr3";
     public String hybridDlssPreset = "auto";
+    public String hybridDlssPluginPath = "";
+    public String hybridDlssLibDir = "";
     public float hybridSharpness = 0.2f;
     public boolean hybridJitter = true;
     public int hybridShadowResolution = 4096;

@@ -3,6 +3,8 @@ package net.vulkanmod.vulkan.hybrid;
 import java.util.Locale;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.config.Config;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.device.DeviceManager;
 
 /**
  * Runtime configuration for the hybrid G-Buffer / path-tracer pipeline.
@@ -61,9 +63,9 @@ public final class HybridConfig {
 
 	private static final Config STARTUP_CONFIG = Initializer.CONFIG;
 
-	public static final boolean ENABLED = parseBooleanProperty(
+	public static volatile boolean ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid",
-		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridEnabled
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridEnabled
 	);
 	public static float RENDER_SCALE = parseScale(
 		"vulkanmod.hybrid.scale",
@@ -88,16 +90,18 @@ public final class HybridConfig {
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDlssPreset : "auto",
 		"auto"
 	);
-	public static final String DLSS_LIB_DIR = System.getProperty(
+	public static final String DLSS_LIB_DIR = resolveString(
 		"vulkanmod.hybrid.dlssLibDir",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDlssLibDir : "",
 		""
 	);
 	public static final boolean NGX_DEBUG_LOGGING = parseBooleanProperty(
 		"vulkanmod.hybrid.ngxDebugLogging",
 		false
 	);
-	public static final String DLSS_PLUGIN_PATH = System.getProperty(
+	public static final String DLSS_PLUGIN_PATH = resolveString(
 		"vulkanmod.hybrid.dlssPluginPath",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDlssPluginPath : "",
 		""
 	);
 	public static final String NATIVE_LIB_PATH = System.getProperty(
@@ -235,6 +239,19 @@ public final class HybridConfig {
 	public static final int MAX_EMISSIVE_LIGHTS = 4096;
 
 	private HybridConfig() {}
+
+	public static void setEnabled(boolean enabled) {
+		Renderer renderer = Renderer.getInstance();
+		boolean effective = renderer != null ? (enabled && DeviceManager.hybridSupported) : enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridEnabled = effective;
+		}
+		if (renderer != null) {
+			renderer.scheduleHybridToggle(effective);
+		} else {
+			ENABLED = effective;
+		}
+	}
 
 	public static void setRenderScale(float scale) {
 		float clamped = Float.isFinite(scale)

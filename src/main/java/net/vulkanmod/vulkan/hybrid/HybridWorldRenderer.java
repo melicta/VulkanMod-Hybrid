@@ -383,6 +383,12 @@ public class HybridWorldRenderer {
         this.renderWidth = newWidth;
         this.renderHeight = newHeight;
         updateRenderSizeUniform();
+        float invW = 1.0f / Math.max(1, this.renderWidth);
+        float invH = 1.0f / Math.max(1, this.renderHeight);
+        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.renderWidth);
+        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.renderHeight);
+        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, this.currJitterX * invW);
+        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, this.currJitterY * invH);
 
         if (this.mrtGbuffer != null) {
             this.mrtGbuffer.resize(this.renderWidth, this.renderHeight);

@@ -108,7 +108,9 @@ public class Renderer {
 
     MainPass mainPass;
     private final GpuPassProfiler gpuPassProfiler = new GpuPassProfiler();
-    private final HybridWorldRenderer hybridWorldRenderer = HybridConfig.ENABLED ? new HybridWorldRenderer() : null;
+    private HybridWorldRenderer hybridWorldRenderer;
+    private volatile boolean pendingHybridToggle = false;
+    private volatile boolean pendingHybridEnabled = false;
 
     private int activeTargetSignature = 0;
     private MrtGbuffer activeMrtGbuffer;
@@ -150,12 +152,13 @@ public class Renderer {
         drawer.createResources(framesNum);
 
         Uniforms.setupDefaultUniforms();
-        if (HybridConfig.ENABLED) {
+        if (DeviceManager.hybridSupported) {
             HybridWorldRenderer.registerUniforms();
         }
         PipelineManager.init();
-        if (hybridWorldRenderer != null) {
-            hybridWorldRenderer.init();
+        if (HybridConfig.ENABLED && DeviceManager.hybridSupported) {
+            this.hybridWorldRenderer = new HybridWorldRenderer();
+            this.hybridWorldRenderer.init();
         }
         UploadManager.createInstance();
 
@@ -266,6 +269,10 @@ public class Renderer {
         if (swapChainUpdate && recursion <= 1) {
             recreateSwapChain();
             swapChainUpdate = false;
+        }
+
+        if (pendingHybridToggle && recursion <= 1) {
+            applyPendingHybridToggle();
         }
 
         // In case this is a recursive call end prev frame
@@ -732,6 +739,65 @@ public class Renderer {
         this.dynamicRenderingActive = active;
     }
 
+    public void scheduleHybridToggle(boolean enabled) {
+        this.pendingHybridEnabled = enabled;
+        this.pendingHybridToggle = true;
+    }
+
+    private void applyPendingHybridToggle() {
+        boolean targetEnabled = this.pendingHybridEnabled && DeviceManager.hybridSupported;
+        this.pendingHybridToggle = false;
+        if (targetEnabled == HybridConfig.ENABLED && targetEnabled == (this.hybridWorldRenderer != null)) {
+            return;
+        }
+
+        submitUploads();
+        waitFences();
+        Vulkan.waitIdle();
+        gpuPassProfiler.invalidateAllFrames();
+
+        if (usedPipelines != null) {
+            for (int i = 0; i < usedPipelines.length; i++) {
+                Set<Pipeline> framePipelines = usedPipelines[i];
+                if (framePipelines != null) {
+                    for (Pipeline pipeline : framePipelines) {
+                        pipeline.resetDescriptorPool(i);
+                    }
+                    framePipelines.clear();
+                }
+            }
+        }
+        boundPipeline = null;
+        boundPipelineHandle = 0;
+        activeTargetSignature = 0;
+        activeMrtGbuffer = null;
+        mrtBound = false;
+        hybridWorldPassActive = false;
+
+        if (!targetEnabled) {
+            HybridConfig.ENABLED = false;
+            if (this.hybridWorldRenderer != null) {
+                this.hybridWorldRenderer.cleanUp();
+                this.hybridWorldRenderer = null;
+            }
+            Initializer.LOGGER.info("[Renderer] Hybrid Path Tracing disabled at runtime.");
+        } else {
+            HybridConfig.ENABLED = true;
+            PipelineManager.ensureHybridPipelines();
+            if (this.hybridWorldRenderer == null) {
+                this.hybridWorldRenderer = new HybridWorldRenderer();
+                this.hybridWorldRenderer.init();
+            }
+            Initializer.LOGGER.info("[Renderer] Hybrid Path Tracing enabled at runtime.");
+        }
+
+        net.vulkanmod.render.vertex.TerrainRenderType.updateMapping();
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.levelRenderer != null) {
+            mc.levelRenderer.allChanged();
+        }
+    }
+
     public HybridWorldRenderer getHybridWorldRenderer() {
         return this.hybridWorldRenderer;
     }
@@ -859,6 +925,7 @@ public class Renderer {
         }
         if (hybridWorldRenderer != null) {
             hybridWorldRenderer.cleanUp();
+            hybridWorldRenderer = null;
         }
         gpuPassProfiler.cleanUp();
         destroySyncObjects();

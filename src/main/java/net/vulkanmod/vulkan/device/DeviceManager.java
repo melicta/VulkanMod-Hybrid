@@ -11,7 +11,6 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
 import java.nio.IntBuffer;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -44,6 +43,13 @@ public abstract class DeviceManager {
     public static boolean fullScreenExclusiveControl = false;
     public static boolean dualSrcBlendSupported = false;
     public static boolean bufferDeviceAddressEnabled = false;
+    public static boolean hybridSupported = false;
+
+    public static boolean supportsHybrid(Device d) {
+        return d != null
+                && d.availableFeatures.features().shaderStorageImageExtendedFormats()
+                && d.availableFeatures12.shaderFloat16();
+    }
 
     static GraphicsQueue graphicsQueue;
     static PresentQueue presentQueue;
@@ -114,6 +120,16 @@ public abstract class DeviceManager {
             }
 
             physicalDevice = DeviceManager.device.physicalDevice;
+            hybridSupported = supportsHybrid(DeviceManager.device);
+            if (HybridConfig.ENABLED && !hybridSupported) {
+                Initializer.LOGGER.warn(
+                        "GPU '{}' lacks required hybrid features (shaderStorageImageExtendedFormats={}, shaderFloat16={}); disabling Hybrid Path Tracing.",
+                        DeviceManager.device.deviceName,
+                        DeviceManager.device.availableFeatures.features().shaderStorageImageExtendedFormats(),
+                        DeviceManager.device.availableFeatures12.shaderFloat16()
+                );
+                HybridConfig.ENABLED = false;
+            }
 
             // Get device properties
             deviceProperties = device.properties();
@@ -126,36 +142,54 @@ public abstract class DeviceManager {
     }
 
     static Device autoPickDevice() {
-        ArrayList<Device> integratedGPUs = new ArrayList<>();
-        ArrayList<Device> otherDevices = new ArrayList<>();
+        Device discreteHybrid = null;
+        Device discrete = null;
+        Device integratedHybrid = null;
+        Device integrated = null;
+        Device otherHybrid = null;
+        Device other = null;
 
-        boolean flag = false;
-
-        Device currentDevice = null;
         for (Device device : suitableDevices) {
-            currentDevice = device;
-
             int deviceType = device.properties().deviceType();
-            if (deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-                flag = true;
-                break;
-            } else if (deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-                integratedGPUs.add(device);
-            else
-                otherDevices.add(device);
-        }
+            boolean hybrid = supportsHybrid(device);
 
-        if (!flag) {
-            if (!integratedGPUs.isEmpty())
-                currentDevice = integratedGPUs.get(0);
-            else if (!otherDevices.isEmpty())
-                currentDevice = otherDevices.get(0);
-            else {
-                throw new IllegalStateException("Failed to find a suitable GPU");
+            if (deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                if (hybrid) {
+                    if (discreteHybrid == null) {
+                        discreteHybrid = device;
+                    }
+                    break;
+                }
+                if (discrete == null) {
+                    discrete = device;
+                }
+            } else if (deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                if (hybrid) {
+                    if (integratedHybrid == null) {
+                        integratedHybrid = device;
+                    }
+                } else if (integrated == null) {
+                    integrated = device;
+                }
+            } else {
+                if (hybrid) {
+                    if (otherHybrid == null) {
+                        otherHybrid = device;
+                    }
+                } else if (other == null) {
+                    other = device;
+                }
             }
         }
 
-        return currentDevice;
+        if (discreteHybrid != null) return discreteHybrid;
+        if (discrete != null) return discrete;
+        if (integratedHybrid != null) return integratedHybrid;
+        if (integrated != null) return integrated;
+        if (otherHybrid != null) return otherHybrid;
+        if (other != null) return other;
+
+        throw new IllegalStateException("Failed to find a suitable GPU");
     }
 
     public static void createLogicalDevice() {
@@ -208,7 +242,7 @@ public abstract class DeviceManager {
             if (device.availableFeatures12.samplerFilterMinmax()) {
                 deviceVulkan12Features.samplerFilterMinmax(true);
             }
-            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED) {
+            if (hybridSupported) {
                 if (device.availableFeatures.features().shaderStorageImageWriteWithoutFormat()) {
                     deviceFeatures.features().shaderStorageImageWriteWithoutFormat(true);
                 }
@@ -223,7 +257,7 @@ public abstract class DeviceManager {
                 }
             }
             bufferDeviceAddressEnabled = false;
-            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
+            if (hybridSupported
                     && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
                     && device.availableFeatures12.bufferDeviceAddress()) {
                 deviceVulkan12Features.bufferDeviceAddress(true);
@@ -278,7 +312,7 @@ public abstract class DeviceManager {
                 enabledExtensions.add("VK_EXT_multi_draw");
             }
 
-            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
+            if (hybridSupported
                     && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
                 if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                     enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -361,22 +395,11 @@ public abstract class DeviceManager {
                 return false;
             }
 
-            if (HybridConfig.ENABLED) {
-                boolean extendedFormats = supportedFeatures.shaderStorageImageExtendedFormats();
-                boolean float16 = device.availableFeatures12.shaderFloat16();
-                if (!extendedFormats || !float16) {
-                    Initializer.LOGGER.warn(
-                            "Skipping GPU '{}' for hybrid pipeline: missing required features (shaderStorageImageExtendedFormats={}, shaderFloat16={})",
-                            device.deviceName, extendedFormats, float16
-                    );
-                    return false;
-                }
-                if (!supportedFeatures.dualSrcBlend()) {
-                    Initializer.LOGGER.warn(
-                            "GPU '{}' does not support dualSrcBlend; hybrid dual-source translucent pass will be skipped",
-                            device.deviceName
-                    );
-                }
+            if (supportsHybrid(device) && !supportedFeatures.dualSrcBlend()) {
+                Initializer.LOGGER.warn(
+                        "GPU '{}' does not support dualSrcBlend; hybrid dual-source translucent pass will be skipped",
+                        device.deviceName
+                );
             }
 
             return indices.isSuitable() && extensionsSupported && swapChainAdequate;

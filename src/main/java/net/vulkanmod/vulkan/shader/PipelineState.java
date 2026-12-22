@@ -3,10 +3,10 @@ package net.vulkanmod.vulkan.shader;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.framebuffer.RenderPass;
-import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL33;
@@ -37,7 +37,7 @@ public class PipelineState {
 
         int colorFormat = 0;
         int depthFormat = 0;
-        boolean useFormatKey = Vulkan.DYNAMIC_RENDERING && (HybridConfig.ENABLED || renderPass == null);
+        boolean useFormatKey = Vulkan.DYNAMIC_RENDERING && (DeviceManager.hybridSupported || renderPass == null);
         if (useFormatKey) {
             if (targetSignature == 1) {
                 colorFormat = MRT_COLOR_FORMAT_HASH;
@@ -114,7 +114,7 @@ public class PipelineState {
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass, int targetSignature) {
         this(assemblyRasterState, blendState, depthState, logicOp, colorMask, renderPass, targetSignature,
-             Vulkan.DYNAMIC_RENDERING && (HybridConfig.ENABLED || renderPass == null),
+             Vulkan.DYNAMIC_RENDERING && (DeviceManager.hybridSupported || renderPass == null),
              extractColorFormat(renderPass, targetSignature),
              extractDepthFormat(renderPass, targetSignature));
     }

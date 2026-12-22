@@ -21,7 +21,6 @@ import net.vulkanmod.render.shader.ShaderLoadUtil;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
-import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.Pipeline;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
@@ -646,7 +645,7 @@ public class VkGpuDevice implements GpuDevice {
     }
 
     private static boolean shouldWrapMrt(RenderPipeline renderPipeline, Identifier fragId, String fshSrc) {
-        if (!HybridConfig.ENABLED
+        if (!DeviceManager.hybridSupported
                 || !hasUncommented(fshSrc, OUT_FRAG_COLOR_PATTERN)
                 || !hasUncommented(fshSrc, VOID_MAIN_PATTERN)) {
             return false;

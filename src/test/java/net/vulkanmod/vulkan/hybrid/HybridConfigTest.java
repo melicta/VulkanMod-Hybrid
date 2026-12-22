@@ -1,8 +1,15 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.config.Config;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HybridConfigTest {
@@ -103,5 +110,124 @@ class HybridConfigTest {
         assertEquals(HybridConfig.UpscalerMode.NONE, HybridConfig.UpscalerMode.parse("none"));
         assertEquals(HybridConfig.UpscalerMode.NONE, HybridConfig.UpscalerMode.parse("off"));
         assertEquals(HybridConfig.UpscalerMode.NONE, HybridConfig.UpscalerMode.parse("BILINEAR"));
+    }
+
+    @Test
+    void configDefaultsEnableHybridAndInitializeDlssOverridesEmpty() {
+        Config config = new Config();
+        assertTrue(config.hybridEnabled);
+        assertEquals("fsr3", config.hybridUpscaler);
+        assertEquals("", config.hybridDlssPluginPath);
+        assertEquals("", config.hybridDlssLibDir);
+    }
+
+    @Test
+    void resolveDlssPluginPathPriorityWindowsAndLinux(@TempDir Path tempDir) throws IOException {
+        testPluginPriority(tempDir.resolve("win"), true, "vulkanmod_dlss_plugin.dll");
+        testPluginPriority(tempDir.resolve("linux"), false, "libvulkanmod_dlss_plugin.so");
+    }
+
+    private static void testPluginPriority(Path gameDir, boolean windows, String pluginFileName) throws IOException {
+        Path explicitFile = gameDir.resolve("custom").resolve("explicit_" + pluginFileName);
+        Path envFile = gameDir.resolve("custom").resolve("env_" + pluginFileName);
+        Path dlssDirFile = gameDir.resolve("config/vulkanmod/dlss").resolve(pluginFileName);
+        Path configDirFile = gameDir.resolve("config/vulkanmod").resolve(pluginFileName);
+        Path modsDirFile = gameDir.resolve("mods").resolve(pluginFileName);
+        Path nativesDirFile = gameDir.resolve("natives").resolve(pluginFileName);
+
+        Files.createDirectories(explicitFile.getParent());
+        Files.createDirectories(dlssDirFile.getParent());
+        Files.createDirectories(configDirFile.getParent());
+        Files.createDirectories(modsDirFile.getParent());
+        Files.createDirectories(nativesDirFile.getParent());
+
+        Files.writeString(nativesDirFile, "natives");
+        assertEquals(
+                nativesDirFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath("", "", gameDir, windows)
+        );
+
+        Files.writeString(modsDirFile, "mods");
+        assertEquals(
+                modsDirFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath("", "", gameDir, windows)
+        );
+
+        Files.writeString(configDirFile, "config");
+        assertEquals(
+                configDirFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath("", "", gameDir, windows)
+        );
+
+        Files.writeString(dlssDirFile, "dlss");
+        assertEquals(
+                dlssDirFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath("", "", gameDir, windows)
+        );
+
+        Files.writeString(envFile, "env");
+        assertEquals(
+                envFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath("", envFile.toString(), gameDir, windows)
+        );
+
+        Files.writeString(explicitFile, "explicit");
+        assertEquals(
+                explicitFile.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssPluginPath(explicitFile.toString(), envFile.toString(), gameDir, windows)
+        );
+
+        assertEquals(
+                "",
+                NativeUpscaler.resolveDlssPluginPath("", "", gameDir.resolve("missing"), windows)
+        );
+    }
+
+    @Test
+    void resolveDlssLibDirAutoDiscoveryWindowsAndLinux(@TempDir Path tempDir) throws IOException {
+        Path winGameDir = tempDir.resolve("win_game");
+        Path winPlugin = winGameDir.resolve("config/vulkanmod/dlss/vulkanmod_dlss_plugin.dll");
+        Path winModsDir = winGameDir.resolve("mods");
+        Path winRuntime = winModsDir.resolve("NVNGX_DLSS.DLL");
+        Files.createDirectories(winPlugin.getParent());
+        Files.createDirectories(winModsDir);
+        Files.writeString(winPlugin, "plugin");
+        // Without runtime binary, falls back to plugin parent directory.
+        assertEquals(
+                winPlugin.getParent().toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssLibDir("", "", winPlugin.toString(), winGameDir, true)
+        );
+        // With nvngx_dlss.dll in mods/, detects mods/.
+        Files.writeString(winRuntime, "ngx");
+        assertEquals(
+                winModsDir.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssLibDir("", "", winPlugin.toString(), winGameDir, true)
+        );
+
+        Path linuxGameDir = tempDir.resolve("linux_game");
+        Path linuxPlugin = linuxGameDir.resolve("config/vulkanmod/dlss/libvulkanmod_dlss_plugin.so");
+        Path linuxNativesDir = linuxGameDir.resolve("natives");
+        Path linuxRuntime = linuxNativesDir.resolve("libnvidia-ngx-dlss.so.3.7.0");
+        Files.createDirectories(linuxPlugin.getParent());
+        Files.createDirectories(linuxNativesDir);
+        Files.writeString(linuxPlugin, "plugin");
+        Files.writeString(linuxRuntime, "ngx");
+        assertEquals(
+                linuxNativesDir.toAbsolutePath().normalize().toString(),
+                NativeUpscaler.resolveDlssLibDir("", "", linuxPlugin.toString(), linuxGameDir, false)
+        );
+    }
+
+    @Test
+    void setEnabledUpdatesRuntimeFlagWithoutRenderer() {
+        boolean prev = HybridConfig.ENABLED;
+        try {
+            HybridConfig.setEnabled(false);
+            assertFalse(HybridConfig.ENABLED);
+            HybridConfig.setEnabled(true);
+            assertTrue(HybridConfig.ENABLED);
+        } finally {
+            HybridConfig.ENABLED = prev;
+        }
     }
 }

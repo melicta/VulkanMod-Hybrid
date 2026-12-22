@@ -314,8 +314,7 @@ public class Vulkan {
                 Debug.useDebugLabels = true;
             }
 
-            if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
-                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
+            if (net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
                 boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS;
                 for (String ext : net.vulkanmod.vulkan.hybrid.NativeUpscaler.getRequiredInstanceExtensions(wantDlss)) {
                     if (instanceExtensions.contains(ext) && !otherExtensions.contains(ext)) {
