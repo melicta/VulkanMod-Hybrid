@@ -2,25 +2,26 @@
 
 > An experimental fork of [VulkanMod](https://github.com/xCollateral/VulkanMod) that renders Minecraft with a hybrid path tracer — no `VK_KHR_ray_tracing_pipeline`, no RT cores required.
 
-The renderer rasterizes the world into a half-resolution G-buffer, then does the expensive lighting work in compute shaders: a toroidal `128³` voxel grid, ReSTIR DI for emissive blocks, one-bounce IRC and half-res diffuse GI traced with DDA, SVGF denoising, NUBIS-style clouds, froxel fog, a dedicated translucent pass, and a single upscale to native resolution with FSR 3.1.4 or DLSS 3. The final image goes through bloom and AgX tonemapping.
+The renderer rasterizes the world into a half-resolution G-buffer, then does the expensive lighting work in compute shaders: a toroidal `128³` voxel grid, 2-cascade amortized `D16_UNORM` shadow maps, ReSTIR DI for emissive blocks, one-bounce IRC and half-res diffuse GI traced with DDA, SVGF denoising, NUBIS-style clouds, `128×64×64` froxel fog, near-field block fog with underwater god-rays, a single-pass dual-source translucent pass, and a single upscale to native resolution with FSR 3.1.4 or DLSS 3. The final image goes through 5-pass bloom, adaptive exposure, and AgX tonemapping directly to the swapchain.
 
 ![license](https://img.shields.io/badge/license-LGPL--3.0-blue)
 ![minecraft](https://img.shields.io/badge/minecraft-1.21.11-green)
 
-**Status:** work in progress. The target is 70+ FPS at 3440×1440 on an RTX 2070 Super, and the project is developed against Minecraft 1.21.11 on the `hybrid-path-tracer` branch. Expect rough edges, missing edge cases, and occasional visual artifacts.
+**Status:** work in progress (`4823b58`). The target is 70+ FPS at 3440×1440 on an RTX 2070 Super, and the project is developed against Minecraft 1.21.11 on the `hybrid-path-tracer` branch. Expect rough edges, missing edge cases, and occasional visual artifacts.
 
 ## Features
 
-- **Half-res G-buffer** (`0.5` scale by default, e.g. `1720×720` → `3440×1440`) with albedo, normal + material + skylight, motion vectors, emissive and depth.
-- **Voxel world** — `128³` toroidal grid with 8 voxel types. Fences, slabs, torches and other partial blocks store a `1/16`-precision AABB packed into 24 bits, so they cost no extra VRAM.
-- **Light grid** — `64×32×64` cells, up to 15 emitters per cell, rebuilt only when the world signature changes.
-- **Direct lighting** — ReSTIR DI over emissive blocks plus 7×7 tent PCF sun shadows from a `4096²` shadow map. An optional colored shadow map lets stained glass tint shadows.
+- **Half-res G-buffer** (`0.5` scale by default, e.g. `1720×720` → `3440×1440`) with albedo, normal + 14 material IDs + skylight, motion vectors, emissive and depth.
+- **2-cascade shadow maps (`D16_UNORM`)** — `4096²` near cascade (configurable `1024..8192`) + `2048²` amortized far cascade (every 4th frame) + conditional `1024²` colored shadow map for stained glass, with depth-only solid terrain and instanced entity/block-entity proxies.
+- **Voxel world** — `128³` toroidal grid with 8 voxel types (plus `2×2×2` octant masks `vtype = 8` and water-tagged `vtype = 3`). Fences, slabs, torches and other partial blocks store a `1/16`-precision AABB packed into 24 bits, so they cost no extra VRAM.
+- **Light grid** — `64×32×64` cells, up to 15 emitters per cell (`71` explicit emissive color overrides), rebuilt only when the world signature changes.
+- **Direct lighting** — ReSTIR DI over emissive blocks plus `5×5` tent PCF near sun shadows (`textureGather`) and `3×3` far-cascade PCF.
 - **Global illumination** — one-bounce IRC in the voxel grid and half-res diffuse GI with screen-space tracing, both sampled through the same voxel DDA.
-- **SVGF denoiser** — temporal accumulation and three à-trous passes at render resolution.
-- **Volumetrics** — half-res NUBIS-like clouds and froxel fog, including underwater absorption and caustics.
-- **Translucent pass** — water refraction, stained glass tinting, ice/slime volumetric absorption and Nether portal glow, rendered on top of the opaque HDR buffer.
-- **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default, optional separate DLSS 3 `dlopen` plugin, bilinear fallback, and an `R8_UNORM` reactive mask.
-- **Tonemapping** — 3-level bloom and AgX, with the HUD drawn at native resolution.
+- **SVGF denoiser** — temporal accumulation and three à-trous passes (`step = 1, 2, 5`) at render resolution.
+- **Volumetrics & block fog** — half-res NUBIS-like clouds, `128×64×64` froxel fog, and a world-anchored `128×64×128` near-field block-fog volume (`B10G11R11`) with underwater absorption, caustics, and god-rays.
+- **Translucent pass** — single-pass dual-source blended water refraction, stained glass tinting, ice/slime/honey volumetric absorption, and Nether portal glow on top of the opaque HDR buffer.
+- **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default, optional separate DLSS 3 `dlopen` plugin, bilinear fallback, and an `R8_UNORM` reactive mask (including moving-entity disocclusion wake rejection).
+- **Post-processing** — 5-pass bloom (`bloom_downsample` / `bloom_upsample`), GPU-owned adaptive exposure (`exposure_adapt.comp`), and AgX tonemapping via `tonemap_present.fsh`, with the HUD drawn at native resolution.
 - **In-game UI** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json` and overridable with `-Dvulkanmod.hybrid.*` flags.
 - **Dimensions** — Overworld, Nether, and End lighting/fog/exposure support.
 - **Debug views** — albedo, normals, motion, emissive, shadow, voxel occupancy, GI and sun.
@@ -68,6 +69,7 @@ Most path-tracing settings can be changed in-game under **`Options -> Path Traci
 | --- | --- | --- |
 | `-Dvulkanmod.hybrid=true` | `false` | Enables the hybrid renderer |
 | `-Dvulkanmod.hybrid.scale=<f>` | `0.5` | Render scale in `[0.25, 1.0]` |
+| `-Dvulkanmod.hybrid.shadowResolution=<n>` | `4096` | Near shadow map resolution in `[1024, 8192]` |
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss`/`dlss3`, `none`/`off`/`bilinear` |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
 | `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | none | Path to optional externally built `libvulkanmod_dlss_plugin.so` |
@@ -82,28 +84,27 @@ Most path-tracing settings can be changed in-game under **`Options -> Path Traci
 | `-Dvulkanmod.hybrid.testWindowSize=WxH` | none | Forces a borderless window of the given size |
 | `-Dvulkanmod.hybrid.autoScreenshot=<path>` | none | Saves a screenshot after a fixed number of frames |
 | `-Dvulkanmod.hybrid.autoQuit=true` | `false` | Quits after the last screenshot and benchmark printout |
-| `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings, average FPS and 1% low |
+| `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings (`14` profiler passes), average FPS and 1% low |
 
-The complete list — including camera overrides, screenshot bursts and the isolated step-1 compute test — is in the architecture document linked below. Optional DLSS support requires building the separate `libvulkanmod_dlss_plugin.so` plugin (see below) and providing your own NVIDIA NGX runtime via `-Dvulkanmod.hybrid.dlssLibDir=` or the `VULKANMOD_DLSS_LIB_DIR` environment variable, plus `-Dvulkanmod.hybrid.dlssPluginPath=` to point at the plugin `.so`.
+The complete list — including camera overrides and screenshot bursts — is in the architecture document linked below. Optional DLSS support requires building the separate `libvulkanmod_dlss_plugin.so` plugin (see below) and providing your own NVIDIA NGX runtime via `-Dvulkanmod.hybrid.dlssLibDir=` or the `VULKANMOD_DLSS_LIB_DIR` environment variable, plus `-Dvulkanmod.hybrid.dlssPluginPath=` to point at the plugin `.so`.
 
 ## How it works
 
-1. Camera matrices are jittered with a Halton(2,3) sequence and the voxel grid / light grid are updated.
-2. A `4096²` sun shadow map is rendered (culling disabled so cave ceilings cast shadows), optionally with a colored shadow map.
+1. Camera matrices are jittered with a Halton(2,3) sequence, nearby moving entities are tracked (`32` max), and the voxel grid / light grid are updated.
+2. A 2-cascade `D16_UNORM` sun shadow map is rendered (`4096²` near + `2048²` amortized far, culling disabled for solid cave ceilings), optionally with a `1024²` colored shadow map.
 3. The opaque world is rasterized into the half-res MRT G-buffer. Translucent geometry is skipped here.
-4. ReSTIR DI and direct lighting run at render resolution; sun shadows use 7×7 tent PCF.
-5. IRC updates a quarter of the air voxels per frame, then half-res diffuse GI is traced and prefiltered.
-6. SVGF temporally accumulates and denoises the combined direct + indirect signal.
-7. Half-res clouds and froxel fog are injected, marched and composited.
-8. The translucent pass draws water, stained glass, gel and portals on top of the opaque HDR buffer.
-9. FSR 3.1.4 (or DLSS 3) upscales to native resolution; bloom and AgX tonemapping finish the frame.
-10. The HUD and debug views are drawn at native resolution.
+4. Overlapped compute Windows A/B run ReSTIR DI, IRC (1/4 air voxels/frame), `128×64×64` froxel inject/raymarch, block fog update/march, cloud raymarch, and direct lighting (`5×5` tent PCF near + `3×3` far).
+5. Half-res diffuse GI is traced and prefiltered, then SVGF temporally accumulates and runs three à-trous passes (`1, 2, 5`).
+6. Volumetric composite combines opaque lighting, fog, and block fog while writing `depthR32f` and the initial reactive alpha.
+7. The single-pass dual-source translucent pass draws water, stained glass, gel and portals onto the opaque HDR buffer.
+8. `extract_reactive.comp` produces the `R8_UNORM` reactive mask and FSR 3.1.4 (or DLSS 3) upscales to native resolution.
+9. `PostProcessManager` runs 5-pass bloom, adaptive exposure, and AgX tonemapping via `tonemap_present.fsh`, then the HUD and debug views are drawn at native resolution.
 
-The full breakdown — buffer layouts, bit packing, shader invariants and the entity MRT wrapper — is in [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md) (written in English).
+The full breakdown — buffer layouts, bit packing, shader invariants, and the entity MRT wrapper — is in [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md). Concise contributor/agent guardrails are in [AGENTS.md](AGENTS.md).
 
 ## Benchmarks
 
-`HybridBenchmarkHelper` can build a reproducible scene on demand. Available scenes: `showcase`, `underwater`, `cave`, `cave_far`, `cave_leak`, `partial`, `sunroom`, `hall`, `night`, `forest`, `day`.
+`HybridBenchmarkHelper` supports 14 reproducible scenes: `showcase`, `underwater`, `cave`, `cave_far`, `cave_leak`, `partial`, `sunroom`, `hall`, `night`, `forest`, `day`, `nether`, `end`, and `death_respawn`.
 
 ```bash
 ./gradlew runClient \
@@ -154,7 +155,7 @@ Load it at runtime with `-Dvulkanmod.hybrid.upscaler=dlss -Dvulkanmod.hybrid.dls
 
 ## Tests
 
-Run the unit tests (and full build) with:
+Run the 5 JUnit 5 test classes (`HybridConfigTest`, `VoxelSectionDataTest`, `ParamWriterTest`, `GpuPassProfilerMathTest`, `ShaderContractTest`) and full build with:
 
 ```bash
 JAVA_HOME=/path/to/jdk-21 ./gradlew test build
@@ -162,7 +163,7 @@ JAVA_HOME=/path/to/jdk-21 ./gradlew test build
 
 ## Known limitations
 
-- The entity/block-entity MRT wrapper derives normals from `dFdx`/`dFdy`, so models get flat per-triangle normals and no normal maps. Motion vectors are camera-only, which can leave a slight ghost on fast-moving mobs.
+- The entity/block-entity MRT wrapper derives normals from `dFdx`/`dFdy`, so models get flat per-triangle normals and no normal maps. Reactive mask wake rejection mitigates ghosting on moving mobs.
 - That wrapper patches vanilla shader source with string replacements. A Minecraft update that changes the shader sources will break it until the patterns are updated.
 - The native upscaler build targets Linux x86_64. `-Dvulkanmod.hybrid.upscaler=none` avoids loading it, but other platforms are untested.
 - Rebuilding the pure-FOSS core library requires external FidelityFX and `volk` checkouts. Building the optional `libvulkanmod_dlss_plugin.so` plugin additionally requires the proprietary NVIDIA DLSS SDK.

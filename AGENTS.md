@@ -5,7 +5,7 @@
 
 ## 1. Repo Scope & Hard Rules
 
-- **Project:** VulkanMod fork for **Minecraft `1.21.11`**, branch `hybrid-path-tracer` (synced at `b6f8aa2`, 78 commits over `75c7c07`).
+- **Project:** VulkanMod fork for **Minecraft `1.21.11`**, branch `hybrid-path-tracer` (synced at `8e74490`, 93 commits over `75c7c07`).
 - **Performance target:** `70+ FPS @ 3440×1440` on RTX 2070 Super (`RENDER_SCALE = 0.5` → `1720×720` internal).
 - **Upscalers:** Pure-FOSS AMD FSR 3.1.4 core (`libvulkanmod_upscaler.so`, default). Optional external `dlopen` DLSS plugin (`libvulkanmod_dlss_plugin.so`, built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`, **never** bundled in the JAR).
 - **Hard constraints:**
@@ -19,7 +19,8 @@
 ## 2. Lighting Pipeline & Zero-Cost Performance Guardrails
 
 ```text
-ShadowMap 4096² (+ conditional ColoredShadowMap 1024² + instanced shadow_proxy.vsh)
+2-Cascade Amortized D16_UNORM CSM (4096² near + 2048² far every 4f + conditional 1024² colored
+    + instanced shadow_proxy.vsh, depth-only shadow_terrain_solid.vsh)
   → MrtGbuffer (1720×720: gAlbedo, gNormalMat, gMotion, gEmissive, gDepth)
   → Window A (1 batched pre-barrier, NO barriers between dispatches):
       restir_di_temporal.comp | irc_update.comp | froxel_inject.comp
@@ -27,12 +28,12 @@ ShadowMap 4096² (+ conditional ColoredShadowMap 1024² + instanced shadow_proxy
   → Window B (1 batched barrier between A and B; ircVolume stays GENERAL):
       direct_lighting.comp | froxel_raymarch.comp | block_fog_march.comp
   → Post-Window B batched barrier (readInFragment = true for ircVolume & froxelAccum)
-  → diffuse_gi_dda.comp (half-res) → gi_prefilter.comp (half-res) → specular_hybrid.comp
-  → svgf_temporal.comp → 3× svgf_atrous.comp (step = 1, 2, 4 via 1 unified pipeline)
-  → volumetric_composite.comp (writes hdrColor + reactive alpha = 0.0 for opaque)
-  → TranslucentPassManager (single-pass dual-source blend, 2 sub-passes if colored glass)
-  → extract_reactive.comp (R8_UNORM) + FSR3/DLSS upscale (→ 3440×1440)
-  → 2-pipeline Bloom (bloom_downsample/upsample) + exposure_adapt.comp + AgX tonemap.comp + HUD
+  → diffuse_gi_dda.comp (half-res) → gi_prefilter.comp (half-res)
+  → svgf_temporal.comp → 3× svgf_atrous.comp (step = 1, 2, 5 via 1 unified pipeline)
+  → volumetric_composite.comp (writes hdrColor + reactive alpha + depthR32f)
+  → TranslucentPassManager (single-pass dual-source blend onto hdrColor)
+  → UpscalerManager (extract_reactive.comp R8_UNORM + FSR3 / DLSS / upscale_fallback → 3440×1440)
+  → PostProcessManager (5-pass Bloom via 2 pipelines + exposure_adapt.comp + tonemap_present.fsh) + HUD
 ```
 
 - **Window A / B overlap invariants (`HybridWorldRenderer.java`):**
@@ -43,17 +44,17 @@ ShadowMap 4096² (+ conditional ColoredShadowMap 1024² + instanced shadow_proxy
 - **How to improve lighting WITHOUT increasing GPU/CPU cost:**
   - Prefer BRDF / phase function / weighting / reprojection / reservoir math fixes, reusing already-bound textures/SSBOs, or redistributing existing sample budgets.
   - Avoid adding new compute passes, new full-res raymarches, extra A-Trous/Bloom passes, or widening `B10G11R11_UFLOAT_PACK32` targets to `RGBA16F`.
-  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`).
+  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`, 14 passes / 28 queries per frame-in-flight).
 
 ## 3. Non-Negotiable Format, Alpha & Bit-Packing Contracts
 
 | Resource | Exact Format | Critical Contract |
 | --- | --- | --- |
 | `gAlbedo` | `R8G8B8A8_UNORM` | `.rgb` = sRGB albedo × vertex color; `.a` = alpha × fade |
-| `gNormalMat` | `R16G16B16A16_SFLOAT` | `.rgb` = unit world normal; `.a = float(matId) + clamp(skyLightNorm, 0, 1) * (15/16)` |
+| `gNormalMat` | `R16G16B16A16_SFLOAT` | `.rgb` = unit world normal; `.a = float(matId) + clamp(skyLightNorm, 0, 1) * (15/16)` (`matId 1..14`, `0` = particles) |
 | `gMotion` | `R16G16_SFLOAT` | Unjittered `currUV - prevUV` (`prevUV = currUV - gMotion.xy`) |
 | `gEmissive` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** (`.a = emissionStrength`) |
-| `uVoxelOccupancy` | `R32_UINT` (`128³`) | bits `28..31` = `vtype 0..8`; bits `0..23` = 1/16 sub-voxel AABB (`vtype 5/6`) or `2×2×2` octant mask (`vtype 8 = PARTIAL_OCTANT`) |
+| `uVoxelOccupancy` | `R32_UINT` (`128³`) | bits `28..31` = `vtype 0..8`; bits `0..23` = 1/16 sub-voxel AABB (`vtype 5/6`) or `2×2×2` octant mask (`vtype 8 = PARTIAL_OCTANT`); for `vtype 3` (`TRANSPARENT`), bit `0` = water tag (`FULL_AABB \| 1` from `VoxelBlockClassifier`, masked in `voxel_upload_section.comp`, read via `isVoxelWaterOcc(occ)`) |
 | `uVoxelAlbedoEmit` | `R8G8B8A8_UNORM` (`128³`) | Linear RGB + `emission / 15.0` (NOT `RGBA16F`) |
 | `uVoxelSupermask` | `R32_UINT` (`32³`) | bits `0..8` = present `vtype` mask (`bit 0` = any non-air except `vtype 3`, `bit 8` = `PARTIAL_OCTANT`); **`nonAirCount << 16u`** (NOT `<< 8u`) |
 | `blockIrradiance`, `sunIrradiance`, `giDiffuseHalf`, `giPrefilteredHalf`, `blockFogVolume`, `bloomMip0..2/Up0..1` | `B10G11R11_UFLOAT_PACK32` | Unsigned float — **always sanitize NaN/Inf/negatives before `imageStore`** |
@@ -61,43 +62,64 @@ ShadowMap 4096² (+ conditional ColoredShadowMap 1024² + instanced shadow_proxy
 | `resStats[0/1/Tmp]` | `R32G32_UINT` | Packed ReSTIR DI stats |
 | `distHistory[0/1]` | `R32_SFLOAT` | Camera distance history |
 | `ircVolume` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — solid voxels store `alpha = 0.0`; `sampleIrcAirOnly` divides by `.a` to stop 1-block wall leaks |
+| `froxelRaw[0/1]`, `froxelAccum` | `R16G16B16A16_SFLOAT` | `128×64×64` froxel grid (`FROXEL_NEAR = 0.5`, `FROXEL_FAR = 320.0`) |
 | `BlockFogManager.halfFog` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — `.a` stores marched distance `min(sceneDepth, 32.0)` for depth-aware `2×2` upsample in `volumetric_composite.comp` |
-| `SvgfDenoiserManager.moments[0/1]` | `R32G32_SFLOAT` | **MUST stay `RG32F`** (never downgrade to `RG16F`, prevents variance overflow). `svgf_atrous.comp` uses 16 B push constant `ivec4(w, h, stepSize, 0)`, bindings `0..3`, `shared f16vec4 sNormMat[100]` |
-| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a` carries the FSR3 reactive mask!** `volumetric_composite.comp` **MUST** write `vec4(hdr, 0.0)` for opaque pixels; `TranslucentPassManager` writes reactive alpha via dual-source blend; `extract_reactive.comp` outputs `R8_UNORM` |
+| `SvgfDenoiserManager.moments[0/1]` | `R32G32_SFLOAT` | **MUST stay `RG32F`** (never downgrade to `RG16F`, prevents variance overflow). `svgf_atrous.comp` uses steps `{1, 2, 5}`, 16 B push constant `ivec4(w, h, stepSize, 0)`, bindings `0..3`, `shared f16vec4 sNormMat[100]` |
+| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a` carries the FSR3 reactive mask!** `volumetric_composite.comp` writes `0.0` for static opaque (`0.55` for `matId == 8u`); `TranslucentPassManager` blends reactive alpha via dual-source blend; `extract_reactive.comp` outputs `R8_UNORM` (boosts `matId == 8u` to `0.65` and disoccluded entity wakes to `0.88`) |
+| `depthR32f` | `R32_SFLOAT` | Written directly by `volumetric_composite.comp` for FSR 3 (no separate `depth_to_r32f.comp` pass) |
+| `exposureStateBuffer` | `16 B` SSBO | Owned by `PostProcessManager`. GPU-only reset via `pendingExposureReset` — **NEVER CPU-write while frames are in flight** |
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a) >> 8) & 0xFFu) / 240.0, 0.0, 1.0)` (NOT 4-bit `>> 12 & 0xF`). `_hybridSkyLight` is intentionally unused in primary FS |
+
+Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`, enforced by `ParamWriter.finish(...)` and `ShaderContractTest`):
+- `DirectLightManager.PARAMS_BYTES = 352`
+- `GiManager.PARAMS_BYTES = 336`
+- `VolumetricManager.PARAMS_BYTES = 528`
+- `SvgfDenoiserManager.PARAMS_BYTES = 128`
+- `PostProcessManager.PARAMS_BYTES = 48` / `UpscalerManager.PARAMS_BYTES = 48` (`HYBRID_UPSCALER_PARAMS_FIELDS`)
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
 
 | Buffer (size) | Offset | Field | Meaning |
 | --- | --- | --- | --- |
-| `DirectLightParams` (`272 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
-| `DirectLightParams` (`272 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
-| `DirectLightParams` (`272 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
+| `DirectLightParams` (`352 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
+| `DirectLightParams` (`352 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
+| `DirectLightParams` (`352 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
+| `DirectLightParams` (`352 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
+| `DirectLightParams` (`352 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
 | `GiParams` (`336 B`) | `268` | `worldPhase.w` | `dimMode + clamp(nightVisionScale, 0, 1) * 0.5` |
 | `GiParams` (`336 B`) | `320` | `originSecDelta` | Toroidal voxel section origin shift |
-| `VolumetricParams` (`448 B`) | `364` | `voxelOriginMod.w` | `dimMode \| (fogMode << 4) \| (cloudsEnabled ? 0x100 : 0)` |
-| `VolumetricParams` (`448 B`) | `416` | `blockFogParams.x` | `BLOCK_FOG_CALIBRATION` (default `40.0`) |
-| `VolumetricParams` (`448 B`) | `432` | `envFogColorAndStrength` | `.rgb = shaderFogColor`, `.w = nightVisionScale` |
-| `UpscalerParams` (`48 B`) | `32..44` | `swapchainFlags` | `ivec4(isSrgbSwapchain, hasSkyLight, dimMode, 0)` |
+| `VolumetricParams` (`528 B`) | `364` | `voxelOriginMod.w` | `dimMode \| (fogMode << 4) \| (cloudsEnabled ? 0x100 : 0)` |
+| `VolumetricParams` (`528 B`) | `416` | `blockFogParams.x` | `BLOCK_FOG_CALIBRATION` (default `40.0`) |
+| `VolumetricParams` (`528 B`) | `428` | `blockFogParams.w` | `eyeSkyLight` |
+| `VolumetricParams` (`528 B`) | `432` | `envFogColorAndStrength` | `.rgb = shaderFogColor`, `.w = nightVisionScale` |
+| `VolumetricParams` (`528 B`) | `448` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
+| `VolumetricParams` (`528 B`) | `512` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `PostProcessParams` / `UpscalerParams` (`48 B`) | `32..44` | `swapchainFlags` | `ivec4(isSrgbSwapchain, hasSkyLight, dimMode, 0)` (split ownership: `UpscalerManager` for `upscale_fallback.comp`, `PostProcessManager` for `exposure_adapt.comp` / `tonemap_present.fsh`) |
 | `TranslucentUB` | — | `TranslucentSunDir4.w` | `isUnderwater` (Snell's window) |
+| `TranslucentUB` | — | `TranslucentRenderSize4.w` | `eyeSkyLight` |
 | `TranslucentUB` | — | `TranslucentEnvFog4` | `(rgb, nightVisionScale)` |
 | `TranslucentUB` | — | `TranslucentEnvMeta4` | `(dimMode, fogMode, hasSkyLight, renderDistBlocks)` |
+| `TranslucentUB` | — | `TranslucentBlockFog4` | `(blockFogAnchor.xyz, calibration)` (`0` when inactive) |
 
 ## 5. Math, Shadow, Voxel, Dimension & Vulkan Pitfalls
 
 - **Inverted-Y Vulkan viewport (`y = height, height = -height`):**
   - `ndc → uv`: `(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)`.
   - **Verified temporal jitter UV delta sign:** `prevUV = uv - motion + vec2(currJx - prevJx, currJy - prevJy) / vec2(size)` (positive `+` sign because `ndcJitter = (-2*jx/W, +2*jy/H)`).
-- **Infinite far plane:** `@Redirect getProjectionMatrix` produces `+Inf` far plane while `getDepthFar()` stays finite.
+- **Infinite far plane (`GameRendererMixin`):**
+  - `@Redirect` only overrides `getDepthFar()` **inside `getProjectionMatrix`**; `getDepthFar()` itself stays finite.
   - `depth >= 0.999999` is sky. Reconstruct sky rays using `z = 0.0` and `z = 0.5` — **never `z = 1.0`** (`w == 0 → NaN`).
 - **Shadows (`ShadowMap.java`):**
-  - `ShadowMap.depthImage` uses **`NEAREST`** sampling.
-  - `SOLID` renders with `disableCull()` (cave ceilings/interior walls must cast shadows); `CUTOUT` uses backface cull.
-  - Constant `up = (0, 0, 1)`, exact oblique `minCasterTopY`, `smoothDayTime` driven by `System.nanoTime()`.
-  - Depth bias is scaled to `SHADOW_Z_RANGE = 256`; rescale bias in `direct_lighting.comp` and `evalSunShadowFast` if changed.
+  - 2-cascade **`D16_UNORM`** CSM: `4096²` near (`-Dvulkanmod.hybrid.shadowResolution`, `[1024, 8192]`), `2048²` far amortized every 4th frame (`(farFrameCounter & 3) == 0` or `farCamOffset.lengthSquared() > 64.0f`), `FAR_DISTANCE = 256`, conditional `1024²` `R8G8B8A8_UNORM` colored shadow map.
+  - Near depth range: `SHADOW_Z_NEAR = -192`, `SHADOW_Z_FAR = 112` (range **`304`**, NOT `256`). Far depth range: `FAR_Z_NEAR = -320`, `FAR_Z_FAR = 160`.
+  - `shadowSampler` = `CLAMP_TO_EDGE` (`clamp = true`, `NEAREST`), `atlasCutoutSampler` = `REPEAT`.
+  - `SOLID` uses depth-only `shadow_terrain_solid.vsh` with `disableCull()` (cave ceilings/interior walls must cast shadows); `CUTOUT` uses backface cull.
+  - 64-block snapped hysteresis anchor (updated when `> 128 m` away), constant `up = (0, 0, 1)`, `smoothDayTime` driven by `System.nanoTime()`.
+  - Depth bias is scaled to `SHADOW_Z_RANGE = 304`; rescale bias in `direct_lighting.comp` and `evalSunShadowFast` if changed.
   - Entities & BlockEntities cast shadows via instanced `shadow_proxy.vsh`.
-- **Dimensions & Cave Leak Isolation:**
-  - MC `1.21.11` sets `has_skylight: true` on `minecraft:the_end`! `ShadowMap.getDimensionMode()` **MUST** check `Level.NETHER` / `hasCeiling()` and `Level.END` **before** `hasSkyLight()`.
+- **Dimensions & Cave Leak Isolation (`EnvironmentState.java`):**
+  - `EnvironmentState` owns `DIM_*`, `FOG_*`, `getDimensionMode`, `getFogMode`, `getNightVisionScale`, and `readEnvFogColor` (NOT `ShadowMap`). `FrameLightingContext` carries reusable zero-alloc per-frame state.
+  - MC `1.21.11` sets `has_skylight: true` on `minecraft:the_end`! `EnvironmentState.getDimensionMode()` **MUST** check `Level.NETHER` / `hasCeiling()` and `Level.END` **before** `hasSkyLight()`.
   - Overworld (`dimMode == 0`) keeps `ambientIrr = 0.005`, exposure `maxExp = mix(1.30, 2.35, isDay)`, and **0% cave light leaks**.
   - Nether (`dimMode == 1`, `maxExp = 1.65`) and End (`dimMode == 2`, `maxExp = 1.80`) ambient floors and horizon fog stay strictly isolated by `dimMode`.
 - **Voxel DDA & `LightGrid`:**
@@ -105,23 +127,33 @@ ShadowMap 4096² (+ conditional ColoredShadowMap 1024² + instanced shadow_proxy
   - `diffuse_gi_dda.comp` **MUST** start voxel DDA at `t = 0.06` (NOT end of SST `1.45`, or adjacent off-screen walls are skipped).
   - `Blocks.LIGHT` is classified as `vtype == 3u` with `em > 0` (accepted by `VoxelBlockClassifier` / `restir_di_temporal`).
   - Enclosed 6-neighbor lava voxels are culled; `LightGridManager` **distance-sorts** `activeEmissiveSections` so Nether lava oceans don't starve nearby torches.
-- **Vulkan / MRT / Lifecycle:**
-  - `maxFragmentDualSrcAttachments == 1`: translucent pass binds only 1 color attachment (`hdrColor`).
+- **Vulkan / MRT / Descriptors / Compiler:**
+  - `maxFragmentDualSrcAttachments == 1`: translucent pass binds only 1 color attachment (`hdrColor`) in a single pass.
   - Blended MRT passes force `writeExtraMrt = false` and `depthWriteEnable(false)` (`GraphicsPipeline.java`).
   - Particles emit `_matId = 0u`; `dFdx/dFdy` in `VkGpuDevice.buildMrtFragmentShader` **MUST** execute before `discard`.
   - Required device features checked in `DeviceManager`: `shaderStorageImageExtendedFormats`, `shaderFloat16` (plus `dualSrcBlend` for translucent pass).
+  - `DescriptorSets`: immutable per-slot cache for compute pipelines with `buffers.isEmpty()` (**0 `vkUpdateDescriptorSets`/frame in steady state**). Never apply hidden `image.readOnlyLayout()` onto `ImageUploadHelper` during active dynamic rendering.
+  - `SpirvCompiler`: JAR-safe classpath `getResourceAsStream` `#include` loader (no exceptions unwinding across native C callbacks).
   - Re-entrant `runTick(false)` (`setScreenAndShow` on death/portal) closes the active `VkCommandBuffer` (`!Renderer.isRecording()`); guarded in `MinecraftMixin.beginRender()` and `HybridWorldRenderer.beginShadowAndGbuffer()`.
   - Dimension changes / teleports reset volumes via `VoxelWorldManager.pendingVolumeClear = true` and `LightGridManager.clearedOnce = false`.
 
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 38 hybrid GLSL shaders (must report 0 errors)
+# 1. Validate all 36 hybrid GLSL shaders (+ 8 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
-  glslangValidator -V --target-env vulkan1.2 "$f" || exit 1
+  case "$f" in
+    *.comp) stage=comp ;;
+    *.vsh)  stage=vert ;;
+    *.fsh)  stage=frag ;;
+  esac
+  glslangValidator -V --target-env vulkan1.2 -S "$stage" \
+    -Isrc/main/resources/assets/vulkanmod/shaders/include \
+    -o /dev/null "$f" || exit 1
 done
 
-# 2. Build mod & run JUnit 5 tests (HybridConfigTest)
+# 2. Build mod & run JUnit 5 tests (5 classes: HybridConfigTest, VoxelSectionDataTest,
+#    ParamWriterTest, GpuPassProfilerMathTest, ShaderContractTest)
 ./gradlew --console=plain build
 
 # 3. Vulkan Validation Layers check (0 VVL errors)
@@ -134,7 +166,7 @@ done
   -Dvulkanmod.hybrid.autoScreenshotFrames=180 -Dvulkanmod.hybrid.autoQuit=true
 
 # 4. Steady-state perf + visual check (validation off; never run two runClient instances at once)
-# Valid benchScene values:
+# Valid benchScene values (14):
 #   showcase, forest, day, night, hall, sunroom, cave, cave_far,
 #   cave_leak, partial, underwater, nether, end, death_respawn
 ./gradlew --console=plain runClient \
@@ -145,3 +177,37 @@ done
   -Dvulkanmod.hybrid.autoScreenshot=/tmp/bench_forest.png \
   -Dvulkanmod.hybrid.autoScreenshotFrames=200 -Dvulkanmod.hybrid.autoQuit=true
 ```
+
+## 7. Development & Maintainability Rules for Future Feature Agents
+
+1. **Module Ownership & Placement**
+   - Put shared environment/fog/dimension logic in `EnvironmentState`, per-frame transient data in `FrameLightingContext`, bloom/exposure/tonemap presentation in `PostProcessManager`, rigid-body entity motion tracking in `MovingEntityTracker`, screenshot capture/auto-quit in `HybridScreenshotHelper`, and upscaler dispatch/reactive extraction in `UpscalerManager`.
+   - Do **not** dump unrelated helpers or static `MappedBuffer`s into `HybridWorldRenderer` or `ShadowMap`.
+
+2. **Java ↔ GLSL Interface Contracts**
+   - Always write parameter SSBOs using `PerFrameParamBuffer` + `ParamWriter` ending with `.finish(PARAMS_BYTES)`.
+   - Always define and update canonical field macros in `shaders/include/hybrid/params.glsl` — never declare truncated prefix copies of parameter blocks in individual shaders.
+   - Keep `ShaderContractTest` and §4 of this file in sync with every layout change in the same commit.
+
+3. **GLSL Sharing vs. Intentional Specialization**
+   - Place pure leaf math, RNG, sanitization, atmosphere, water waves/optics, and sub-voxel geometry in `shaders/include/hybrid/*.glsl` with `#ifndef` include guards and `#extension GL_GOOGLE_include_directive : enable`.
+   - Keep specialized outer DDA loops separate; do not force unrelated raymarchers through bloated generic callbacks.
+   - **Always** sanitize NaN/Inf/negatives before `imageStore` to `B10G11R11_UFLOAT_PACK32` targets.
+   - **Never** nest heavy hit-shading inside outer DDA loops; keep `textureGather` footprints and coherent border checks in mind.
+
+4. **Vulkan Sync, Descriptors & Lifecycle**
+   - Use `VulkanImage` Sync2 batch helpers; never copy-paste ad-hoc `VkImageMemoryBarrier2` builders.
+   - Never call `Vulkan.waitIdle()` or `onResize()` inside UI callbacks or active render passes — schedule resizes via `scheduleRenderScaleResize()`.
+   - Never CPU-write single-buffered GPU SSBOs while frames are in flight (e.g., use `pendingExposureReset` for `exposureStateBuffer`).
+   - Preserve Window A/B overlap and `readInFragment = true` on the post-Window B barrier; keep compute `DescriptorSets` steady-state churn at `0`.
+   - Always pair renderer state changes and `GpuPassProfiler` begin/end brackets with `try/finally`.
+
+5. **Native C++ Upscaler Rules**
+   - Keep `upscaler_types.hpp` and `volk_loader_util.hpp` decoupled from backend implementation headers.
+   - Always hold the lifecycle mutex inside `dispatch()`, and check `volk` initialization return values.
+   - Bump `VKMOD_DLSS_PLUGIN_ABI_VERSION` and keep `struct_size` checks updated on every ABI edit (`dlss_plugin_api.h`).
+   - Never edit `Radiante/` or delete `native/upscaler/build/`; rebuild in-place via `cmake --build native/upscaler/build` with 0 `-Wall -Wextra` warnings.
+
+6. **Per-Frame Allocation, Performance & Verification Discipline**
+   - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
+   - Before every `git commit --no-gpg-sign`: validate all 36 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
