@@ -14,6 +14,8 @@ layout (binding = 0, std430) readonly buffer DirectLightParams {
     ivec4 lightGridOriginCell;
     ivec4 renderSize;
     ivec4 prevLightGridOriginDelta;
+    mat4 shadowVP_far;
+    vec4 farShadowCamOffset; // xyz = currCam - farCam, w = hasFarCascade
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -31,9 +33,13 @@ layout (binding = 11, r32f) uniform writeonly image2D outPrevDistHistory;
 layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outSunIrradiance;
 layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
+layout (binding = 16) uniform sampler2D shadowMapFar;
 
 bool sameMatClass(uint a, uint b) {
     if (a == 0u || b == 0u) {
+        return false;
+    }
+    if ((a == 8u) != (b == 8u)) {
         return false;
     }
     bool aFol = (a == 2u || a == 5u);
@@ -93,6 +99,17 @@ vec3 reconstructCamRelPos(vec2 uv, float depth) {
     return worldH.xyz / worldH.w;
 }
 
+float evalDirectionalEmitterWeight(vec3 lightPosGrid, vec3 lightToSurfDir) {
+    vec3 f = fract(lightPosGrid);
+    vec3 emitDir = vec3(0.0);
+    if (f.x < 0.08) emitDir.x = -1.0;
+    else if (f.x > 0.92) emitDir.x = 1.0;
+    else if (f.z < 0.08) emitDir.z = -1.0;
+    else if (f.z > 0.92) emitDir.z = 1.0;
+    else return 1.0;
+    return smoothstep(-0.02, 0.28, dot(lightToSurfDir, emitDir));
+}
+
 vec4 evalLightContribAndPdf(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 lightColor, float power, float radius) {
     vec3 toLight = lightPosCamRel - surfPos;
     float dist2 = dot(toLight, toLight);
@@ -106,17 +123,92 @@ vec4 evalLightContribAndPdf(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRe
     if (ndotl <= 0.0) {
         return vec4(0.0);
     }
+    float dirW = evalDirectionalEmitterWeight(lightPosCamRel + params.lightGridCamOffset.xyz, -L);
+    if (dirW <= 0.001) {
+        return vec4(0.0);
+    }
 
     float rRatio = dist / max(radius, 1.0);
     float r4 = rRatio * rRatio * rRatio * rRatio;
     float window = clamp(1.0 - r4, 0.0, 1.0);
     window *= window;
 
-    float atten = (power * 0.25) / (dist2 + 0.65) * window;
+    float atten = (power * 0.25) / (dist2 + 0.65) * window * dirW;
     vec3 rad = lightColor * (atten * ndotl);
     float lum = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 0.05);
     float pdf = lum * atten * ndotl;
     return vec4(rad, pdf);
+}
+
+vec2 computeShadowRpdb(mat4 vp, vec3 N, int res, float maxSlope) {
+    vec3 rx = vec3(vp[0][0], vp[1][0], vp[2][0]);
+    vec3 ry = vec3(vp[0][1], vp[1][1], vp[2][1]);
+    vec3 rz = vec3(vp[0][2], vp[1][2], vp[2][2]);
+    vec3 crossRYN = cross(ry, N);
+    vec3 crossNRX = cross(N, rx);
+    float denom = dot(rx, crossRYN);
+    if (abs(denom) < 1e-6) {
+        return vec2(0.0);
+    }
+    float texNdc = 2.0 / float(res);
+    float dzdu = dot(rz, crossRYN) * (texNdc / denom);
+    float dzdv = -dot(rz, crossNRX) * (texNdc / denom);
+    return clamp(vec2(dzdu, dzdv), vec2(-maxSlope), vec2(maxSlope));
+}
+
+float sampleShadowFar3x3(vec3 biasedPos, vec3 N, float ndotl, float skyLight, uint matId, float fallback) {
+    if (params.farShadowCamOffset.w < 0.5) {
+        return (skyLight <= 0.01) ? 0.0 : fallback;
+    }
+    vec4 sc = params.shadowVP_far * vec4(biasedPos + params.farShadowCamOffset.xyz, 1.0);
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return (skyLight <= 0.01) ? 0.0 : fallback;
+    }
+    const int resFar = 2048;
+    vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float bias = max(0.00038 * (1.0 - ndotl), 0.00012);
+    float refZ = ndc.z - bias;
+    vec2 shadowPx = baseUV * float(resFar) - 0.5;
+    ivec2 basePx = ivec2(round(shadowPx));
+    vec2 f = shadowPx - vec2(basePx);
+
+    if (skyLight <= 0.01) {
+        float cZ = texelFetch(shadowMapFar, clamp(basePx, ivec2(0), ivec2(resFar - 1)), 0).r;
+        if (refZ > cZ + 0.003) {
+            return 0.0;
+        }
+    }
+
+    vec2 dzduv = (matId != 2u && matId != 5u) ? computeShadowRpdb(params.shadowVP_far, N, resFar, 0.0012) : vec2(0.0);
+    float visSum = 0.0;
+    float wSum = 0.0;
+    float centerMapZ = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        float wy = max(0.0, 1.5 - abs(float(dy) - f.y));
+        int ty = clamp(basePx.y + dy, 0, resFar - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            float wx = max(0.0, 1.5 - abs(float(dx) - f.x));
+            int tx = clamp(basePx.x + dx, 0, resFar - 1);
+            float mapZ = texelFetch(shadowMapFar, ivec2(tx, ty), 0).r;
+            if (dx == 0 && dy == 0) {
+                centerMapZ = mapZ;
+            }
+            float tapRefZ = refZ + (float(dx) - f.x) * dzduv.x + (float(dy) - f.y) * dzduv.y;
+            float cmp = (tapRefZ <= mapZ) ? 1.0 : 0.0;
+            float w = wx * wy;
+            visSum += cmp * w;
+            wSum += w;
+        }
+    }
+    float vis = visSum / max(wSum, 1e-4);
+    if (centerMapZ >= 0.99999 && skyLight < 0.15) {
+        vis = min(vis, smoothstep(0.05, 0.45, skyLight));
+    }
+    float borderTarget = (skyLight <= 0.02) ? 0.0 : fallback;
+    float borderBlend = smoothstep(0.88, 1.0, edgeDist);
+    return mix(vis, borderTarget, borderBlend);
 }
 
 float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, uint matId, out vec3 outColorTint) {
@@ -133,7 +225,7 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
 
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return (skyLight <= 0.01) ? 0.0 : fallback;
+        return sampleShadowFar3x3(biasedPos, N, ndotl, skyLight, matId, fallback);
     }
 
     int res = max(params.renderSize.z, 1);
@@ -141,8 +233,8 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     float bias = max(0.00055 * (1.0 - ndotl), 0.00016);
     float refZ = ndc.z - bias;
 
-    // Smooth deterministic 5x5 Tent PCF over NEAREST depth texels (25 taps):
-    // centered on nearest texel via round() with tent radius 2.5 so all taps have positive weight.
+    // Smooth deterministic 5x5 Tent PCF over NEAREST depth texels (25 taps) with analytical RPDB
+    // and grazing-angle radius scaling to reduce half-res Halton-jitter shadow edge strobing.
     vec2 shadowPx = baseUV * float(res) - 0.5;
     ivec2 basePx = ivec2(round(shadowPx));
     vec2 f = shadowPx - vec2(basePx);
@@ -155,20 +247,26 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
         }
     }
 
+    vec3 V = -camRelPos / max(dist, 1e-4);
+    float filterScale = clamp(1.0 + dist * 0.012 * (1.0 - abs(dot(N, V))), 1.0, 1.85);
+    float tentRadius = 2.5 * filterScale;
+    vec2 dzduv = (matId != 2u && matId != 5u) ? computeShadowRpdb(params.shadowVP, N, res, 0.0018) : vec2(0.0);
+
     float visSum = 0.0;
     float wSum = 0.0;
     float centerMapZ = 0.0;
     for (int dy = -2; dy <= 2; ++dy) {
-        float wy = max(0.0, 2.5 - abs(float(dy) - f.y));
+        float wy = max(0.0, tentRadius - abs(float(dy) * filterScale - f.y));
         int ty = clamp(basePx.y + dy, 0, res - 1);
         for (int dx = -2; dx <= 2; ++dx) {
-            float wx = max(0.0, 2.5 - abs(float(dx) - f.x));
+            float wx = max(0.0, tentRadius - abs(float(dx) * filterScale - f.x));
             int tx = clamp(basePx.x + dx, 0, res - 1);
             float mapZ = texelFetch(shadowMap, ivec2(tx, ty), 0).r;
             if (dx == 0 && dy == 0) {
                 centerMapZ = mapZ;
             }
-            float cmp = (refZ <= mapZ) ? 1.0 : 0.0;
+            float tapRefZ = refZ + (float(dx) - f.x) * dzduv.x + (float(dy) - f.y) * dzduv.y;
+            float cmp = (tapRefZ <= mapZ) ? 1.0 : 0.0;
             float w = wx * wy;
             visSum += cmp * w;
             wSum += w;
@@ -179,8 +277,10 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
         vis = min(vis, smoothstep(0.05, 0.45, skyLight));
     }
 
-    float borderTarget = (skyLight <= 0.02) ? 0.0 : fallback;
-    float borderBlend = smoothstep(0.86, 1.0, edgeDist);
+    float borderBlend = smoothstep(0.88, 1.0, edgeDist);
+    float borderTarget = (borderBlend > 0.001)
+            ? sampleShadowFar3x3(biasedPos, N, ndotl, skyLight, matId, fallback)
+            : vis;
     if (params.renderSize.w != 0 && vis > 0.001) {
         vec3 cTint = texture(coloredShadowMap, baseUV).rgb;
         outColorTint = mix(cTint, vec3(1.0), borderBlend);

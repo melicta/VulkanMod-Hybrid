@@ -28,8 +28,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class DirectLightManager {
 
-    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 = 272 bytes
-    private static final int PARAMS_BYTES = 272;
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 352 bytes
+    private static final int PARAMS_BYTES = 352;
 
     private int width;
     private int height;
@@ -75,6 +75,7 @@ public class DirectLightManager {
     private ImageDescriptor dOutPrevDistDesc;
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
+    private ImageDescriptor dShadowFarDesc;
 
     private final VulkanImage[] temporalReadBatch = new VulkanImage[3];
     private final VulkanImage[] temporalWriteBatch = new VulkanImage[2];
@@ -180,6 +181,7 @@ public class DirectLightManager {
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dShadowFarDesc = new ImageDescriptor(16, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.directPipeline = ComputePipeline.builder("direct_lighting")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/direct_lighting.comp")
@@ -198,6 +200,7 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutSunDesc)
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
+                .addImageDescriptor(this.dShadowFarDesc)
                 .build();
     }
 
@@ -301,6 +304,7 @@ public class DirectLightManager {
         this.dOutSunDesc.setImage(this.sunIrradiance);
         this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
+        this.dShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
 
         this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
     }
@@ -458,6 +462,17 @@ public class DirectLightManager {
             MemoryUtil.memPutInt(ptr + 264L, 0);
         }
         MemoryUtil.memPutInt(ptr + 268L, 0);
+
+        // offset 272: shadowVP_far (64 bytes)
+        FloatBuffer farFb = MemoryUtil.memFloatBuffer(ptr + 272L, 16);
+        shadowMap.getFarShadowVPMatrix().get(0, farFb);
+
+        // offset 336: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
+        Vector3f farOff = shadowMap.getFarCamOffset();
+        MemoryUtil.memPutFloat(ptr + 336L, farOff.x);
+        MemoryUtil.memPutFloat(ptr + 340L, farOff.y);
+        MemoryUtil.memPutFloat(ptr + 344L, farOff.z);
+        MemoryUtil.memPutFloat(ptr + 348L, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f);
     }
 
     private void freeImages() {

@@ -27,6 +27,8 @@ layout (binding = 0, std430) readonly buffer VolumetricParams {
     vec4 blockFogFrac;
     vec4 blockFogParams;
     vec4 envFogColorAndStrength;
+    mat4 shadowVP_far;
+    vec4 farShadowCamOffset; // xyz = currCam - farCam, w = hasFarCascade
 } params;
 
 layout (binding = 1) uniform sampler2D shadowMap;
@@ -34,6 +36,7 @@ layout (binding = 2) uniform sampler3D inFroxelPrev;
 
 layout (binding = 3, rgba16f) uniform writeonly image3D outFroxelRaw;
 layout (binding = 4) uniform usampler3D voxelOccupancy;
+layout (binding = 5) uniform sampler2D shadowMapFar;
 
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
@@ -68,6 +71,27 @@ float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
     return (worldY < 58.0) ? 0.0 : 0.40;
 }
 
+float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
+    if (params.farShadowCamOffset.w < 0.5) {
+        return evalVoxelSunFallback(camRelPos, sunDir);
+    }
+    vec4 sc = params.shadowVP_far * vec4(camRelPos + params.farShadowCamOffset.xyz, 1.0);
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return evalVoxelSunFallback(camRelPos, sunDir);
+    }
+    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float mapZ = texture(shadowMapFar, suv).r;
+    if (mapZ >= 0.99999) {
+        return evalVoxelSunFallback(camRelPos, sunDir);
+    }
+    float vis = ((ndc.z - 0.00055) <= mapZ) ? 1.0 : 0.0;
+    float borderBlend = smoothstep(0.88, 1.0, max(edgeDist, ndc.z));
+    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir) : 0.0;
+    return mix(vis, fallback, borderBlend);
+}
+
 float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     if (params.sunColorAndIntensity.w <= 0.001) {
         return 0.0;
@@ -76,18 +100,18 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalVoxelSunFallback(camRelPos, sunDir);
+        return evalFarShadowSingleTap(camRelPos, sunDir);
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMap, suv).r;
     if (mapZ >= 0.99999) {
-        return evalVoxelSunFallback(camRelPos, sunDir);
+        return evalFarShadowSingleTap(camRelPos, sunDir);
     }
     float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
     float zFade = smoothstep(0.86, 1.0, ndc.z);
     float borderBlend = max(xyFade, zFade);
-    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir) : 0.0;
+    float fallback = (borderBlend > 0.001) ? evalFarShadowSingleTap(camRelPos, sunDir) : 0.0;
     return mix(vis, fallback, borderBlend);
 }
 

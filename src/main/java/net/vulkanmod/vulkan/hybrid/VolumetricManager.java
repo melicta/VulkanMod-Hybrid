@@ -46,8 +46,9 @@ public class VolumetricManager {
     private static final int CLOUD_NOISE_DIM = 64;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
-    // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16) = 448 bytes
-    private static final int PARAMS_BYTES = 448;
+    // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
+    // + far shadow cascade: mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 528 bytes
+    private static final int PARAMS_BYTES = 528;
 
     private int renderWidth;
     private int renderHeight;
@@ -89,6 +90,7 @@ public class VolumetricManager {
     private ImageDescriptor fInFroxelDesc;
     private ImageDescriptor fOutFroxelDesc;
     private ImageDescriptor fVoxelOccDesc;
+    private ImageDescriptor fShadowFarDesc;
 
     private ComputePipeline froxelRaymarchPipeline;
     private StorageBufferDescriptor rParamsDesc;
@@ -235,6 +237,7 @@ public class VolumetricManager {
         this.fInFroxelDesc = new ImageDescriptor(2, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fOutFroxelDesc = new ImageDescriptor(3, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.fVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fShadowFarDesc = new ImageDescriptor(5, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.froxelInjectPipeline = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -243,6 +246,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fInFroxelDesc)
                 .addImageDescriptor(this.fOutFroxelDesc)
                 .addImageDescriptor(this.fVoxelOccDesc)
+                .addImageDescriptor(this.fShadowFarDesc)
                 .build();
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -406,6 +410,7 @@ public class VolumetricManager {
         this.fInFroxelDesc.setImage(this.froxelRaw[prevPing]);
         this.fOutFroxelDesc.setImage(this.froxelRaw[this.ping]);
         this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.fShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
 
         this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
     }
@@ -720,6 +725,17 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 436L, this.envFogRgbScratch[1]);
         MemoryUtil.memPutFloat(ptr + 440L, this.envFogRgbScratch[2]);
         MemoryUtil.memPutFloat(ptr + 444L, nightVisionScale);
+
+        // offset 448: shadowVP_far (64 bytes)
+        FloatBuffer farFb = MemoryUtil.memFloatBuffer(ptr + 448L, 16);
+        shadowMap.getFarShadowVPMatrix().get(0, farFb);
+
+        // offset 512: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
+        Vector3f farOff = shadowMap.getFarCamOffset();
+        MemoryUtil.memPutFloat(ptr + 512L, farOff.x);
+        MemoryUtil.memPutFloat(ptr + 516L, farOff.y);
+        MemoryUtil.memPutFloat(ptr + 520L, farOff.z);
+        MemoryUtil.memPutFloat(ptr + 524L, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f);
     }
 
     private void updateCameraCells(double camX, double camY, double camZ) {

@@ -76,8 +76,10 @@ import static org.lwjgl.vulkan.KHRSynchronization2.*;
 public class ShadowMap {
 
     public static final int RESOLUTION = HybridConfig.SHADOW_RESOLUTION;
+    public static final int FAR_RESOLUTION = 2048;
     public static final int COLORED_RESOLUTION = 1024;
     public static final float DISTANCE = HybridConfig.SHADOW_DISTANCE;
+    public static final float FAR_DISTANCE = 256.0f;
     public static final int DEPTH_FORMAT = VK_FORMAT_D16_UNORM;
     public static final int COLORED_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -85,6 +87,9 @@ public class ShadowMap {
     // while 112m behind/below camera drops irrelevant far/underground sections and boosts D16 precision (4.6mm/ULP).
     private static final float SHADOW_Z_NEAR = -192.0f;
     private static final float SHADOW_Z_FAR = 112.0f;
+    private static final float FAR_Z_NEAR = -320.0f;
+    private static final float FAR_Z_FAR = 160.0f;
+    private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
     private static final long TICK_IDLE_THRESHOLD_NS = 250_000_000L;
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 32; // vec4 minCamRel + vec4 maxCamRel
@@ -96,7 +101,21 @@ public class ShadowMap {
     private final Matrix4f shadowView = new Matrix4f();
     private final Matrix4f shadowProj = new Matrix4f();
     private final Matrix4f shadowVP = new Matrix4f();
+    private final Matrix4f farShadowView = new Matrix4f();
+    private final Matrix4f farShadowProj = new Matrix4f();
+    private final Matrix4f farShadowVP = new Matrix4f();
     private final Vector3f sunDirection = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
+    private final Vector3f shadowSunDir = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
+    private boolean shadowSunInitialized = false;
+    private boolean shadowSunStepped = true;
+    private float prevShadowRawElevSign = 1.0f;
+    private double anchorX, anchorY, anchorZ;
+    private boolean hasAnchor = false;
+    private double farCamX, farCamY, farCamZ;
+    private final Vector3f farCamOffset = new Vector3f();
+    private boolean farInitialized = false;
+    private boolean farActive = false;
+    private int farFrameCounter = 0;
     private final Vector3f sunColor = new Vector3f(1.0f, 0.95f, 0.88f);
     private float rawSunElevation = 0.9f;
     private float sunIntensity = 3.0f;
@@ -105,9 +124,9 @@ public class ShadowMap {
     private long lastMatrixUpdateNs = 0L;
     private boolean daylightAdvancing = false;
     private double smoothDayTime = 0.0;
-    private double estimatedTps = 20.0;
 
     private VulkanImage depthImage;
+    private VulkanImage farDepthImage;
     private VulkanImage coloredShadowImage;
     private long shadowSampler;
     private long atlasCutoutSampler;
@@ -118,6 +137,7 @@ public class ShadowMap {
     private StorageBuffer[] proxyBuffers;
     private GraphicsPipeline coloredShadowPipeline;
     private IndirectBuffer[] indirectBuffers;
+    private IndirectBuffer[] farIndirectBuffers;
 
     private StaticQueue<RenderSection>[] areaQueues = new StaticQueue[0];
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
@@ -243,9 +263,18 @@ public class ShadowMap {
                 .setClamp(true)
                 .createVulkanImage();
 
+        this.farDepthImage = VulkanImage.builder(FAR_RESOLUTION, FAR_RESOLUTION)
+                .setName("Hybrid ShadowMapFar")
+                .setFormat(DEPTH_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+
         this.shadowSampler = SamplerManager.getSampler(false, false, 0, false, 0);
         this.atlasCutoutSampler = SamplerManager.getSampler(false, false, 0, false, 0);
         this.depthImage.setSampler(this.shadowSampler);
+        this.farDepthImage.setSampler(this.shadowSampler);
 
         PipelineConfig config = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_terrain")
@@ -351,6 +380,7 @@ public class ShadowMap {
             this.sunIntensity = 0.0f;
             this.rawSunElevation = -1.0f;
             this.hasColoredGlassInRange = false;
+            this.farActive = false;
             clearShadowImagesIfNeeded(!this.clearedForNoSky);
             this.clearedForNoSky = true;
             return;
@@ -360,17 +390,25 @@ public class ShadowMap {
         WorldRenderer worldRenderer = WorldRenderer.getInstance();
         SectionGrid sectionGrid = worldRenderer.getSectionGrid();
         if (sectionGrid == null) {
+            this.farActive = false;
             clearShadowImagesIfNeeded(false);
             return;
         }
 
+        int levelMinY = level.getMinY();
         updateShadowMatrix(level, camX, camY, camZ, partialTick);
-        gatherVisibleSections(sectionGrid, camX, camY, camZ);
+        this.farCamOffset.set((float) (camX - this.farCamX), (float) (camY - this.farCamY), (float) (camZ - this.farCamZ));
+        boolean refreshFar = this.farDepthImage != null
+                && (!this.farInitialized
+                    || this.shadowSunStepped
+                    || (this.farFrameCounter & 3) == 0
+                    || this.farCamOffset.lengthSquared() > 64.0f
+                    || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+        this.farFrameCounter++;
 
         Renderer renderer = Renderer.getInstance();
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         int frameIndex = Renderer.getCurrentFrame();
-        int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
 
         renderer.endRenderPass(cmd);
         renderer.setActiveTargetSignature(2);
@@ -378,11 +416,53 @@ public class ShadowMap {
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
         Renderer.pushDebugSection("Hybrid_ShadowMap");
 
+        // Cascade 1 (Far, amortized 2048^2, up to +-256m)
+        if (refreshFar) {
+            Minecraft mc = Minecraft.getInstance();
+            float renderDistBlocks = (mc != null && mc.options != null)
+                    ? mc.options.getEffectiveRenderDistance() * 16.0f
+                    : FAR_DISTANCE;
+            float farDist = Math.clamp(renderDistBlocks, 96.0f, FAR_DISTANCE);
+            buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, farDist, FAR_RESOLUTION, FAR_Z_NEAR, FAR_Z_FAR,
+                    this.farShadowView, this.farShadowProj, this.farShadowVP);
+            this.farCamX = camX;
+            this.farCamY = camY;
+            this.farCamZ = camZ;
+            this.farCamOffset.zero();
+            this.farInitialized = true;
+            this.farActive = true;
+
+            gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
+                    farDist, FAR_Z_NEAR, FAR_Z_FAR, this.farShadowView, this.farShadowVP, false);
+            this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
+            try (MemoryStack stack = stackPush()) {
+                boolean prevDyn = renderer.isDynamicRenderingActive();
+                beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                try {
+                    drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex));
+                } finally {
+                    try {
+                        vkCmdEndRenderingKHR(cmd);
+                    } finally {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+                transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
+            }
+            clearAreaQueues();
+            this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+        }
+
+        // Cascade 0 (Near, every frame, 4096^2, +-64m)
+        gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
+                DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, true);
+        int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+
         try (MemoryStack stack = stackPush()) {
             boolean prevDyn = renderer.isDynamicRenderingActive();
-            beginDynamicRendering(cmd, stack);
+            beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
             try {
-                drawShadowGeometry(renderer, cmd, camX, camY, camZ);
+                drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
                 drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
             } finally {
                 try {
@@ -391,7 +471,7 @@ public class ShadowMap {
                     renderer.setDynamicRenderingActive(prevDyn);
                 }
             }
-            transitionToShaderRead(cmd, stack);
+            transitionDepthToShaderRead(cmd, stack, this.depthImage);
 
             boolean needColoredClear = this.hasColoredGlassInRange
                     || this.prevHasColoredGlass
@@ -430,7 +510,13 @@ public class ShadowMap {
         this.lastMatrixUpdateNs = 0L;
         this.daylightAdvancing = false;
         this.smoothDayTime = 0.0;
-        this.estimatedTps = 20.0;
+        this.shadowSunInitialized = false;
+        this.shadowSunStepped = true;
+        this.hasAnchor = false;
+        this.farInitialized = false;
+        this.farActive = false;
+        this.farFrameCounter = 0;
+        this.farCamOffset.zero();
         this.coloredClearedOnce = false;
         this.prevHasColoredGlass = false;
         this.hasColoredGlassInRange = false;
@@ -440,9 +526,11 @@ public class ShadowMap {
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
         boolean needDepthClear = forceDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED;
+        boolean needFarDepthClear = this.farDepthImage != null
+                && (forceDepthClear || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         boolean needColorClear = this.coloredShadowImage != null
                 && (!this.coloredClearedOnce || this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
-        if (!needDepthClear && !needColorClear) {
+        if (!needDepthClear && !needFarDepthClear && !needColorClear) {
             return;
         }
         Renderer renderer = Renderer.getInstance();
@@ -452,7 +540,7 @@ public class ShadowMap {
         try (MemoryStack stack = stackPush()) {
             if (needDepthClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDynamicRendering(cmd, stack);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
                 try {
                     // Clear-only pass
                 } finally {
@@ -462,7 +550,21 @@ public class ShadowMap {
                         renderer.setDynamicRenderingActive(prevDyn);
                     }
                 }
-                transitionToShaderRead(cmd, stack);
+                transitionDepthToShaderRead(cmd, stack, this.depthImage);
+            }
+            if (needFarDepthClear) {
+                boolean prevDyn = renderer.isDynamicRenderingActive();
+                beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                try {
+                    // Clear-only pass
+                } finally {
+                    try {
+                        vkCmdEndRenderingKHR(cmd);
+                    } finally {
+                        renderer.setDynamicRenderingActive(prevDyn);
+                    }
+                }
+                transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
             }
             if (needColorClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
@@ -501,7 +603,6 @@ public class ShadowMap {
             this.lastDayTimeAdvanceNs = nowNs;
             this.daylightAdvancing = false;
             this.smoothDayTime = (double) dayTime;
-            this.estimatedTps = 20.0;
         } else if (paused) {
             this.lastDayTimeAdvanceNs = nowNs;
             if (dayTime != this.lastDayTime) {
@@ -511,11 +612,6 @@ public class ShadowMap {
         } else {
             long delta = dayTime - this.lastDayTime;
             if (delta > 0L && delta <= 2L) {
-                double tickElapsedSec = (nowNs - this.lastDayTimeAdvanceNs) * 1.0e-9;
-                if (this.daylightAdvancing && tickElapsedSec >= 0.001 && tickElapsedSec <= 0.5) {
-                    double instTps = Math.clamp((double) delta / tickElapsedSec, 1.0, 20.0);
-                    this.estimatedTps = this.estimatedTps * 0.85 + instTps * 0.15;
-                }
                 this.lastDayTime = dayTime;
                 this.lastDayTimeAdvanceNs = nowNs;
                 this.daylightAdvancing = true;
@@ -529,12 +625,15 @@ public class ShadowMap {
             }
 
             if (this.daylightAdvancing && dtSec > 0.0) {
-                this.smoothDayTime += dtSec * this.estimatedTps;
-                // Frame-rate-independent exponential drift nudge bounded within the current tick interval.
+                // Smooth nominal-20-TPS PLL without frame-quantized estimatedTps wobble or 20Hz hard clamping.
+                this.smoothDayTime += dtSec * 20.0;
                 double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
-                double nudgeAlpha = 1.0 - Math.exp(-2.0 * dtSec);
-                this.smoothDayTime += drift * nudgeAlpha;
-                this.smoothDayTime = Math.clamp(this.smoothDayTime, (double) dayTime, (double) dayTime + 1.0);
+                if (Math.abs(drift) > 20.0) {
+                    this.smoothDayTime = (double) dayTime;
+                } else {
+                    double nudgeAlpha = 1.0 - Math.exp(-1.5 * dtSec);
+                    this.smoothDayTime += drift * nudgeAlpha;
+                }
             }
         }
         double smoothDayTime = this.smoothDayTime;
@@ -576,28 +675,55 @@ public class ShadowMap {
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 4L, this.sunDirection.y);
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 8L, this.sunDirection.z);
 
-        // Always use constant up = (0, 0, 1) (|sunDirection.z| <= 0.22) to eliminate
-        // the 4x/day 45-90 degree shadow-map rotation snap when |sunDirection.y| crosses 0.95.
+        // Quantize shadow-map sun direction in ~0.14 deg steps while keeping sky sunDirection smooth,
+        // so light-space texel snapping stays mathematically rock-solid between steps.
+        float elevSign = this.rawSunElevation > 0.0f ? 1.0f : -1.0f;
+        this.shadowSunStepped = !this.shadowSunInitialized
+                || elevSign != this.prevShadowRawElevSign
+                || this.shadowSunDir.dot(this.sunDirection) < SHADOW_SUN_STEP_COS;
+        if (this.shadowSunStepped) {
+            this.shadowSunDir.set(this.sunDirection);
+            this.prevShadowRawElevSign = elevSign;
+            this.shadowSunInitialized = true;
+        }
+
+        // Hysteresis local anchor (snapped to 64 blocks, only updated when > 128m away)
+        // prevents world-origin lever arm from amplifying sun rotation errors at high coordinates.
+        if (!this.hasAnchor
+                || Math.abs(camX - this.anchorX) > 128.0
+                || Math.abs(camY - this.anchorY) > 128.0
+                || Math.abs(camZ - this.anchorZ) > 128.0) {
+            this.anchorX = Math.floor(camX / 64.0) * 64.0;
+            this.anchorY = Math.floor(camY / 64.0) * 64.0;
+            this.anchorZ = Math.floor(camZ / 64.0) * 64.0;
+            this.hasAnchor = true;
+            this.farInitialized = false;
+        }
+
+        buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, DISTANCE, RESOLUTION, SHADOW_Z_NEAR, SHADOW_Z_FAR,
+                this.shadowView, this.shadowProj, this.shadowVP);
+        this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+    }
+
+    private void buildSnappedOrthoMatrix(
+            Vector3f sunDir, double camX, double camY, double camZ,
+            float distance, int resolution, float zNear, float zFar,
+            Matrix4f outView, Matrix4f outProj, Matrix4f outVP
+    ) {
         final double upX = 0.0;
         final double upY = 0.0;
         final double upZ = 1.0;
 
-        this.shadowView.identity().lookAlong(
-                -this.sunDirection.x, -this.sunDirection.y, -this.sunDirection.z,
-                (float) upX, (float) upY, (float) upZ
-        );
+        outView.identity().lookAlong(-sunDir.x, -sunDir.y, -sunDir.z, (float) upX, (float) upY, (float) upZ);
 
-        // Compute camera position in light space using double-precision basis vectors matching lookAlong
-        // (no 256-block anchor modulus that causes a 1-frame phase jump every 256 blocks).
-        double fx = -this.sunDirection.x;
-        double fy = -this.sunDirection.y;
-        double fz = -this.sunDirection.z;
+        double fx = -sunDir.x;
+        double fy = -sunDir.y;
+        double fz = -sunDir.z;
         double invFLen = 1.0 / Math.sqrt(fx * fx + fy * fy + fz * fz);
         fx *= invFLen;
         fy *= invFLen;
         fz *= invFLen;
 
-        // right = normalize(f x up)
         double rx = fy * upZ - fz * upY;
         double ry = fz * upX - fx * upZ;
         double rz = fx * upY - fy * upX;
@@ -606,84 +732,82 @@ public class ShadowMap {
         ry *= invRLen;
         rz *= invRLen;
 
-        // u = right x f
         double ux = ry * fz - rz * fy;
         double uy = rz * fx - rx * fz;
         double uz = rx * fy - ry * fx;
 
-        double rawLightX = rx * camX + ry * camY + rz * camZ;
-        double rawLightY = ux * camX + uy * camY + uz * camZ;
+        double relCamX = camX - this.anchorX;
+        double relCamY = camY - this.anchorY;
+        double relCamZ = camZ - this.anchorZ;
+        double rawLightX = rx * relCamX + ry * relCamY + rz * relCamZ;
+        double rawLightY = ux * relCamX + uy * relCamY + uz * relCamZ;
 
-        double texelSize = (2.0 * DISTANCE) / RESOLUTION;
+        double texelSize = (2.0 * distance) / resolution;
         double snappedLightX = Math.floor(rawLightX / texelSize) * texelSize;
         double snappedLightY = Math.floor(rawLightY / texelSize) * texelSize;
-        // Shadow vertices are camera-relative (P - C), so lightPos = R*(P - C) + offset = R*P - raw + offset.
-        // Setting offset = raw - snapped leaves -snapped (an exact integer multiple of texelSize).
         float offsetX = (float) (rawLightX - snappedLightX);
         float offsetY = (float) (rawLightY - snappedLightY);
 
-        this.shadowView.m30(offsetX);
-        this.shadowView.m31(offsetY);
-        this.shadowView.m32(0.0f);
+        outView.m30(offsetX);
+        outView.m31(offsetY);
+        outView.m32(0.0f);
 
-        this.shadowProj.identity().orthoSymmetric(2.0f * DISTANCE, 2.0f * DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, true);
-        this.shadowProj.mul(this.shadowView, this.shadowVP);
-        this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+        outProj.identity().orthoSymmetric(2.0f * distance, 2.0f * distance, zNear, zFar, true);
+        outProj.mul(outView, outVP);
     }
 
-    private void gatherVisibleSections(SectionGrid sectionGrid, double camX, double camY, double camZ) {
+    private void gatherVisibleSectionsForFrustum(
+            SectionGrid sectionGrid, int levelMinY,
+            double camX, double camY, double camZ,
+            float distance, float zNear, float zFar,
+            Matrix4f viewMat, Matrix4f vpMat, boolean collectColored
+    ) {
         int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
         int camSecX = Mth.floor(camX) >> 4;
         int camSecZ = Mth.floor(camZ) >> 4;
         int gridHeight = sectionGrid.getGridHeight();
 
-        // Compute exact world-space XZ bounds of the asymmetric orthographic shadow frustum
-        // ([-DISTANCE, +DISTANCE]^2 x [-SHADOW_Z_FAR, -SHADOW_Z_NEAR] in shadowView space)
-        // so low-angle sun occluders up to 192m toward +sunDirection are captured while sections
-        // far behind the camera are skipped.
-        final float vm00 = this.shadowView.m00(), vm01 = this.shadowView.m01(), vm02 = this.shadowView.m02();
-        final float vm20 = this.shadowView.m20(), vm21 = this.shadowView.m21(), vm22 = this.shadowView.m22();
-        final float halfSpanX = DISTANCE * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f;
-        final float halfSpanZ = DISTANCE * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f;
-        final float zMinX = Math.min(-SHADOW_Z_FAR * vm02, -SHADOW_Z_NEAR * vm02);
-        final float zMaxX = Math.max(-SHADOW_Z_FAR * vm02, -SHADOW_Z_NEAR * vm02);
-        final float zMinZ = Math.min(-SHADOW_Z_FAR * vm22, -SHADOW_Z_NEAR * vm22);
-        final float zMaxZ = Math.max(-SHADOW_Z_FAR * vm22, -SHADOW_Z_NEAR * vm22);
+        final float vm00 = viewMat.m00(), vm01 = viewMat.m01(), vm02 = viewMat.m02();
+        final float vm20 = viewMat.m20(), vm21 = viewMat.m21(), vm22 = viewMat.m22();
+        final float halfSpanX = distance * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f;
+        final float halfSpanZ = distance * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f;
+        final float zMinX = Math.min(-zFar * vm02, -zNear * vm02);
+        final float zMaxX = Math.max(-zFar * vm02, -zNear * vm02);
+        final float zMinZ = Math.min(-zFar * vm22, -zNear * vm22);
+        final float zMaxZ = Math.max(-zFar * vm22, -zNear * vm22);
 
         int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - halfSpanX + zMinX) >> 4);
         int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + halfSpanX + zMaxX) >> 4);
         int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - halfSpanZ + zMinZ) >> 4);
         int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + halfSpanZ + zMaxZ) >> 4);
 
-        // Precompute shadowVP rows and section half-extents (8 blocks) for exact ortho frustum culling.
-        final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
-        final float m01 = this.shadowVP.m01(), m11 = this.shadowVP.m11(), m21 = this.shadowVP.m21(), m31 = this.shadowVP.m31();
-        final float m02 = this.shadowVP.m02(), m12 = this.shadowVP.m12(), m22 = this.shadowVP.m22(), m32 = this.shadowVP.m32();
+        final float m00 = vpMat.m00(), m10 = vpMat.m10(), m20 = vpMat.m20(), m30 = vpMat.m30();
+        final float m01 = vpMat.m01(), m11 = vpMat.m11(), m21 = vpMat.m21(), m31 = vpMat.m31();
+        final float m02 = vpMat.m02(), m12 = vpMat.m12(), m22 = vpMat.m22(), m32 = vpMat.m32();
         final float ex = (Math.abs(m00) + Math.abs(m10) + Math.abs(m20)) * 8.0f + 0.001f;
         final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * 8.0f + 0.001f;
         final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * 8.0f + 0.001f;
 
-        // sunDirection.y >= 0.14 always shines downward, so sections strictly below camY - SHADOW_Z_FAR
-        // cannot cast shadows onto any visible receiver above that elevation.
-        final double sinSunY = Math.abs(this.sunDirection.y);
+        final double sinSunY = Math.abs(this.shadowSunDir.y);
         final double cosSunY = Math.sqrt(Math.max(0.0, 1.0 - sinSunY * sinSunY));
-        final double minCasterTopY = camY - (DISTANCE * cosSunY + SHADOW_Z_FAR * sinSunY) - 16.0;
+        final double minCasterTopY = camY - (distance * cosSunY + zFar * sinSunY) - 16.0;
+        final int minSecY = Math.max(0, (Mth.floor(minCasterTopY) - levelMinY) >> 4);
 
-        // Traverse front-to-back along +sunDirection (top-to-bottom in Y, sunward first in XZ)
-        // so surface terrain populates the Z-buffer first and underground caves are Hi-Z/Early-Z rejected.
-        final int stepX = this.sunDirection.x >= 0.0f ? -1 : 1;
+        final int stepX = this.shadowSunDir.x >= 0.0f ? -1 : 1;
         final int startX = stepX < 0 ? maxSecX : minSecX;
         final int endX = stepX < 0 ? minSecX - 1 : maxSecX + 1;
-        final int stepZ = this.sunDirection.z >= 0.0f ? -1 : 1;
+        final int stepZ = this.shadowSunDir.z >= 0.0f ? -1 : 1;
         final int startZ = stepZ < 0 ? maxSecZ : minSecZ;
         final int endZ = stepZ < 0 ? minSecZ - 1 : maxSecZ + 1;
 
         this.activeAreaCount = 0;
 
-        this.hasColoredGlassInRange = false;
+        if (collectColored) {
+            this.hasColoredGlassInRange = false;
+        }
         for (int sx = startX; sx != endX; sx += stepX) {
             for (int sz = startZ; sz != endZ; sz += stepZ) {
-                for (int sy = gridHeight - 1; sy >= 0; sy--) {
+                for (int sy = gridHeight - 1; sy >= minSecY; sy--) {
                     RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
                     if (section == null || section.isCompletelyEmpty()
                             || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz
@@ -691,7 +815,6 @@ public class ShadowMap {
                         continue;
                     }
 
-                    // Exact orthographic light-frustum AABB cull in camera-relative space.
                     float dx = (float) ((section.xOffset + 8.0) - camX);
                     float dy = (float) ((section.yOffset + 8.0) - camY);
                     float dz = (float) ((section.zOffset + 8.0) - camZ);
@@ -719,20 +842,20 @@ public class ShadowMap {
                     }
                     queue.add(section);
 
-                    VoxelSectionData vox = section.getVoxelSectionData();
-                    if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
-                        getColoredQueueForArea(area).add(section);
-                        this.hasColoredGlassInRange = true;
+                    if (collectColored) {
+                        VoxelSectionData vox = section.getVoxelSectionData();
+                        if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                            getColoredQueueForArea(area).add(section);
+                            this.hasColoredGlassInRange = true;
+                        }
                     }
                 }
             }
         }
 
-        // Insertion-sort activeAreas front-to-back along +sunDirection so upper/sunward ChunkAreas
-        // populate Hi-Z before underground/farther ChunkAreas are rasterized.
-        final float sdx = this.sunDirection.x;
-        final float sdy = this.sunDirection.y;
-        final float sdz = this.sunDirection.z;
+        final float sdx = this.shadowSunDir.x;
+        final float sdy = this.shadowSunDir.y;
+        final float sdz = this.shadowSunDir.z;
         for (int i = 1; i < this.activeAreaCount; i++) {
             ChunkArea key = this.activeAreas[i];
             var kp = key.getPosition();
@@ -799,15 +922,15 @@ public class ShadowMap {
         this.activeAreaCount = 0;
     }
 
-    private void beginDynamicRendering(VkCommandBuffer cmd, MemoryStack stack) {
-        int currentLayout = this.depthImage.getCurrentLayout();
+    private void beginDepthDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target, int resolution) {
+        int currentLayout = target.getCurrentLayout();
         long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
                 : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
 
         // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED with srcAccess=0
         // to allow hardware fast-clear / ZCull metadata discard.
-        this.depthImage.transitionLayout2(
+        target.transitionLayout2(
                 stack, cmd,
                 srcStage, 0L,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
@@ -817,7 +940,7 @@ public class ShadowMap {
 
         VkRenderingAttachmentInfo depthAttachment = VkRenderingAttachmentInfo.calloc(stack);
         depthAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
-        depthAttachment.imageView(this.depthImage.getImageView());
+        depthAttachment.imageView(target.getImageView());
         depthAttachment.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
         depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
@@ -825,7 +948,7 @@ public class ShadowMap {
 
         VkRect2D renderArea = VkRect2D.malloc(stack);
         renderArea.offset().set(0, 0);
-        renderArea.extent().set(RESOLUTION, RESOLUTION);
+        renderArea.extent().set(resolution, resolution);
 
         VkRenderingInfo renderingInfo = VkRenderingInfo.calloc(stack);
         renderingInfo.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
@@ -844,16 +967,16 @@ public class ShadowMap {
         try {
             VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
             viewport.x(0.0f);
-            viewport.y(RESOLUTION);
-            viewport.width(RESOLUTION);
-            viewport.height(-RESOLUTION);
+            viewport.y(resolution);
+            viewport.width(resolution);
+            viewport.height(-resolution);
             viewport.minDepth(0.0f);
             viewport.maxDepth(1.0f);
             vkCmdSetViewport(cmd, 0, viewport);
 
             VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
             scissor.offset().set(0, 0);
-            scissor.extent().set(RESOLUTION, RESOLUTION);
+            scissor.extent().set(resolution, resolution);
             vkCmdSetScissor(cmd, 0, scissor);
             needsCleanup = false;
         } finally {
@@ -869,7 +992,7 @@ public class ShadowMap {
         }
     }
 
-    private void drawShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ) {
+    private void drawShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ, IndirectBuffer indirectBuffer) {
         if (this.activeAreaCount == 0) {
             return;
         }
@@ -906,7 +1029,6 @@ public class ShadowMap {
             Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
             int maxAutoIndexCount = (int) (indexBuffer.getBufferSize() / indexBuffer.indexType.size);
 
-            IndirectBuffer indirectBuffer = getIndirectBuffer(Renderer.getCurrentFrame());
             indirectBuffer.reset();
 
             long currentTimeMs = System.currentTimeMillis();
@@ -981,8 +1103,8 @@ public class ShadowMap {
         }
     }
 
-    private void transitionToShaderRead(VkCommandBuffer cmd, MemoryStack stack) {
-        this.depthImage.transitionLayout2(
+    private void transitionDepthToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target) {
+        target.transitionLayout2(
                 stack, cmd,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
@@ -1406,7 +1528,33 @@ public class ShadowMap {
         return this.indirectBuffers[frameIndex];
     }
 
+    private IndirectBuffer getFarIndirectBuffer(int frameIndex) {
+        int framesNum = Renderer.getFramesNum();
+        if (this.farIndirectBuffers == null || this.farIndirectBuffers.length != framesNum) {
+            if (this.farIndirectBuffers != null) {
+                for (IndirectBuffer buf : this.farIndirectBuffers) {
+                    if (buf != null) {
+                        buf.scheduleFree();
+                    }
+                }
+            }
+            this.farIndirectBuffers = new IndirectBuffer[framesNum];
+            for (int i = 0; i < framesNum; i++) {
+                this.farIndirectBuffers[i] = new IndirectBuffer(262144, MemoryTypes.HOST_MEM);
+            }
+        }
+        return this.farIndirectBuffers[frameIndex];
+    }
+
     public void cleanUp() {
+        if (this.farIndirectBuffers != null) {
+            for (IndirectBuffer buf : this.farIndirectBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.farIndirectBuffers = null;
+        }
         if (this.indirectBuffers != null) {
             for (IndirectBuffer buf : this.indirectBuffers) {
                 if (buf != null) {
@@ -1444,6 +1592,10 @@ public class ShadowMap {
             this.depthImage.free();
             this.depthImage = null;
         }
+        if (this.farDepthImage != null) {
+            this.farDepthImage.free();
+            this.farDepthImage = null;
+        }
         if (this.coloredShadowImage != null) {
             this.coloredShadowImage.free();
             this.coloredShadowImage = null;
@@ -1453,6 +1605,22 @@ public class ShadowMap {
 
     public VulkanImage getDepthImage() {
         return this.depthImage;
+    }
+
+    public VulkanImage getFarDepthImage() {
+        return this.farDepthImage;
+    }
+
+    public Matrix4f getFarShadowVPMatrix() {
+        return this.farShadowVP;
+    }
+
+    public Vector3f getFarCamOffset() {
+        return this.farCamOffset;
+    }
+
+    public boolean isFarCascadeActive() {
+        return this.farActive;
     }
 
     public VulkanImage getColoredShadowImage() {
