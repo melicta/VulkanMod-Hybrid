@@ -40,6 +40,37 @@ layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
 // Must match MARCH_RANGE in block_fog_march.comp: half-res alpha stores
 // min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
 const float BLOCK_FOG_MARCH_RANGE = 32.0;
+const mat2 CAUSTIC_ROT = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
+
+vec2 causticHash22(ivec2 p) {
+    uvec2 q = uvec2(p) * uvec2(1597334673u, 3812015801u);
+    q = (q.x ^ q.y) * uvec2(1597334673u, 3812015801u);
+    return vec2(q & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float voronoiCaustic(vec2 p, float t) {
+    ivec2 n = ivec2(floor(p));
+    vec2 f = p - vec2(n);
+    float md = 1.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 g = ivec2(i, j);
+            vec2 h = causticHash22(n + g);
+            vec2 o = 0.5 + 0.42 * sin(t * 1.15 + 6.2831853 * h);
+            vec2 r = vec2(g) + o - f;
+            md = min(md, dot(r, r));
+        }
+    }
+    return sqrt(md);
+}
+
+float evalSurfaceCaustics(vec2 p, float t) {
+    float d1 = voronoiCaustic(p * 0.42 + vec2(t * 0.12, -t * 0.08), t);
+    float d2 = voronoiCaustic(CAUSTIC_ROT * p * 0.58 + vec2(-t * 0.09, t * 0.14), t * 1.15 + 3.1);
+    float w1 = pow(clamp(d1 * 1.35, 0.0, 1.0), 3.6);
+    float w2 = pow(clamp(d2 * 1.35, 0.0, 1.0), 3.6);
+    return clamp((w1 + w2) * 0.72, 0.0, 1.8);
+}
 
 // Depth-aware 2x2 upsample of the half-res block-fog layer. The half-res texels store
 // their marched distance in A, so taps that belong to a different depth layer (e.g. the
@@ -175,6 +206,7 @@ void main() {
     int dimMode = envFlags & 0xF;
     int fogMode = (envFlags >> 4) & 0xF;
     float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
+    float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
     vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
 
@@ -206,11 +238,12 @@ void main() {
             hdr = vec3(0.004, 0.005, 0.008);
         } else if (isUnderwater) {
             if (dimMode == 0) {
-                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-                hdr = mix(vec3(0.012, 0.07, 0.14), vec3(0.05, 0.28, 0.42), clamp(rayDir.y * 0.7 + 0.3, 0.0, 1.0)) * mix(0.25, 1.0, dayFactor);
-                float upSun = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor;
-                hdr += vec3(0.20, 0.70, 0.88) * upSun;
+                // Render real sky + clouds so underwater Snell's window stays bright at any depth.
+                hdr = evalAtmosphericSky(rayDir, albedoSample);
+                vec4 cloud = sampleCloudSafe(uv);
+                if (cloud.a >= 0.0) {
+                    hdr = hdr * cloud.a + cloud.rgb;
+                }
             } else {
                 hdr = dimBackdrop * 0.6;
             }
@@ -268,6 +301,24 @@ void main() {
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
         extraDist = max(worldDist - farD, 0.0);
 
+        if (isUnderwater && dimMode == 0 && matId != 0u) {
+            vec3 sun = texelFetch(sunIrradiance, px, 0).rgb;
+            float sunL = dot(sun, vec3(0.2126, 0.7152, 0.0722));
+            if (sunL > 0.002) {
+                vec4 nm = texelFetch(gNormalMat, px, 0);
+                vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
+                float upW = smoothstep(0.15, 0.65, N.y);
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
+                vec3 refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
+                vec3 wPos = params.camWorldPosAndTime.xyz + camRelPos;
+                vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
+                float caust = evalSurfaceCaustics(cUV, params.camWorldPosAndTime.w);
+                vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+                hdr += albedoLinear * sun * (max(caust - 0.12, 0.0) * upW * exp(-worldDist * 0.06) * 0.85);
+            }
+        }
+
         if (fogMode == 2) {
             hdr *= exp(-0.55 * worldDist);
         } else if (fogMode == 3) {
@@ -277,7 +328,7 @@ void main() {
         } else if (fogMode == 5) {
             hdr *= exp(-0.20 * worldDist);
         } else if (isUnderwater) {
-            vec3 waterAbs = exp(-vec3(0.18, 0.055, 0.03) * worldDist);
+            vec3 waterAbs = pow(vec3(0.10, 0.56, 0.94), vec3(worldDist * 0.045));
             hdr *= waterAbs;
         }
     }
@@ -307,7 +358,7 @@ void main() {
                 vec3 abyss;
                 if (dimMode == 0) {
                     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-                    abyss = vec3(0.015, 0.09, 0.18) * mix(0.25, 1.0, dayFactor);
+                    abyss = vec3(0.005, 0.044, 0.092) * mix(0.20, 1.0, dayFactor) * mix(0.12, 1.0, smoothstep(0.02, 0.35, eyeSkyLight));
                 } else {
                     abyss = dimBackdrop * 0.45;
                 }
@@ -344,7 +395,7 @@ void main() {
 
     // Near-field block-light in-scatter is already integrated with its own camera
     // transmittance, so it is added on top of the far/ambient fog (never double attenuated).
-    if (params.blockFogParams.y > 0.5 && fogMode < 2) {
+    if ((params.blockFogParams.y > 0.5 || (isUnderwater && dimMode == 0)) && fogMode < 2) {
         hdr += sampleBlockFogUpsampled(px, worldDist, isSky);
     }
 

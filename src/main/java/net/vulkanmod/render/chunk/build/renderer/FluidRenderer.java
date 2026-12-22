@@ -454,18 +454,28 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
 
         bufferBuilder.ensureCapacity();
 
-        int i;
-        for (int j = 0; j < 4; j++) {
-            i = k;
+        int prevAttr = bufferBuilder.getMaterialAttr();
+        if (flip) {
+            bufferBuilder.setMaterialAttr(prevAttr | 0x20);
+        }
+        try {
+            int i;
+            for (int j = 0; j < 4; j++) {
+                i = k;
 
-            final float x = xOffset + quad.getX(i);
-            final float y = yOffset + quad.getY(i);
-            final float z = zOffset + quad.getZ(i);
+                final float x = xOffset + quad.getX(i);
+                final float y = yOffset + quad.getY(i);
+                final float z = zOffset + quad.getZ(i);
 
-            bufferBuilder.vertex(x, y, z, this.quadColors[i], quad.getU(i), quad.getV(i), quadLightData.lm[i], packedNormal);
+                bufferBuilder.vertex(x, y, z, this.quadColors[i], quad.getU(i), quad.getV(i), quadLightData.lm[i], packedNormal);
 
-            k += (flip ? -1 : +1);
-            k &= 0b11;
+                k += (flip ? -1 : +1);
+                k &= 0b11;
+            }
+        } finally {
+            if (flip) {
+                bufferBuilder.setMaterialAttr(prevAttr);
+            }
         }
 
     }

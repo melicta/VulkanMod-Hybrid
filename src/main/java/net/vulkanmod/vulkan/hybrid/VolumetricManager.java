@@ -341,7 +341,8 @@ public class VolumetricManager {
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
             float timeSec,
-            boolean cameraCut
+            boolean cameraCut,
+            float eyeSkyLight
     ) {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
                 || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -374,7 +375,7 @@ public class VolumetricManager {
 
         writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
                 invCurrMVP, prevUnjitteredVP, cameraDelta,
-                camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled, nightVisionScale);
+                camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled, nightVisionScale, eyeSkyLight);
 
         // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
         if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
@@ -460,10 +461,12 @@ public class VolumetricManager {
     public void dispatchBlockFogHalfMarch(
             VkCommandBuffer cmd,
             int frameIndex,
-            MrtGbuffer gbuffer
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld
     ) {
-        if (this.blockFog != null && this.blockFog.isVolumeActive() && this.paramsBuffers != null) {
-            this.blockFog.dispatchHalfMarch(cmd, frameIndex, this.paramsBuffers[frameIndex], gbuffer);
+        if (this.blockFog != null && this.blockFog.isMarchReady() && this.paramsBuffers != null) {
+            this.blockFog.dispatchHalfMarch(cmd, frameIndex, this.paramsBuffers[frameIndex], gbuffer, shadowMap, this.cloudNoise3D, voxelWorld);
         }
     }
 
@@ -547,10 +550,11 @@ public class VolumetricManager {
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
             float timeSec,
-            boolean cameraCut
+            boolean cameraCut,
+            float eyeSkyLight
     ) {
         if (!prepareParams(cmd, frameIndex, shadowMap, voxelWorld, lightGrid,
-                invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, cameraCut)) {
+                invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, cameraCut, 1.0f)) {
             return;
         }
 
@@ -587,7 +591,7 @@ public class VolumetricManager {
                 VulkanImage[] bfRead = { this.blockFog.getVolume() };
                 VulkanImage[] bfWrite = { this.blockFog.getHalfFog() };
                 VulkanImage.batchTransitionToCompute(stack, cmd, bfRead, bfWrite);
-                dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer);
+                dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer, shadowMap, voxelWorld);
                 VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.blockFog.getHalfFog());
                 Renderer.popDebugSection();
                 GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
@@ -614,7 +618,8 @@ public class VolumetricManager {
             int dimMode,
             int fogMode,
             boolean cloudsEnabled,
-            float nightVisionScale
+            float nightVisionScale,
+            float eyeSkyLight
     ) {
         long ptr = paramsBuf.getDataPtr();
         FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
@@ -714,11 +719,11 @@ public class VolumetricManager {
         MemoryUtil.memPutFloat(ptr + 408L, this.camFracCellZ);
         MemoryUtil.memPutFloat(ptr + 412L, 0.0f);
 
-        // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks)
+        // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks, w = eyeSkyLight)
         MemoryUtil.memPutFloat(ptr + 416L, HybridConfig.BLOCK_FOG_CALIBRATION);
         MemoryUtil.memPutFloat(ptr + 420L, HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f);
         MemoryUtil.memPutFloat(ptr + 424L, renderDistanceBlocks);
-        MemoryUtil.memPutFloat(ptr + 428L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 428L, eyeSkyLight);
 
         // offset 432: envFogColorAndStrength (rgb = VRenderSystem.shaderFogColor, w = nightVisionScale)
         MemoryUtil.memPutFloat(ptr + 432L, this.envFogRgbScratch[0]);
@@ -865,5 +870,13 @@ public class VolumetricManager {
 
     public BlockFogManager getBlockFog() {
         return this.blockFog;
+    }
+
+    public VulkanImage getCloudNoise3D() {
+        return this.cloudNoise3D;
+    }
+
+    public boolean isUnderwaterOverworld() {
+        return this.pendingUnderwater && this.pendingDimensionMode == ShadowMap.DIM_OVERWORLD;
     }
 }

@@ -6,8 +6,10 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.AABB;
 import org.joml.Vector3d;
 import net.vulkanmod.Initializer;
@@ -148,6 +150,9 @@ public class HybridWorldRenderer {
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
     private double accumulatedTimeSec = 0.0;
+    private final BlockPos.MutableBlockPos eyeBlockPos = new BlockPos.MutableBlockPos();
+    private float smoothEyeSkyLight = 1.0f;
+    private boolean hasSmoothEyeSkyLight = false;
     private boolean tonemapHudActive = false;
     private boolean screenshotCaptured = false;
     private boolean screenshot2Captured = false;
@@ -379,6 +384,7 @@ public class HybridWorldRenderer {
         this.prevJitterY = 0.0f;
         this.cameraDelta.zero();
         this.lastTimeNs = 0L;
+        this.hasSmoothEyeSkyLight = false;
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -752,14 +758,33 @@ public class HybridWorldRenderer {
         }
 
         long nowNs = System.nanoTime();
+        double dtSec = 0.0;
         if (this.lastTimeNs != 0L) {
-            double dtSec = Math.clamp((nowNs - this.lastTimeNs) * 1.0e-9, 0.0, 0.1);
+            dtSec = Math.clamp((nowNs - this.lastTimeNs) * 1.0e-9, 0.0, 0.1);
             if (mc == null || !mc.isPaused()) {
                 this.accumulatedTimeSec += dtSec;
             }
         }
         this.lastTimeNs = nowNs;
         float timeSec = (float) this.accumulatedTimeSec;
+
+        ClientLevel level = mc != null ? mc.level : null;
+        float targetEyeSky = 1.0f;
+        if (level != null) {
+            if (ShadowMap.getDimensionMode(level) != ShadowMap.DIM_OVERWORLD) {
+                targetEyeSky = 0.0f;
+            } else {
+                this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
+                targetEyeSky = Mth.clamp(level.getBrightness(LightLayer.SKY, this.eyeBlockPos) / 15.0f, 0.0f, 1.0f);
+            }
+        }
+        if (cameraCut || !this.hasSmoothEyeSkyLight || dtSec <= 0.0) {
+            this.smoothEyeSkyLight = targetEyeSky;
+            this.hasSmoothEyeSkyLight = true;
+        } else {
+            float alpha = 1.0f - (float) Math.exp(-dtSec * 6.0);
+            this.smoothEyeSkyLight = Mth.lerp(alpha, this.smoothEyeSkyLight, targetEyeSky);
+        }
 
         int currentFrame = Renderer.getCurrentFrame();
         float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
@@ -798,12 +823,15 @@ public class HybridWorldRenderer {
                     this.cameraDelta,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     timeSec,
-                    cameraCut
+                    cameraCut,
+                    this.smoothEyeSkyLight
             );
 
             if (directReady && giReady && volReady) {
                 BlockFogManager blockFog = this.volumetricManager.getBlockFog();
                 boolean bfActive = blockFog != null && blockFog.isVolumeActive();
+                boolean bfMarchActive = bfActive
+                        || (blockFog != null && blockFog.isMarchReady() && this.volumetricManager.isUnderwaterOverworld());
 
                 // Overlapped compute Windows A & B bracketed as a single DIRECT_LIGHT timestamp
                 // (no nested IRC_UPDATE / BLOCK_FOG timestamps inside the overlapped window).
@@ -856,7 +884,7 @@ public class HybridWorldRenderer {
                     this.windowBWriteBatch[3] = this.directLightManager.getResStatsCurrActive();
                     this.windowBWriteBatch[4] = this.directLightManager.getCurrDistHistoryActive();
                     this.windowBWriteBatch[5] = this.volumetricManager.getFroxelAccum();
-                    this.windowBWriteBatch[6] = bfActive ? blockFog.getHalfFog() : null;
+                    this.windowBWriteBatch[6] = bfMarchActive ? blockFog.getHalfFog() : null;
 
                     VulkanImage.batchTransitionCompute(stack, cmd,
                             this.windowBReadBatch, this.windowBWriteBatch, null, false);
@@ -864,8 +892,8 @@ public class HybridWorldRenderer {
                     this.directLightManager.dispatchDirectLighting(
                             cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
                     this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
-                    if (bfActive) {
-                        this.volumetricManager.dispatchBlockFogHalfMarch(cmd, currentFrame, this.mrtGbuffer);
+                    if (bfMarchActive) {
+                        this.volumetricManager.dispatchBlockFogHalfMarch(cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
                     }
                 }
 
@@ -950,13 +978,17 @@ public class HybridWorldRenderer {
                     this.mrtGbuffer,
                     this.volumetricManager.getHdrColor(),
                     this.volumetricManager.getFroxelAccum(),
+                    this.volumetricManager.getBlockFog() != null ? this.volumetricManager.getBlockFog().getHalfFog() : null,
+                    this.volumetricManager.getCloudNoise3D(),
+                    this.voxelWorldManager,
                     this.shadowMap,
                     this.giManager,
                     this.lightGridManager,
                     this.currModelView,
                     this.currJitteredProj,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
-                    timeSec
+                    timeSec,
+                    this.smoothEyeSkyLight
             );
         }
 

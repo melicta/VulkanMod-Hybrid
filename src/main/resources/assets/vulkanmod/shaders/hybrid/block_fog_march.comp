@@ -41,14 +41,42 @@ layout (binding = 1) uniform sampler2D gDepth;
 layout (binding = 2) uniform sampler3D blockFogVolume;
 
 layout (binding = 3, rgba16f) uniform writeonly image2D outBlockFog;
+layout (binding = 4) uniform sampler2D shadowMap;
+layout (binding = 5) uniform usampler3D voxelOccupancy;
 
 const int MARCH_STEPS = 16;
 const float MARCH_RANGE = 32.0;
 const float INV_4PI = 0.0795774715;
 const float UNDERWATER_DENSITY = 0.020;
 // Underwater density is ~10x the air density near ground, so the same field calibration
-// would be ~10x brighter. 0.5 keeps the underwater glow readable without blowing out.
-const float UNDERWATER_CALIBRATION = 0.5;
+// would be ~10x brighter. 0.85 keeps underwater lanterns/lava glowing warmly without blowing out.
+const float UNDERWATER_CALIBRATION = 0.85;
+const mat2 CAUSTIC_ROT = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
+
+bool isVoxelWater(vec3 camRelPos, bool fallbackUnderwater) {
+    vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        return fallbackUnderwater;
+    }
+    ivec3 tc = (ivec3(floor(p)) + params.voxelOriginMod.xyz) & 127;
+    uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+    return (occ != 0u) && ((occ >> 28u) == 3u);
+}
+
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+}
+
+float evalVolumetricCaustics(vec2 p, float t) {
+    vec2 p1 = p * 0.42 + vec2(t * 0.35, -t * 0.22);
+    vec2 p2 = CAUSTIC_ROT * p * 0.68 + vec2(-t * 0.28, t * 0.41);
+    float w1 = sin(p1.x + sin(p1.y * 1.3 + t * 0.5)) * cos(p1.y + cos(p1.x * 1.2 - t * 0.4));
+    float w2 = sin(p2.x + cos(p2.y * 1.4 - t * 0.6)) * cos(p2.y + sin(p2.x * 1.1 + t * 0.5));
+    float ridge = 1.0 - abs(w1 * 0.62 + w2 * 0.38);
+    return clamp(ridge * ridge, 0.0, 1.0);
+}
 
 // Hardware trilinear + REPEAT sampling of the world-anchored volume.
 vec3 sampleBlockFogField(vec3 camRelBlocks) {
@@ -97,39 +125,99 @@ void main() {
     }
 
     bool underwater = params.fogParams.w > 0.5;
-    float calibration = params.blockFogParams.x * (underwater ? UNDERWATER_CALIBRATION : 1.0);
+    bool hasBlockFog = params.blockFogParams.y > 0.5;
+    bool doUwShafts = underwater && dimMode == 0 && params.sunColorAndIntensity.w > 0.001;
+    if (!hasBlockFog && !doUwShafts) {
+        imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, tEnd));
+        return;
+    }
+
+    // Every shaft step already checks shadowMap for exact 3D sun visibility (works at any depth
+    // in open ocean while staying 0.0 in sealed caves — never gate on MC eyeSkyLight).
+    float shaftGate = doUwShafts ? 1.0 : 0.0;
+
+    vec3 refrSun = vec3(0.0, -1.0, 0.0);
+    float hg = 0.0;
+    float ign = 0.5;
+    if (shaftGate > 0.001) {
+        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
+        refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
+        hg = min(phaseHG(dot(rayDir, -refrSun), 0.72) * 12.56637, 14.0);
+        ign = fract(52.9829189 * fract(dot(vec2(giPx) + vec2(float(params.froxelSize.w & 15) * 5.588238), vec2(0.06711056, 0.00583715))));
+    }
 
     float dt = tEnd / float(MARCH_STEPS);
     vec3 accum = vec3(0.0);
     float transmittance = 1.0;
+    bool uwRayExited = false;
 
     for (int i = 0; i < MARCH_STEPS; ++i) {
-        // Deterministic midpoint quadrature: step center (i + 0.5) / MARCH_STEPS.
-        vec3 pos = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
-        float worldY = params.camWorldPosAndTime.y + pos.y;
+        if (hasBlockFog) {
+            // Deterministic midpoint quadrature: step center (i + 0.5) / MARCH_STEPS.
+            vec3 pos = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
+            float worldY = params.camWorldPosAndTime.y + pos.y;
+            bool posInWater = (dimMode == 0) ? isVoxelWater(pos, underwater) : underwater;
 
-        float density;
-        if (underwater) {
-            density = UNDERWATER_DENSITY;
-        } else if (dimMode == 1) {
-            float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
-            density = 0.0045 + 0.0035 * heightMask;
-        } else if (dimMode == 2) {
-            density = 0.0022;
-        } else {
-            float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-            density = 0.00065 + 0.0014 * heightMask;
+            float density;
+            float stepCalib = params.blockFogParams.x;
+            if (posInWater) {
+                density = UNDERWATER_DENSITY;
+                stepCalib *= UNDERWATER_CALIBRATION;
+            } else if (dimMode == 1) {
+                float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
+                density = 0.0045 + 0.0035 * heightMask;
+            } else if (dimMode == 2) {
+                density = 0.0022;
+            } else {
+                float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+                density = 0.00065 + 0.0014 * heightMask;
+            }
+
+            // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
+            vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
+            float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
+            if (edgeFade > 0.0) {
+                vec3 field = sampleBlockFogField(pos) * edgeFade;
+                accum += transmittance * field * (density * dt * INV_4PI * stepCalib);
+            }
+            transmittance *= exp(-density * dt);
         }
 
-        // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
-        vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
-        float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
-        if (edgeFade > 0.0) {
-            vec3 field = sampleBlockFogField(pos) * edgeFade;
-            accum += transmittance * field * (density * dt * INV_4PI * calibration);
+        if (shaftGate > 0.001 && !uwRayExited) {
+            float uDist = (float(i) + ign) * dt;
+            vec3 uPos = rayOrigin + rayDir * uDist;
+            if (uDist > 0.65 && !isVoxelWater(uPos, true)) {
+                // Stop underwater god-rays cleanly at the water surface so trees in air are never tinted.
+                uwRayExited = true;
+            } else {
+                vec4 sc = params.shadowVP * vec4(uPos, 1.0);
+                if (sc.w > 1e-4) {
+                    vec3 ndc = sc.xyz / sc.w;
+                    if (max(abs(ndc.x), abs(ndc.y)) < 1.0 && ndc.z > 0.0 && ndc.z < 1.0) {
+                        vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                        float mapZ = texture(shadowMap, suv).r;
+                        float sunVis = ((ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
+                        if (sunVis > 0.5) {
+                            vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
+                            vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
+                            float caust = evalVolumetricCaustics(cUV, params.camWorldPosAndTime.w);
+                            float caust3 = 0.28 + 2.4 * (caust * caust * caust);
+                            vec3 uwAtt = pow(vec3(0.10, 0.56, 0.94), vec3(uDist * 0.04));
+                            float distNorm = 1.0 / max(3.0, uDist * 0.12);
+                            accum += vec3(0.18, 0.68, 1.00) * params.sunColorAndIntensity.rgb
+                                    * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * dt * 0.036) * uwAtt;
+                        }
+                    }
+                }
+            }
         }
-        transmittance *= exp(-density * dt);
     }
 
+    accum = vec3(
+        (isnan(accum.r) || isinf(accum.r)) ? 0.0 : clamp(accum.r, 0.0, 60000.0),
+        (isnan(accum.g) || isinf(accum.g)) ? 0.0 : clamp(accum.g, 0.0, 60000.0),
+        (isnan(accum.b) || isinf(accum.b)) ? 0.0 : clamp(accum.b, 0.0, 60000.0)
+    );
     imageStore(outBlockFog, giPx, vec4(accum, tEnd));
 }

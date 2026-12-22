@@ -12,6 +12,7 @@ import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.render.shader.PipelineConfigs;
 import net.vulkanmod.render.shader.PipelineManager;
+import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.device.DeviceManager;
@@ -128,6 +129,10 @@ public class TranslucentPassManager {
                 .addImageDescriptor(7, "sampler2D", "ColoredShadowMap", 4)
                 .addImageDescriptor(8, "sampler3D", "InIrc", 5)
                 .addImageDescriptor(11, "sampler3D", "FroxelAccum", 6)
+                .addImageDescriptor(12, "sampler3D", "CloudNoise3D", 7)
+                .addImageDescriptor(13, "usampler3D", "VoxelOccupancy", 8)
+                .addImageDescriptor(14, "sampler2D", "BlockFogHalf", 9)
+                .addImageDescriptor(15, "sampler3D", "VoxelAlbedoEmit", 10)
                 .build();
 
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -168,13 +173,17 @@ public class TranslucentPassManager {
             MrtGbuffer gbuffer,
             VulkanImage hdrColor,
             VulkanImage froxelAccum,
+            VulkanImage blockFogHalf,
+            VulkanImage cloudNoise3D,
+            VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
             LightGridManager lightGrid,
             Matrix4f modelView,
             Matrix4f projection,
             double camX, double camY, double camZ,
-            float timeSec
+            float timeSec,
+            float eyeSkyLight
     ) {
         if (!DeviceManager.dualSrcBlendSupported) {
             if (!this.warnedNoDualSrc) {
@@ -195,10 +204,13 @@ public class TranslucentPassManager {
         }
 
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
-        updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, 0.0f);
+        updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, eyeSkyLight);
 
         Renderer renderer = Renderer.getInstance();
         renderer.endRenderPass(cmd);
+
+        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TRANSLUCENT);
+        Renderer.pushDebugSection("Hybrid_Translucent");
 
         TextureManager textureManager = Minecraft.getInstance().getTextureManager();
         AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
@@ -209,7 +221,7 @@ public class TranslucentPassManager {
 
         try (MemoryStack stack = stackPush()) {
             // Transition sampled images before entering dynamic rendering (never inside vkCmdBeginRenderingKHR).
-            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum);
+            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum, blockFogHalf, cloudNoise3D, voxelWorld);
 
             // Single-pass dual-source blend (HDR rgb + reactive alpha in outHdrAdd.a).
             // Snapshot opaque HDR once before rendering for water screen-space refraction.
@@ -221,7 +233,7 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, cloudNoise3D, voxelWorld, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -259,6 +271,8 @@ public class TranslucentPassManager {
             GlStateManager._disableBlend();
             GlStateManager._depthMask(true);
             VkGlFramebuffer.resetBoundFramebuffer();
+            Renderer.popDebugSection();
+            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.TRANSLUCENT);
         }
     }
 
@@ -266,6 +280,9 @@ public class TranslucentPassManager {
             int frameIndex,
             MrtGbuffer gbuffer,
             VulkanImage froxelAccum,
+            VulkanImage blockFogHalf,
+            VulkanImage cloudNoise3D,
+            VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
             LightGridManager lightGrid,
@@ -290,6 +307,16 @@ public class TranslucentPassManager {
         if (froxelAccum != null) {
             VTextureSelector.bindTexture(6, froxelAccum);
         }
+        if (cloudNoise3D != null) {
+            VTextureSelector.bindTexture(7, cloudNoise3D);
+        }
+        if (voxelWorld != null && voxelWorld.getVoxelOccupancy() != null) {
+            VTextureSelector.bindTexture(8, voxelWorld.getVoxelOccupancy());
+        }
+        if (voxelWorld != null && voxelWorld.getVoxelAlbedoEmit() != null) {
+            VTextureSelector.bindTexture(10, voxelWorld.getVoxelAlbedoEmit());
+        }
+        VTextureSelector.bindTexture(9, blockFogHalf != null ? blockFogHalf : this.hdrOpaqueBg);
     }
 
     private void drawTranslucentGeometry(
@@ -380,7 +407,8 @@ public class TranslucentPassManager {
 
     private static void transitionSampledImagesBeforeRendering(
             MemoryStack stack, VkCommandBuffer cmd,
-            VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager, VulkanImage froxelAccum
+            VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager,
+            VulkanImage froxelAccum, VulkanImage blockFogHalf, VulkanImage cloudNoise3D, VoxelWorldManager voxelWorld
     ) {
         if (atlasImg != null) {
             atlasImg.readOnlyLayout(stack, cmd);
@@ -404,11 +432,23 @@ public class TranslucentPassManager {
         if (froxelAccum != null) {
             froxelAccum.readOnlyLayout(stack, cmd);
         }
+        if (blockFogHalf != null) {
+            blockFogHalf.readOnlyLayout(stack, cmd);
+        }
+        if (cloudNoise3D != null) {
+            cloudNoise3D.readOnlyLayout(stack, cmd);
+        }
+        if (voxelWorld != null && voxelWorld.getVoxelOccupancy() != null) {
+            voxelWorld.getVoxelOccupancy().readOnlyLayout(stack, cmd);
+        }
+        if (voxelWorld != null && voxelWorld.getVoxelAlbedoEmit() != null) {
+            voxelWorld.getVoxelAlbedoEmit().readOnlyLayout(stack, cmd);
+        }
     }
 
     private void updateUniformBuffers(
             ShadowMap shadowMap, boolean hasColoredGlass,
-            double camX, double camY, double camZ, float timeSec, float passMode
+            double camX, double camY, double camZ, float timeSec, float eyeSkyLight
     ) {
         Vector3f sunDir = shadowMap != null ? shadowMap.getSunDirection() : new Vector3f(0.3f, 0.9f, 0.2f);
         Minecraft mc = Minecraft.getInstance();
@@ -437,7 +477,7 @@ public class TranslucentPassManager {
                 .put(0, (float) this.width)
                 .put(1, (float) this.height)
                 .put(2, hasColoredGlass ? 1.0f : 0.0f)
-                .put(3, passMode);
+                .put(3, eyeSkyLight);
 
         envFog4Buffer.buffer.asFloatBuffer()
                 .put(0, this.envFogRgbScratch[0])

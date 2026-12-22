@@ -44,6 +44,31 @@ float phaseHG(float cosTheta, float g) {
     return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
+float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY) {
+    vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        return (worldY < 60.0) ? smoothstep(0.05, 0.45, eyeSkyLight) : 1.0;
+    }
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    const float UP_DISTS[6] = float[](1.5, 3.5, 7.0, 12.0, 20.0, 32.0);
+    for (int i = 0; i < 6; ++i) {
+        vec3 sp = p + vec3(0.0, UP_DISTS[i], 0.0);
+        if (sp.y >= 128.0) {
+            break;
+        }
+        ivec3 vCoord = ivec3(floor(sp));
+        ivec3 texCoord = (vCoord + originMod) & 127;
+        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+        if (occ != 0u) {
+            uint vtype = occ >> 28u;
+            if (vtype != 2u && vtype != 3u && vtype != 7u) {
+                return 0.0;
+            }
+        }
+    }
+    return 1.0;
+}
+
 float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(-24.0))) || any(greaterThan(p, vec3(152.0)))) {
@@ -173,17 +198,32 @@ void main() {
         density = 0.24;
         ambientFog = vec3(0.004, 0.005, 0.008);
     } else if (fogMode == 1 || isUnderwater > 0.5) {
-        density = 0.020;
         if (dimMode == 0) {
-            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-            float sunVis = evalShadowSingleTap(camRelPos, sunDir);
-            float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
             float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-            sunInscatter = vec3(0.18, 0.62, 0.82) * params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.24);
-            ambientFog = mix(vec3(0.008, 0.04, 0.09), vec3(0.025, 0.16, 0.28), dayFactor);
+            vec3 vp = camRelPos + params.voxelCamOffset.xyz;
+            bool inAirAboveWater = false;
+            if (all(greaterThanEqual(vp, vec3(0.0))) && all(lessThan(vp, vec3(128.0)))) {
+                ivec3 tc = (ivec3(floor(vp)) + params.voxelOriginMod.xyz) & 127;
+                uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+                inAirAboveWater = (occ == 0u);
+            }
+            sunInscatter = vec3(0.0);
+            if (inAirAboveWater) {
+                // Stop drowning shoreline trees/bridges above the water surface in underwater fog.
+                density = 0.0010;
+                ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.18, 0.28, 0.45), dayFactor) * 0.25;
+            } else {
+                // Use 3D ceiling probe instead of eyeSkyLight (which drops to 0 at ~15m depth in open ocean).
+                float uwSky = evalCeilingSkyFactor(camRelPos, 1.0, worldY);
+                density = 0.022;
+                float vertGrad = clamp(rayDir.y, -1.0, 1.0) * 0.35 + 0.65;
+                ambientFog = mix(vec3(0.002, 0.015, 0.036), vec3(0.0055, 0.048, 0.098), dayFactor) * vertGrad * mix(0.03, 1.0, uwSky);
+            }
         } else if (dimMode == 1) {
+            density = 0.025;
             ambientFog = max(envFogLin * 0.45, vec3(0.035, 0.015, 0.012));
         } else {
+            density = 0.025;
             ambientFog = max(envFogLin * 0.45, vec3(0.012, 0.014, 0.032));
         }
     } else if (dimMode == 1) {
@@ -202,9 +242,11 @@ void main() {
         float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
         float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+        float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
+        float skyOpen = (sunVis < 0.01) ? evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY) : 1.0;
         density = 0.00065 + 0.0014 * heightMask;
         sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
-        ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask);
+        ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask) * skyOpen;
     }
 
     ambientFog *= (1.0 + nightVision * 0.12);

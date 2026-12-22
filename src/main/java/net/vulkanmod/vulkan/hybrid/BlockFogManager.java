@@ -81,6 +81,8 @@ public class BlockFogManager {
     private ImageDescriptor mDepthDesc;
     private ImageDescriptor mVolumeDesc;
     private ImageDescriptor mOutFogDesc;
+    private ImageDescriptor mShadowDesc;
+    private ImageDescriptor mVoxelOccDesc;
 
     private final VulkanImage[] marchReadBatch = new VulkanImage[1];
     private final VulkanImage[] marchWriteBatch = new VulkanImage[1];
@@ -179,6 +181,8 @@ public class BlockFogManager {
         this.mDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mVolumeDesc = new ImageDescriptor(2, "sampler3D", "blockFogVolume", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mOutFogDesc = new ImageDescriptor(3, "image2D", "outBlockFog", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.mShadowDesc = new ImageDescriptor(4, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mVoxelOccDesc = new ImageDescriptor(5, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.marchPipeline = ComputePipeline.builder("block_fog_march")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_march.comp")
@@ -186,6 +190,8 @@ public class BlockFogManager {
                 .addImageDescriptor(this.mDepthDesc)
                 .addImageDescriptor(this.mVolumeDesc)
                 .addImageDescriptor(this.mOutFogDesc)
+                .addImageDescriptor(this.mShadowDesc)
+                .addImageDescriptor(this.mVoxelOccDesc)
                 .build();
     }
 
@@ -224,6 +230,10 @@ public class BlockFogManager {
                 && this.halfFog != null
                 && this.updatePipeline != null
                 && this.marchPipeline != null;
+    }
+
+    public boolean isMarchReady() {
+        return this.halfFog != null && this.marchPipeline != null;
     }
 
     /**
@@ -326,15 +336,25 @@ public class BlockFogManager {
             VkCommandBuffer cmd,
             int frameIndex,
             StorageBuffer paramsBuf,
-            MrtGbuffer gbuffer
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
+            VoxelWorldManager voxelWorld
     ) {
-        if (!isVolumeActive() || paramsBuf == null || gbuffer == null) {
+        if (!isMarchReady() || paramsBuf == null || gbuffer == null || shadowMap == null || shadowMap.getDepthImage() == null
+                || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
+            return;
+        }
+        VulkanImage volImg = (this.volume != null) ? this.volume : fallbackVolume3D;
+        if (volImg == null) {
             return;
         }
         this.mParamsDesc.setBuffer(paramsBuf);
         this.mDepthDesc.setImage(gbuffer.getDepth());
-        this.mVolumeDesc.setImage(this.volume);
+        this.mVolumeDesc.setImage(volImg);
         this.mOutFogDesc.setImage(this.halfFog);
+        this.mShadowDesc.setImage(shadowMap.getDepthImage());
+        this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
 
         int gx = (this.giWidth + 7) / 8;
         int gy = (this.giHeight + 7) / 8;
@@ -351,6 +371,8 @@ public class BlockFogManager {
             int frameIndex,
             StorageBuffer paramsBuf,
             MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
             int camCellX, int camCellY, int camCellZ
@@ -372,7 +394,7 @@ public class BlockFogManager {
             this.marchWriteBatch[0] = this.halfFog;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.marchReadBatch, this.marchWriteBatch);
 
-            dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer);
+            dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld);
 
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.halfFog);
         }

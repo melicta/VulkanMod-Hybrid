@@ -38,6 +38,7 @@ public class GpuPassProfiler {
         SVGF_DENOISE,
         CLOUDS_FOG,
         BLOCK_FOG,
+        TRANSLUCENT,
         UPSCALER,
         TONEMAP_HUD
     }
