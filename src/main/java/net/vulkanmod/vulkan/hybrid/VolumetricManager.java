@@ -6,7 +6,6 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
@@ -15,20 +14,16 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
-import java.nio.FloatBuffer;
-
 import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
  * Step 6 volumetric atmosphere manager:
  * <ul>
  *     <li>Half-res volumetric NUBIS clouds ({@code cloud_halfres.comp}) with temporal sky reprojection</li>
- *     <li>{@code 128x64x128} froxel volumetric fog ({@code froxel_inject.comp} + {@code froxel_raymarch.comp})
+ *     <li>{@code 128x64x64} froxel volumetric fog ({@code froxel_inject.comp} + {@code froxel_raymarch.comp})
  *         with directional sun god-rays, ambient sky haze and the height density profile</li>
  *     <li>World-anchored near-field block-light volume ({@link BlockFogManager})</li>
  *     <li>Full-render-res HDR composition ({@code volumetric_composite.comp}) -> {@code hdrColor}</li>
@@ -48,7 +43,7 @@ public class VolumetricManager {
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
     // + far shadow cascade: mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 528 bytes
-    private static final int PARAMS_BYTES = 528;
+    public static final int PARAMS_BYTES = 528;
 
     private int renderWidth;
     private int renderHeight;
@@ -63,7 +58,9 @@ public class VolumetricManager {
     private VulkanImage dummyDepthR32f;
     private boolean cloudNoiseReady = false;
 
-    private StorageBuffer[] paramsBuffers;
+    private PerFrameParamBuffer paramsBuffers;
+    private final ParamWriter paramWriter = new ParamWriter();
+    private FrameLightingContext frameContext;
     private BlockFogManager blockFog;
 
     // Absolute camera position in 0.5-block cells (block-fog world anchoring, double precision in Java)
@@ -120,14 +117,18 @@ public class VolumetricManager {
     private int frameCounter = 0;
     private boolean hasHistory = false;
     private boolean prevUnderwater = false;
-    private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
-    private int prevFogMode = ShadowMap.FOG_NONE;
+    private int prevDimensionMode = EnvironmentState.DIM_OVERWORLD;
+    private int prevFogMode = EnvironmentState.FOG_NONE;
     private boolean prevCloudsEnabled = true;
     private boolean pendingUnderwater = false;
-    private int pendingDimensionMode = ShadowMap.DIM_OVERWORLD;
-    private int pendingFogMode = ShadowMap.FOG_NONE;
+    private int pendingDimensionMode = EnvironmentState.DIM_OVERWORLD;
+    private int pendingFogMode = EnvironmentState.FOG_NONE;
     private boolean pendingCloudsEnabled = true;
     private final float[] envFogRgbScratch = new float[3];
+
+    public void setFrameContext(FrameLightingContext ctx) {
+        this.frameContext = ctx;
+    }
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -149,40 +150,20 @@ public class VolumetricManager {
 
     private void createFroxelImages() {
         for (int i = 0; i < 2; i++) {
-            this.froxelRaw[i] = VulkanImage.builder(FROXEL_X, FROXEL_Y, FROXEL_Z)
-                    .setName("Hybrid FroxelRaw_" + i)
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(true)
-                    .createVulkanImage();
+            this.froxelRaw[i] = HybridResourceUtil.createComputeTarget3D(
+                    "Hybrid FroxelRaw_" + i, FROXEL_X, FROXEL_Y, FROXEL_Z, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         }
-        this.froxelAccum = VulkanImage.builder(FROXEL_X, FROXEL_Y, FROXEL_Z)
-                .setName("Hybrid FroxelAccum")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
-        this.cloudNoise3D = VulkanImage.builder(CLOUD_NOISE_DIM, CLOUD_NOISE_DIM, CLOUD_NOISE_DIM)
-                .setName("Hybrid CloudNoise3D")
-                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(false)
-                .createVulkanImage();
+        this.froxelAccum = HybridResourceUtil.createComputeTarget3D(
+                "Hybrid FroxelAccum", FROXEL_X, FROXEL_Y, FROXEL_Z, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
+        this.cloudNoise3D = HybridResourceUtil.createComputeTarget3D(
+                "Hybrid CloudNoise3D", CLOUD_NOISE_DIM, CLOUD_NOISE_DIM, CLOUD_NOISE_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
         this.cloudNoiseReady = false;
     }
 
     private void createScreenTargets() {
         for (int i = 0; i < 2; i++) {
-            this.cloudHistory[i] = VulkanImage.builder(this.giWidth, this.giHeight)
-                    .setName("Hybrid CloudHalf_" + i)
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(true)
-                    .createVulkanImage();
+            this.cloudHistory[i] = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid CloudHalf_" + i, this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         }
         this.hdrColor = VulkanImage.builder(this.renderWidth, this.renderHeight)
                 .setName("Hybrid HdrColor")
@@ -200,10 +181,7 @@ public class VolumetricManager {
     }
 
     private void allocateParamsBuffers(int framesNum) {
-        this.paramsBuffers = new StorageBuffer[framesNum];
-        for (int i = 0; i < framesNum; i++) {
-            this.paramsBuffers[i] = new StorageBuffer("Hybrid VolumetricParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
-        }
+        this.paramsBuffers = new PerFrameParamBuffer("Hybrid VolumetricParams", PARAMS_BYTES, framesNum);
     }
 
     private void createPipelines() {
@@ -304,15 +282,18 @@ public class VolumetricManager {
         if (this.blockFog != null) {
             this.blockFog.recreateForFrames(newFramesNum);
         }
-        freeParamsBuffers();
-        allocateParamsBuffers(newFramesNum);
+        if (this.paramsBuffers != null) {
+            this.paramsBuffers.recreateForFrames(newFramesNum);
+        } else {
+            allocateParamsBuffers(newFramesNum);
+        }
     }
 
     public void resetHistory() {
         this.hasHistory = false;
         this.prevUnderwater = false;
-        this.prevDimensionMode = ShadowMap.DIM_OVERWORLD;
-        this.prevFogMode = ShadowMap.FOG_NONE;
+        this.prevDimensionMode = EnvironmentState.DIM_OVERWORLD;
+        this.prevFogMode = EnvironmentState.FOG_NONE;
         this.prevCloudsEnabled = true;
         this.ping = 0;
         this.lastCurrPing = 0;
@@ -340,20 +321,43 @@ public class VolumetricManager {
             boolean cameraCut,
             float eyeSkyLight
     ) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
-                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return false;
         }
 
         Minecraft mc = Minecraft.getInstance();
-        ClientLevel level = mc != null ? mc.level : null;
-        int dimMode = ShadowMap.getDimensionMode(level);
-        boolean hasSkyLight = (dimMode == ShadowMap.DIM_OVERWORLD);
-        int fogMode = ShadowMap.getFogMode(mc);
-        boolean isUnderwater = (fogMode == ShadowMap.FOG_WATER);
+        int dimMode;
+        int fogMode;
+        float nightVisionScale;
+        float renderDistanceBlocks;
+        float envR;
+        float envG;
+        float envB;
+        if (this.frameContext != null) {
+            dimMode = this.frameContext.dimMode;
+            fogMode = this.frameContext.fogMode;
+            nightVisionScale = this.frameContext.nightVisionScale;
+            envR = this.frameContext.envFogRgb[0];
+            envG = this.frameContext.envFogRgb[1];
+            envB = this.frameContext.envFogRgb[2];
+            renderDistanceBlocks = this.frameContext.renderDistanceBlocks;
+        } else {
+            ClientLevel level = mc != null ? mc.level : null;
+            dimMode = EnvironmentState.getDimensionMode(level);
+            fogMode = EnvironmentState.getFogMode(mc);
+            nightVisionScale = EnvironmentState.getNightVisionScale(mc);
+            EnvironmentState.readEnvFogColor(dimMode, this.envFogRgbScratch);
+            envR = this.envFogRgbScratch[0];
+            envG = this.envFogRgbScratch[1];
+            envB = this.envFogRgbScratch[2];
+            renderDistanceBlocks = (mc != null && mc.options != null)
+                    ? (mc.options.getEffectiveRenderDistance() * 16.0f)
+                    : 256.0f;
+        }
+        boolean hasSkyLight = (dimMode == EnvironmentState.DIM_OVERWORLD);
+        boolean isUnderwater = (fogMode == EnvironmentState.FOG_WATER);
         boolean cloudsEnabled = hasSkyLight && (mc == null || mc.options == null || mc.options.getCloudsType() != CloudStatus.OFF);
-        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
-        ShadowMap.readEnvFogColor(dimMode, this.envFogRgbScratch);
 
         if (cameraCut || isUnderwater != this.prevUnderwater
                 || dimMode != this.prevDimensionMode
@@ -369,9 +373,10 @@ public class VolumetricManager {
 
         updateCameraCells(camX, camY, camZ);
 
-        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
                 invCurrMVP, prevUnjitteredVP, cameraDelta,
-                camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled, nightVisionScale, eyeSkyLight);
+                camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled,
+                nightVisionScale, eyeSkyLight, renderDistanceBlocks, envR, envG, envB);
 
         // 0. One-time 64^3 4-octave periodic cloud noise LUT initialization
         if (!this.cloudNoiseReady && this.cloudNoise3D != null && this.cloudNoiseInitPipeline != null) {
@@ -398,11 +403,12 @@ public class VolumetricManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld
     ) {
-        if (this.paramsBuffers == null || shadowMap == null || voxelWorld == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || shadowMap == null || voxelWorld == null) {
             return;
         }
         int prevPing = 1 - this.ping;
-        this.fParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.fParamsDesc.setBuffer(paramsBuf);
         this.fShadowDesc.setImage(shadowMap.getDepthImage());
         this.fInFroxelDesc.setImage(this.froxelRaw[prevPing]);
         this.fOutFroxelDesc.setImage(this.froxelRaw[this.ping]);
@@ -418,8 +424,9 @@ public class VolumetricManager {
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid
     ) {
-        if (this.blockFog != null && this.blockFog.isVolumeActive() && this.paramsBuffers != null) {
-            this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, this.paramsBuffers[frameIndex], voxelWorld, lightGrid);
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (this.blockFog != null && this.blockFog.isVolumeActive() && paramsBuf != null) {
+            this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid);
         }
     }
 
@@ -428,26 +435,28 @@ public class VolumetricManager {
             int frameIndex,
             MrtGbuffer gbuffer
     ) {
-        if (this.paramsBuffers == null || gbuffer == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || gbuffer == null) {
             return;
         }
         int prevPing = 1 - this.ping;
-        this.cParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.cParamsDesc.setBuffer(paramsBuf);
         this.cDepthDesc.setImage(gbuffer.getDepth());
         this.cInCloudDesc.setImage(this.cloudHistory[prevPing]);
         this.cOutCloudDesc.setImage(this.cloudHistory[this.ping]);
         this.cNoiseDesc.setImage(this.cloudNoise3D);
 
-        int giGx = (this.giWidth + 7) / 8;
-        int giGy = (this.giHeight + 7) / 8;
+        int giGx = HybridResourceUtil.divUp(this.giWidth, 8);
+        int giGy = HybridResourceUtil.divUp(this.giHeight, 8);
         this.cloudPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
     }
 
     public void dispatchFroxelRaymarch(VkCommandBuffer cmd, int frameIndex) {
-        if (this.paramsBuffers == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null) {
             return;
         }
-        this.rParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.rParamsDesc.setBuffer(paramsBuf);
         this.rInFroxelRawDesc.setImage(this.froxelRaw[this.ping]);
         this.rOutFroxelAccumDesc.setImage(this.froxelAccum);
 
@@ -461,8 +470,9 @@ public class VolumetricManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld
     ) {
-        if (this.blockFog != null && this.blockFog.isMarchReady() && this.paramsBuffers != null) {
-            this.blockFog.dispatchHalfMarch(cmd, frameIndex, this.paramsBuffers[frameIndex], gbuffer, shadowMap, this.cloudNoise3D, voxelWorld);
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (this.blockFog != null && this.blockFog.isMarchReady() && paramsBuf != null) {
+            this.blockFog.dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, this.cloudNoise3D, voxelWorld);
         }
     }
 
@@ -479,12 +489,17 @@ public class VolumetricManager {
             SvgfDenoiserManager svgf,
             VulkanImage depthR32f
     ) {
-        if (this.paramsBuffers == null || gbuffer == null || directLight == null || svgf == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null) {
             return;
         }
 
         VulkanImage outCloud = this.cloudHistory[this.ping];
         VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
+        // Never bind hdrColor as both sampled blockFogHalf and storage outHdrColor.
+        VulkanImage blockFogHalf = (this.blockFog != null && this.blockFog.getHalfFog() != null)
+                ? this.blockFog.getHalfFog()
+                : this.cloudHistory[0];
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
         Renderer.pushDebugSection("Hybrid_Volumetrics");
@@ -494,7 +509,7 @@ public class VolumetricManager {
             this.compositeWriteBatch[1] = depthOut;
             VulkanImage.batchTransitionToCompute(stack, cmd, null, this.compositeWriteBatch);
 
-            this.mParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+            this.mParamsDesc.setBuffer(paramsBuf);
             this.mDepthDesc.setImage(gbuffer.getDepth());
             this.mAlbedoDesc.setImage(gbuffer.getAlbedo());
             this.mNormalDesc.setImage(gbuffer.getNormalMat());
@@ -504,11 +519,11 @@ public class VolumetricManager {
             this.mOutDepthR32fDesc.setImage(depthOut);
             this.mCloudDesc.setImage(outCloud);
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
-            this.mBlockFogDesc.setImage(this.blockFog != null ? this.blockFog.getHalfFog() : this.hdrColor);
+            this.mBlockFogDesc.setImage(blockFogHalf);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
-            int fullGx = (this.renderWidth + 7) / 8;
-            int fullGy = (this.renderHeight + 7) / 8;
+            int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
+            int fullGy = HybridResourceUtil.divUp(this.renderHeight, 8);
             this.compositePipeline.dispatch(cmd, frameIndex, fullGx, fullGy, 1);
 
             this.finalReadBatch[0] = this.hdrColor;
@@ -545,128 +560,85 @@ public class VolumetricManager {
             int fogMode,
             boolean cloudsEnabled,
             float nightVisionScale,
-            float eyeSkyLight
+            float eyeSkyLight,
+            float renderDistanceBlocks,
+            float envR, float envG, float envB
     ) {
-        long ptr = paramsBuf.getDataPtr();
-        FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
-        invCurrMVP.get(0, fb);
-        prevUnjitteredVP.get(16, fb);
-        shadowMap.getShadowVPMatrix().get(32, fb);
-
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
-        Minecraft mc = Minecraft.getInstance();
-        float renderDistanceBlocks = (mc.options != null)
-                ? (mc.options.getEffectiveRenderDistance() * 16.0f)
-                : 256.0f;
-
-        // offset 192: sunDirAndElev
-        MemoryUtil.memPutFloat(ptr + 192L, sunDir.x);
-        MemoryUtil.memPutFloat(ptr + 196L, sunDir.y);
-        MemoryUtil.memPutFloat(ptr + 200L, sunDir.z);
-        MemoryUtil.memPutFloat(ptr + 204L, shadowMap.getRawSunElevation());
-
-        // offset 208: sunColorAndIntensity
-        MemoryUtil.memPutFloat(ptr + 208L, sunColor.x);
-        MemoryUtil.memPutFloat(ptr + 212L, sunColor.y);
-        MemoryUtil.memPutFloat(ptr + 216L, sunColor.z);
-        MemoryUtil.memPutFloat(ptr + 220L, shadowMap.getSunIntensity());
-
-        // offset 224: camWorldPosAndTime (mod-1024 XZ avoids float precision drift in procedural cloud noise)
-        MemoryUtil.memPutFloat(ptr + 224L, (float) (camX - Math.floor(camX / 1024.0) * 1024.0));
-        MemoryUtil.memPutFloat(ptr + 228L, (float) camY);
-        MemoryUtil.memPutFloat(ptr + 232L, (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0));
-        MemoryUtil.memPutFloat(ptr + 236L, timeSec);
-
-        // offset 240: lightGridCamOffset + activeLightCount
-        MemoryUtil.memPutFloat(ptr + 240L, (float) (camX - lightGrid.getGridOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 244L, (float) (camY - lightGrid.getGridOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 248L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 252L, (float) lightGrid.getActiveLightCount());
-
-        // offset 256: cameraDeltaAndNear
-        MemoryUtil.memPutFloat(ptr + 256L, cameraDelta.x);
-        MemoryUtil.memPutFloat(ptr + 260L, cameraDelta.y);
-        MemoryUtil.memPutFloat(ptr + 264L, cameraDelta.z);
-        MemoryUtil.memPutFloat(ptr + 268L, FROXEL_NEAR);
-
-        // offset 272: fogParams (w = isUnderwater)
-        MemoryUtil.memPutFloat(ptr + 272L, FROXEL_FAR);
-        MemoryUtil.memPutFloat(ptr + 276L, CLOUD_BOTTOM_Y);
-        MemoryUtil.memPutFloat(ptr + 280L, CLOUD_TOP_Y);
-        MemoryUtil.memPutFloat(ptr + 284L, isUnderwater ? 1.0f : 0.0f);
-
-        // offset 288: lightGridOriginCell + hasHistory
-        MemoryUtil.memPutInt(ptr + 288L, lightGrid.getGridOriginCellX());
-        MemoryUtil.memPutInt(ptr + 292L, lightGrid.getGridOriginCellY());
-        MemoryUtil.memPutInt(ptr + 296L, lightGrid.getGridOriginCellZ());
-        MemoryUtil.memPutInt(ptr + 300L, this.hasHistory ? 1 : 0);
-
-        // offset 304: renderAndGiSize
-        MemoryUtil.memPutInt(ptr + 304L, this.renderWidth);
-        MemoryUtil.memPutInt(ptr + 308L, this.renderHeight);
-        MemoryUtil.memPutInt(ptr + 312L, this.giWidth);
-        MemoryUtil.memPutInt(ptr + 316L, this.giHeight);
-
-        // offset 320: froxelSize + frameCounter
-        MemoryUtil.memPutInt(ptr + 320L, FROXEL_X);
-        MemoryUtil.memPutInt(ptr + 324L, FROXEL_Y);
-        MemoryUtil.memPutInt(ptr + 328L, FROXEL_Z);
-        MemoryUtil.memPutInt(ptr + 332L, this.frameCounter);
-
-        // offset 336: voxelCamOffset
-        MemoryUtil.memPutFloat(ptr + 336L, (float) (camX - voxelWorld.getOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 340L, (float) (camY - voxelWorld.getOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 344L, (float) (camZ - voxelWorld.getOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 348L, 0.0f);
-
-        // offset 352: voxelOriginMod (w = packed dimMode | (fogMode << 4) | (cloudsEnabled ? 0x100 : 0))
-        int envFlags = (dimMode & 0xF) | ((fogMode & 0xF) << 4) | (cloudsEnabled ? 0x100 : 0);
-        MemoryUtil.memPutInt(ptr + 352L, voxelWorld.getOriginBlockX() & 127);
-        MemoryUtil.memPutInt(ptr + 356L, voxelWorld.getOriginBlockY() & 127);
-        MemoryUtil.memPutInt(ptr + 360L, voxelWorld.getOriginBlockZ() & 127);
-        MemoryUtil.memPutInt(ptr + 364L, envFlags);
-
-        // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, world anchored)
-        MemoryUtil.memPutInt(ptr + 368L, this.camCellX);
-        MemoryUtil.memPutInt(ptr + 372L, this.camCellY);
-        MemoryUtil.memPutInt(ptr + 376L, this.camCellZ);
-        MemoryUtil.memPutInt(ptr + 380L, 0);
-
-        // offset 384: blockFogAnchor (continuous volume texel space origin, cell units)
-        MemoryUtil.memPutFloat(ptr + 384L, (float) (this.camCellX & (BlockFogManager.EXTENT_X - 1)) + this.camFracCellX);
-        MemoryUtil.memPutFloat(ptr + 388L, (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY);
-        MemoryUtil.memPutFloat(ptr + 392L, (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ);
-        MemoryUtil.memPutFloat(ptr + 396L, 0.0f);
-
-        // offset 400: blockFogFrac (camera position inside its 0.5-block cell, [0,1) per axis)
-        MemoryUtil.memPutFloat(ptr + 400L, this.camFracCellX);
-        MemoryUtil.memPutFloat(ptr + 404L, this.camFracCellY);
-        MemoryUtil.memPutFloat(ptr + 408L, this.camFracCellZ);
-        MemoryUtil.memPutFloat(ptr + 412L, 0.0f);
-
-        // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks, w = eyeSkyLight)
-        MemoryUtil.memPutFloat(ptr + 416L, HybridConfig.BLOCK_FOG_CALIBRATION);
-        MemoryUtil.memPutFloat(ptr + 420L, HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f);
-        MemoryUtil.memPutFloat(ptr + 424L, renderDistanceBlocks);
-        MemoryUtil.memPutFloat(ptr + 428L, eyeSkyLight);
-
-        // offset 432: envFogColorAndStrength (rgb = VRenderSystem.shaderFogColor, w = nightVisionScale)
-        MemoryUtil.memPutFloat(ptr + 432L, this.envFogRgbScratch[0]);
-        MemoryUtil.memPutFloat(ptr + 436L, this.envFogRgbScratch[1]);
-        MemoryUtil.memPutFloat(ptr + 440L, this.envFogRgbScratch[2]);
-        MemoryUtil.memPutFloat(ptr + 444L, nightVisionScale);
-
-        // offset 448: shadowVP_far (64 bytes)
-        FloatBuffer farFb = MemoryUtil.memFloatBuffer(ptr + 448L, 16);
-        shadowMap.getFarShadowVPMatrix().get(0, farFb);
-
-        // offset 512: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
         Vector3f farOff = shadowMap.getFarCamOffset();
-        MemoryUtil.memPutFloat(ptr + 512L, farOff.x);
-        MemoryUtil.memPutFloat(ptr + 516L, farOff.y);
-        MemoryUtil.memPutFloat(ptr + 520L, farOff.z);
-        MemoryUtil.memPutFloat(ptr + 524L, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f);
+        int envFlags = (dimMode & 0xF) | ((fogMode & 0xF) << 4) | (cloudsEnabled ? 0x100 : 0);
+
+        this.paramWriter.reset(paramsBuf)
+                // offset 0: invCurrMVP, offset 64: prevUnjitteredVP, offset 128: shadowVP
+                .putMat4(invCurrMVP)
+                .putMat4(prevUnjitteredVP)
+                .putMat4(shadowMap.getShadowVPMatrix())
+                // offset 192: sunDirAndElev
+                .putVec4(sunDir.x, sunDir.y, sunDir.z, shadowMap.getRawSunElevation())
+                // offset 208: sunColorAndIntensity
+                .putVec4(sunColor.x, sunColor.y, sunColor.z, shadowMap.getSunIntensity())
+                // offset 224: camWorldPosAndTime (mod-1024 XZ avoids float precision drift in procedural cloud noise)
+                .putVec4(
+                        (float) (camX - Math.floor(camX / 1024.0) * 1024.0),
+                        (float) camY,
+                        (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0),
+                        timeSec)
+                // offset 240: lightGridCamOffset + activeLightCount
+                .putVec4(
+                        (float) (camX - lightGrid.getGridOriginBlockX()),
+                        (float) (camY - lightGrid.getGridOriginBlockY()),
+                        (float) (camZ - lightGrid.getGridOriginBlockZ()),
+                        (float) lightGrid.getActiveLightCount())
+                // offset 256: cameraDeltaAndNear
+                .putVec4(cameraDelta.x, cameraDelta.y, cameraDelta.z, FROXEL_NEAR)
+                // offset 272: fogParams (w = isUnderwater)
+                .putVec4(FROXEL_FAR, CLOUD_BOTTOM_Y, CLOUD_TOP_Y, isUnderwater ? 1.0f : 0.0f)
+                // offset 288: lightGridOriginCell + hasHistory
+                .putIVec4(
+                        lightGrid.getGridOriginCellX(),
+                        lightGrid.getGridOriginCellY(),
+                        lightGrid.getGridOriginCellZ(),
+                        this.hasHistory ? 1 : 0)
+                // offset 304: renderAndGiSize
+                .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
+                // offset 320: froxelSize + frameCounter
+                .putIVec4(FROXEL_X, FROXEL_Y, FROXEL_Z, this.frameCounter)
+                // offset 336: voxelCamOffset
+                .putVec4(
+                        (float) (camX - voxelWorld.getOriginBlockX()),
+                        (float) (camY - voxelWorld.getOriginBlockY()),
+                        (float) (camZ - voxelWorld.getOriginBlockZ()),
+                        0.0f)
+                // offset 352: voxelOriginMod (w = packed dimMode | (fogMode << 4) | (cloudsEnabled ? 0x100 : 0))
+                .putIVec4(
+                        voxelWorld.getOriginBlockX() & 127,
+                        voxelWorld.getOriginBlockY() & 127,
+                        voxelWorld.getOriginBlockZ() & 127,
+                        envFlags)
+                // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, world anchored)
+                .putIVec4(this.camCellX, this.camCellY, this.camCellZ, 0)
+                // offset 384: blockFogAnchor (continuous volume texel space origin, cell units)
+                .putVec4(
+                        (float) (this.camCellX & (BlockFogManager.EXTENT_X - 1)) + this.camFracCellX,
+                        (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY,
+                        (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ,
+                        0.0f)
+                // offset 400: blockFogFrac (camera position inside its 0.5-block cell, [0,1) per axis)
+                .putVec4(this.camFracCellX, this.camFracCellY, this.camFracCellZ, 0.0f)
+                // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks, w = eyeSkyLight)
+                .putVec4(
+                        HybridConfig.BLOCK_FOG_CALIBRATION,
+                        HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f,
+                        renderDistanceBlocks,
+                        eyeSkyLight)
+                // offset 432: envFogColorAndStrength (rgb = VRenderSystem.shaderFogColor, w = nightVisionScale)
+                .putVec4(envR, envG, envB, nightVisionScale)
+                // offset 448: shadowVP_far
+                .putMat4(shadowMap.getFarShadowVPMatrix())
+                // offset 512: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
+                .putVec4(farOff.x, farOff.y, farOff.z, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f)
+                .finish(PARAMS_BYTES);
     }
 
     private void updateCameraCells(double camX, double camY, double camZ) {
@@ -683,62 +655,32 @@ public class VolumetricManager {
 
     private VulkanImage getOrCreateDummyDepthR32f() {
         if (this.dummyDepthR32f == null) {
-            this.dummyDepthR32f = VulkanImage.builder(1, 1)
-                    .setName("Hybrid DummyDepthR32f")
-                    .setFormat(VK_FORMAT_R32_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                    .setLinearFiltering(false)
-                    .setClamp(true)
-                    .createVulkanImage();
+            this.dummyDepthR32f = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid DummyDepthR32f", 1, 1, VK_FORMAT_R32_SFLOAT, false, true);
         }
         return this.dummyDepthR32f;
     }
 
     private void freeScreenTargets() {
         for (int i = 0; i < 2; i++) {
-            if (this.cloudHistory[i] != null) {
-                this.cloudHistory[i].free();
-                this.cloudHistory[i] = null;
-            }
+            this.cloudHistory[i] = HybridResourceUtil.freeImage(this.cloudHistory[i]);
         }
-        if (this.hdrColor != null) {
-            this.hdrColor.free();
-            this.hdrColor = null;
-        }
+        this.hdrColor = HybridResourceUtil.freeImage(this.hdrColor);
     }
 
     private void freeParamsBuffers() {
         if (this.paramsBuffers != null) {
-            for (StorageBuffer buf : this.paramsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
+            this.paramsBuffers.free();
             this.paramsBuffers = null;
         }
     }
 
     public void cleanUp() {
-        if (this.cloudNoiseInitPipeline != null) {
-            this.cloudNoiseInitPipeline.cleanUp();
-            this.cloudNoiseInitPipeline = null;
-        }
-        if (this.cloudPipeline != null) {
-            this.cloudPipeline.cleanUp();
-            this.cloudPipeline = null;
-        }
-        if (this.froxelInjectPipeline != null) {
-            this.froxelInjectPipeline.cleanUp();
-            this.froxelInjectPipeline = null;
-        }
-        if (this.froxelRaymarchPipeline != null) {
-            this.froxelRaymarchPipeline.cleanUp();
-            this.froxelRaymarchPipeline = null;
-        }
-        if (this.compositePipeline != null) {
-            this.compositePipeline.cleanUp();
-            this.compositePipeline = null;
-        }
+        this.cloudNoiseInitPipeline = HybridResourceUtil.cleanUpPipeline(this.cloudNoiseInitPipeline);
+        this.cloudPipeline = HybridResourceUtil.cleanUpPipeline(this.cloudPipeline);
+        this.froxelInjectPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelInjectPipeline);
+        this.froxelRaymarchPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelRaymarchPipeline);
+        this.compositePipeline = HybridResourceUtil.cleanUpPipeline(this.compositePipeline);
         if (this.blockFog != null) {
             this.blockFog.cleanUp();
             this.blockFog = null;
@@ -746,24 +688,14 @@ public class VolumetricManager {
         freeParamsBuffers();
         freeScreenTargets();
         for (int i = 0; i < 2; i++) {
-            if (this.froxelRaw[i] != null) {
-                this.froxelRaw[i].free();
-                this.froxelRaw[i] = null;
-            }
+            this.froxelRaw[i] = HybridResourceUtil.freeImage(this.froxelRaw[i]);
         }
-        if (this.froxelAccum != null) {
-            this.froxelAccum.free();
-            this.froxelAccum = null;
-        }
+        this.froxelAccum = HybridResourceUtil.freeImage(this.froxelAccum);
         if (this.cloudNoise3D != null) {
-            this.cloudNoise3D.free();
-            this.cloudNoise3D = null;
+            this.cloudNoise3D = HybridResourceUtil.freeImage(this.cloudNoise3D);
             this.cloudNoiseReady = false;
         }
-        if (this.dummyDepthR32f != null) {
-            this.dummyDepthR32f.free();
-            this.dummyDepthR32f = null;
-        }
+        this.dummyDepthR32f = HybridResourceUtil.freeImage(this.dummyDepthR32f);
     }
 
     public VulkanImage getHdrColor() {
@@ -825,6 +757,6 @@ public class VolumetricManager {
     }
 
     public boolean isUnderwaterOverworld() {
-        return this.pendingUnderwater && this.pendingDimensionMode == ShadowMap.DIM_OVERWORLD;
+        return this.pendingUnderwater && this.pendingDimensionMode == EnvironmentState.DIM_OVERWORLD;
     }
 }

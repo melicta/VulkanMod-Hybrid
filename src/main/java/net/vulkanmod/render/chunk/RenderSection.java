@@ -400,7 +400,10 @@ public class RenderSection {
         this.dirty = true;
         this.visibility = 0;
         this.completelyEmpty = true;
-        this.voxelSectionData = null;
+        if (this.voxelSectionData != null) {
+            this.voxelSectionData = null;
+            VoxelSectionData.notifySectionChanged();
+        }
 
         this.resetDrawParameters();
     }

@@ -98,6 +98,22 @@ public class ComputePipeline extends Pipeline {
         }
     }
 
+    public void pushConstantsInt4(VkCommandBuffer commandBuffer, int x, int y, int z, int w) {
+        if (this.rawPushConstantSize != 16) {
+            throw new IllegalArgumentException(
+                    "ComputePipeline '%s' expected %d push constant bytes, got 16"
+                            .formatted(this.name, this.rawPushConstantSize));
+        }
+        try (MemoryStack stack = stackPush()) {
+            IntBuffer buf = stack.mallocInt(4);
+            buf.put(0, x);
+            buf.put(1, y);
+            buf.put(2, z);
+            buf.put(3, w);
+            vkCmdPushConstants(commandBuffer, this.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, buf);
+        }
+    }
+
     public void dispatch(VkCommandBuffer cmd, int gx, int gy, int gz) {
         vkCmdDispatch(cmd, gx, gy, gz);
     }

@@ -1,0 +1,163 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import org.joml.Matrix4f;
+import org.junit.jupiter.api.Test;
+import org.lwjgl.system.MemoryUtil;
+
+import java.nio.ByteBuffer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class ParamWriterTest {
+
+    @Test
+    void exactManagerParamBlockSizesPassAndMismatchThrows() {
+        int maxBytes = Math.max(
+                VolumetricManager.PARAMS_BYTES,
+                Math.max(DirectLightManager.PARAMS_BYTES, GiManager.PARAMS_BYTES)
+        );
+        ByteBuffer buf = MemoryUtil.memAlloc(maxBytes);
+        try {
+            long ptr = MemoryUtil.memAddress(buf);
+            ParamWriter writer = new ParamWriter();
+            Matrix4f id = new Matrix4f().identity();
+
+            // DirectLightManager.PARAMS_BYTES = 352
+            assertEquals(352, DirectLightManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putMat4(id)
+                    .putVec4(0, 0, 0, 0)
+                    .finish(DirectLightManager.PARAMS_BYTES);
+
+            // GiManager.PARAMS_BYTES = 336
+            assertEquals(336, GiManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 860, 360)
+                    .putIVec4(0, 0, 0, 0)
+                    .finish(GiManager.PARAMS_BYTES);
+
+            // VolumetricManager.PARAMS_BYTES = 528
+            assertEquals(528, VolumetricManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0.05f)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 860, 360)
+                    .putIVec4(160, 90, 64, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(40.0f, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putMat4(id)
+                    .putVec4(0, 0, 0, 0)
+                    .finish(VolumetricManager.PARAMS_BYTES);
+
+            // SvgfDenoiserManager.PARAMS_BYTES = 128
+            assertEquals(128, SvgfDenoiserManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putIVec4(1720, 720, 860, 360)
+                    .putIVec4(1, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putMat4(id)
+                    .putVec4(0, 0, 0, 0)
+                    .finish(SvgfDenoiserManager.PARAMS_BYTES);
+
+            // PostProcessManager.PARAMS_BYTES = 48
+            assertEquals(48, PostProcessManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putIVec4(3440, 1440, 1720, 720)
+                    .putVec4(1.0f, 0.85f, 0, 0)
+                    .putIVec4(1, 1, 0, 0)
+                    .finish(PostProcessManager.PARAMS_BYTES);
+
+            assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));
+            assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES - 4));
+        } finally {
+            MemoryUtil.memFree(buf);
+        }
+    }
+
+    @Test
+    void sequentialWritesAndPadToProduceExpectedNativeBytes() {
+        ByteBuffer buf = MemoryUtil.memAlloc(128);
+        try {
+            MemoryUtil.memSet(MemoryUtil.memAddress(buf), 0xAB, 128);
+            long ptr = MemoryUtil.memAddress(buf);
+            ParamWriter writer = new ParamWriter();
+
+            writer.reset(ptr)
+                    .putMat4(null)
+                    .putVec4(1.5f, -2.5f, 3.0f, 4.25f)
+                    .putIVec4(10, -20, 30, 40)
+                    .putFloat(6.5f)
+                    .putInt(99)
+                    .padTo(128)
+                    .finish(128);
+
+            // Identity matrix written for null mat4
+            assertEquals(1.0f, MemoryUtil.memGetFloat(ptr));
+            assertEquals(0.0f, MemoryUtil.memGetFloat(ptr + 4));
+            assertEquals(1.0f, MemoryUtil.memGetFloat(ptr + 20));
+            assertEquals(1.0f, MemoryUtil.memGetFloat(ptr + 40));
+            assertEquals(1.0f, MemoryUtil.memGetFloat(ptr + 60));
+
+            // vec4 at offset 64
+            assertEquals(1.5f, MemoryUtil.memGetFloat(ptr + 64));
+            assertEquals(-2.5f, MemoryUtil.memGetFloat(ptr + 68));
+            assertEquals(3.0f, MemoryUtil.memGetFloat(ptr + 72));
+            assertEquals(4.25f, MemoryUtil.memGetFloat(ptr + 76));
+
+            // ivec4 at offset 80
+            assertEquals(10, MemoryUtil.memGetInt(ptr + 80));
+            assertEquals(-20, MemoryUtil.memGetInt(ptr + 84));
+            assertEquals(30, MemoryUtil.memGetInt(ptr + 88));
+            assertEquals(40, MemoryUtil.memGetInt(ptr + 92));
+
+            // scalar float & int at offsets 96, 100
+            assertEquals(6.5f, MemoryUtil.memGetFloat(ptr + 96));
+            assertEquals(99, MemoryUtil.memGetInt(ptr + 100));
+
+            // padTo must zero-fill [104, 128)
+            for (int off = 104; off < 128; off++) {
+                assertEquals((byte) 0, MemoryUtil.memGetByte(ptr + off), "padding byte at offset " + off);
+            }
+
+            assertThrows(IllegalArgumentException.class, () -> writer.padTo(64));
+            assertThrows(IllegalArgumentException.class, () -> writer.reset(0L));
+        } finally {
+            MemoryUtil.memFree(buf);
+        }
+    }
+}

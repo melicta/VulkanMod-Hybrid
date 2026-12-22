@@ -110,6 +110,16 @@ public class GpuPassProfiler {
         }
     }
 
+    public static long timestampValidMask(int validBits) {
+        return (validBits >= 64) ? -1L : ((1L << validBits) - 1L);
+    }
+
+    public static long computeTimestampDelta(long startTs, long endTs, long validMask) {
+        long maskedStart = startTs & validMask;
+        long maskedEnd = endTs & validMask;
+        return (maskedEnd - maskedStart) & validMask;
+    }
+
     public void init(int framesNum) {
         destroyPoolResources();
 
@@ -145,7 +155,7 @@ public class GpuPassProfiler {
                 return;
             }
 
-            this.timestampValidMask = (validBits >= 64) ? -1L : ((1L << validBits) - 1L);
+            this.timestampValidMask = timestampValidMask(validBits);
 
             createPool(stack, framesNum);
             this.resultBuffer = MemoryUtil.memAllocLong(QUERIES_PER_FRAME * 2);
@@ -241,9 +251,7 @@ public class GpuPassProfiler {
                 continue;
             }
 
-            long maskedStart = startTs & this.timestampValidMask;
-            long maskedEnd = endTs & this.timestampValidMask;
-            long deltaTicks = (maskedEnd - maskedStart) & this.timestampValidMask;
+            long deltaTicks = computeTimestampDelta(startTs, endTs, this.timestampValidMask);
             if (deltaTicks == 0L) {
                 continue;
             }

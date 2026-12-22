@@ -1,0 +1,128 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.material.FogType;
+import net.vulkanmod.vulkan.VRenderSystem;
+
+/**
+ * Shared dimension, fog, night-vision, and environment fog-color queries extracted verbatim
+ * from {@link ShadowMap} so lighting passes read one consistent definition per frame.
+ */
+public final class EnvironmentState {
+
+    public static final int DIM_OVERWORLD = 0;
+    public static final int DIM_NETHER = 1;
+    public static final int DIM_END = 2;
+
+    public static final int FOG_NONE = 0;
+    public static final int FOG_WATER = 1;
+    public static final int FOG_LAVA = 2;
+    public static final int FOG_POWDER_SNOW = 3;
+    public static final int FOG_BLINDNESS = 4;
+    public static final int FOG_DARKNESS = 5;
+
+    private EnvironmentState() {
+    }
+
+    /**
+     * Classifies the active dimension. Checks {@link Level#NETHER}/{@code hasCeiling()} and
+     * {@link Level#END} <em>before</em> {@code hasSkyLight()} because MC 1.21.11 sets
+     * {@code has_skylight: true} on {@code minecraft:the_end}.
+     */
+    public static int getDimensionMode(Level level) {
+        if (level == null) {
+            return DIM_OVERWORLD;
+        }
+        if (level.dimension() == Level.NETHER || level.dimensionType().hasCeiling()) {
+            return DIM_NETHER;
+        }
+        if (level.dimension() == Level.END) {
+            return DIM_END;
+        }
+        if (level.dimensionType().hasSkyLight()) {
+            return DIM_OVERWORLD;
+        }
+        return DIM_END;
+    }
+
+    public static int getFogMode(Minecraft mc) {
+        if (mc == null) {
+            return FOG_NONE;
+        }
+        FogType fluid = FogType.NONE;
+        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
+            fluid = mc.gameRenderer.getMainCamera().getFluidInCamera();
+        }
+        if (fluid == FogType.LAVA) {
+            return FOG_LAVA;
+        }
+        if (fluid == FogType.POWDER_SNOW) {
+            return FOG_POWDER_SNOW;
+        }
+        if (mc.player != null) {
+            if (mc.player.hasEffect(MobEffects.BLINDNESS)) {
+                return FOG_BLINDNESS;
+            }
+            if (mc.player.hasEffect(MobEffects.DARKNESS)) {
+                return FOG_DARKNESS;
+            }
+        }
+        if (fluid == FogType.WATER) {
+            return FOG_WATER;
+        }
+        return FOG_NONE;
+    }
+
+    public static float getNightVisionScale(Minecraft mc) {
+        if (mc == null || mc.player == null || !mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
+            return 0.0f;
+        }
+        float partialTick = mc.getDeltaTracker() != null
+                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
+                : 0.0f;
+        float scale = GameRenderer.getNightVisionScale(mc.player, partialTick);
+        if (!Float.isFinite(scale)) {
+            return 0.0f;
+        }
+        return Math.clamp(scale, 0.0f, 1.0f);
+    }
+
+    public static void readEnvFogColor(int dimMode, float[] outRgb) {
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        if (VRenderSystem.shaderFogColor != null && VRenderSystem.shaderFogColor.buffer != null) {
+            var fb = VRenderSystem.shaderFogColor.buffer.asFloatBuffer();
+            if (fb.capacity() >= 3) {
+                r = fb.get(0);
+                g = fb.get(1);
+                b = fb.get(2);
+            }
+        }
+        if (!Float.isFinite(r) || !Float.isFinite(g) || !Float.isFinite(b)) {
+            r = 0.0f;
+            g = 0.0f;
+            b = 0.0f;
+        }
+        r = Math.clamp(r, 0.0f, 1.0f);
+        g = Math.clamp(g, 0.0f, 1.0f);
+        b = Math.clamp(b, 0.0f, 1.0f);
+        if ((r + g + b) < 0.005f) {
+            if (dimMode == DIM_NETHER) {
+                r = 0.24f;
+                g = 0.055f;
+                b = 0.04f;
+            } else if (dimMode == DIM_END) {
+                r = 0.09f;
+                g = 0.07f;
+                b = 0.13f;
+            }
+        }
+        outRgb[0] = r;
+        outRgb[1] = g;
+        outRgb[2] = b;
+    }
+}

@@ -4,7 +4,6 @@ import net.minecraft.client.Minecraft;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
@@ -13,10 +12,7 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
-
-import java.nio.FloatBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
@@ -32,7 +28,8 @@ public class GiManager {
 
     private static final int IRC_DIM = HybridConfig.VOXEL_VOLUME_DIM;
     // 3 mat4 (192) + 5 vec4 (80) + 4 ivec4 (64) = 336 bytes
-    private static final int PARAMS_BYTES = 336;
+    public static final int PARAMS_BYTES = 336;
+    private static final int PREFILTER_PARAMS_BYTES = 32;
 
     private int renderWidth;
     private int renderHeight;
@@ -43,8 +40,10 @@ public class GiManager {
     private VulkanImage giDiffuseHalf;
     private VulkanImage giPrefilteredHalf;
 
-    private StorageBuffer[] paramsBuffers;
-    private StorageBuffer[] prefilterParamsBuffers;
+    private PerFrameParamBuffer paramsBuffers;
+    private PerFrameParamBuffer prefilterParamsBuffers;
+    private final ParamWriter paramWriter = new ParamWriter();
+    private FrameLightingContext frameContext;
 
     private ComputePipeline ircPipeline;
     private StorageBufferDescriptor iParamsDesc;
@@ -88,13 +87,17 @@ public class GiManager {
     private int prevOriginSecX = 0;
     private int prevOriginSecY = 0;
     private int prevOriginSecZ = 0;
-    private int prevDimensionMode = ShadowMap.DIM_OVERWORLD;
+    private int prevDimensionMode = EnvironmentState.DIM_OVERWORLD;
 
     private int pendingOriginSecX = 0;
     private int pendingOriginSecY = 0;
     private int pendingOriginSecZ = 0;
-    private int pendingDimensionMode = ShadowMap.DIM_OVERWORLD;
+    private int pendingDimensionMode = EnvironmentState.DIM_OVERWORLD;
     private boolean pendingIrcFullSweep = true;
+
+    public void setFrameContext(FrameLightingContext ctx) {
+        this.frameContext = ctx;
+    }
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -112,41 +115,22 @@ public class GiManager {
     }
 
     private void createIrcVolumes() {
-        this.ircVolume = VulkanImage.builder(IRC_DIM, IRC_DIM, IRC_DIM)
-                .setName("Hybrid IrcVolume")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(false)
-                .createVulkanImage();
+        this.ircVolume = HybridResourceUtil.createComputeTarget3D(
+                "Hybrid IrcVolume", IRC_DIM, IRC_DIM, IRC_DIM, VK_FORMAT_R16G16B16A16_SFLOAT, true, false);
         this.hasIrcHistory = false;
     }
 
     private void createScreenTargets() {
-        this.giDiffuseHalf = VulkanImage.builder(this.giWidth, this.giHeight)
-                .setName("Hybrid GiDiffuseHalf")
-                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
+        this.giDiffuseHalf = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid GiDiffuseHalf", this.giWidth, this.giHeight, VK_FORMAT_B10G11R11_UFLOAT_PACK32, true, true);
 
-        this.giPrefilteredHalf = VulkanImage.builder(this.giWidth, this.giHeight)
-                .setName("Hybrid GiPrefilteredHalf")
-                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
+        this.giPrefilteredHalf = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid GiPrefilteredHalf", this.giWidth, this.giHeight, VK_FORMAT_B10G11R11_UFLOAT_PACK32, true, true);
     }
 
     private void allocateParamsBuffers(int framesNum) {
-        this.paramsBuffers = new StorageBuffer[framesNum];
-        this.prefilterParamsBuffers = new StorageBuffer[framesNum];
-        for (int i = 0; i < framesNum; i++) {
-            this.paramsBuffers[i] = new StorageBuffer("Hybrid GiParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
-            this.prefilterParamsBuffers[i] = new StorageBuffer("Hybrid GiPrefilterParams_" + i, 32, MemoryTypes.HOST_MEM);
-        }
+        this.paramsBuffers = new PerFrameParamBuffer("Hybrid GiParams", PARAMS_BYTES, framesNum);
+        this.prefilterParamsBuffers = new PerFrameParamBuffer("Hybrid GiPrefilterParams", PREFILTER_PARAMS_BYTES, framesNum);
     }
 
     private void createPipelines() {
@@ -234,8 +218,13 @@ public class GiManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        freeParamsBuffers();
-        allocateParamsBuffers(newFramesNum);
+        if (this.paramsBuffers != null && this.prefilterParamsBuffers != null) {
+            this.paramsBuffers.recreateForFrames(newFramesNum);
+            this.prefilterParamsBuffers.recreateForFrames(newFramesNum);
+        } else {
+            freeParamsBuffers();
+            allocateParamsBuffers(newFramesNum);
+        }
     }
 
     public void resetHistory() {
@@ -243,7 +232,7 @@ public class GiManager {
         this.prevOriginSecX = 0;
         this.prevOriginSecY = 0;
         this.prevOriginSecZ = 0;
-        this.prevDimensionMode = ShadowMap.DIM_OVERWORLD;
+        this.prevDimensionMode = EnvironmentState.DIM_OVERWORLD;
         this.frameCounter = 0;
     }
 
@@ -257,18 +246,25 @@ public class GiManager {
             double camX, double camY, double camZ,
             float timeSec
     ) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
-                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return false;
         }
-        Minecraft mc = Minecraft.getInstance();
-        int dimMode = ShadowMap.getDimensionMode(mc != null ? mc.level : null);
-        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
+        int dimMode;
+        float nightVisionScale;
+        if (this.frameContext != null) {
+            dimMode = this.frameContext.dimMode;
+            nightVisionScale = this.frameContext.nightVisionScale;
+        } else {
+            Minecraft mc = Minecraft.getInstance();
+            dimMode = EnvironmentState.getDimensionMode(mc != null ? mc.level : null);
+            nightVisionScale = EnvironmentState.getNightVisionScale(mc);
+        }
         if (dimMode != this.prevDimensionMode) {
             this.hasIrcHistory = false;
         }
 
-        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
                 invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec, dimMode, nightVisionScale);
 
         int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
@@ -289,10 +285,11 @@ public class GiManager {
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid
     ) {
-        if (this.paramsBuffers == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
-        this.iParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.iParamsDesc.setBuffer(paramsBuf);
         this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.iLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
         this.iVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
@@ -321,14 +318,15 @@ public class GiManager {
             VulkanImage directIrradiance,
             VulkanImage blockIrradiance
     ) {
-        if (this.paramsBuffers == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        StorageBuffer preBuf = this.prefilterParamsBuffers != null ? this.prefilterParamsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || preBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
         Renderer.pushDebugSection("Hybrid_DiffuseGI");
 
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
         this.gParamsDesc.setBuffer(paramsBuf);
         this.gLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.gLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
@@ -345,8 +343,8 @@ public class GiManager {
         this.gIrcDesc.setImage(this.ircVolume);
         this.gOutGiDesc.setImage(this.giDiffuseHalf);
 
-        int giGx = (this.giWidth + 7) / 8;
-        int giGy = (this.giHeight + 7) / 8;
+        int giGx = HybridResourceUtil.divUp(this.giWidth, 8);
+        int giGy = HybridResourceUtil.divUp(this.giHeight, 8);
         this.diffusePipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
         try (MemoryStack stack = stackPush()) {
@@ -354,16 +352,10 @@ public class GiManager {
             this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
 
-            StorageBuffer preBuf = this.prefilterParamsBuffers[frameIndex];
-            long pPtr = preBuf.getDataPtr();
-            MemoryUtil.memPutInt(pPtr, this.renderWidth);
-            MemoryUtil.memPutInt(pPtr + 4L, this.renderHeight);
-            MemoryUtil.memPutInt(pPtr + 8L, this.giWidth);
-            MemoryUtil.memPutInt(pPtr + 12L, this.giHeight);
-            MemoryUtil.memPutInt(pPtr + 16L, 0);
-            MemoryUtil.memPutInt(pPtr + 20L, 0);
-            MemoryUtil.memPutInt(pPtr + 24L, this.frameCounter);
-            MemoryUtil.memPutInt(pPtr + 28L, 0);
+            this.paramWriter.reset(preBuf)
+                    .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
+                    .putIVec4(0, 0, this.frameCounter, 0)
+                    .finish(PREFILTER_PARAMS_BYTES);
 
             this.pParamsDesc.setBuffer(preBuf);
             this.pDepthDesc.setImage(gbuffer.getDepth());
@@ -372,7 +364,7 @@ public class GiManager {
             this.pOutGiPrefDesc.setImage(this.giPrefilteredHalf);
             this.prefilterPipeline.dispatch(cmd, frameIndex, giGx, giGy, 1);
 
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.giPrefilteredHalf);
+            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.prefilterWriteBatch);
         }
 
         Renderer.popDebugSection();
@@ -398,122 +390,81 @@ public class GiManager {
             int dimMode,
             float nightVisionScale
     ) {
-        long ptr = paramsBuf.getDataPtr();
-        FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 48);
-        invCurrMVP.get(0, fb);
-        currJitteredVP.get(16, fb);
-        shadowMap.getShadowVPMatrix().get(32, fb);
-
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
-
-        // offset 192: sunDirAndElev
-        MemoryUtil.memPutFloat(ptr + 192L, sunDir.x);
-        MemoryUtil.memPutFloat(ptr + 196L, sunDir.y);
-        MemoryUtil.memPutFloat(ptr + 200L, sunDir.z);
-        MemoryUtil.memPutFloat(ptr + 204L, shadowMap.getRawSunElevation());
-
-        // offset 208: sunColorAndIntensity
-        MemoryUtil.memPutFloat(ptr + 208L, sunColor.x);
-        MemoryUtil.memPutFloat(ptr + 212L, sunColor.y);
-        MemoryUtil.memPutFloat(ptr + 216L, sunColor.z);
-        MemoryUtil.memPutFloat(ptr + 220L, shadowMap.getSunIntensity());
-
-        // offset 224: voxelCamOffset (w = worldTimeSec)
-        MemoryUtil.memPutFloat(ptr + 224L, (float) (camX - voxelWorld.getOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 228L, (float) (camY - voxelWorld.getOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 232L, (float) (camZ - voxelWorld.getOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 236L, timeSec);
-
-        // offset 240: lightGridCamOffset (w = activeLightCount)
-        MemoryUtil.memPutFloat(ptr + 240L, (float) (camX - lightGrid.getGridOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 244L, (float) (camY - lightGrid.getGridOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 248L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 252L, (float) lightGrid.getActiveLightCount());
-
-        // offset 256: worldPhase (mod-64 world coords for ripple locking; w = dimMode + nightVisionScale * 0.5)
-        MemoryUtil.memPutFloat(ptr + 256L, (float) (camX - Math.floor(camX / 64.0) * 64.0));
-        MemoryUtil.memPutFloat(ptr + 260L, (float) (camY - Math.floor(camY / 64.0) * 64.0));
-        MemoryUtil.memPutFloat(ptr + 264L, (float) (camZ - Math.floor(camZ / 64.0) * 64.0));
-        MemoryUtil.memPutFloat(ptr + 268L, (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f);
-
-        // offset 272: voxelOriginMod + frameCounter
-        MemoryUtil.memPutInt(ptr + 272L, voxelWorld.getOriginBlockX() & 127);
-        MemoryUtil.memPutInt(ptr + 276L, voxelWorld.getOriginBlockY() & 127);
-        MemoryUtil.memPutInt(ptr + 280L, voxelWorld.getOriginBlockZ() & 127);
-        MemoryUtil.memPutInt(ptr + 284L, this.frameCounter);
-
-        // offset 288: lightGridOriginCell + hasIrcHistory
-        MemoryUtil.memPutInt(ptr + 288L, lightGrid.getGridOriginCellX());
-        MemoryUtil.memPutInt(ptr + 292L, lightGrid.getGridOriginCellY());
-        MemoryUtil.memPutInt(ptr + 296L, lightGrid.getGridOriginCellZ());
-        MemoryUtil.memPutInt(ptr + 300L, this.hasIrcHistory ? 1 : 0);
-
-        // offset 304: renderAndGiSize
-        MemoryUtil.memPutInt(ptr + 304L, this.renderWidth);
-        MemoryUtil.memPutInt(ptr + 308L, this.renderHeight);
-        MemoryUtil.memPutInt(ptr + 312L, this.giWidth);
-        MemoryUtil.memPutInt(ptr + 316L, this.giHeight);
-
-        // offset 320: originSecDelta
         int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
         int dSecY = this.hasIrcHistory ? (voxelWorld.getOriginSecY() - this.prevOriginSecY) : 0;
         int dSecZ = this.hasIrcHistory ? (voxelWorld.getOriginSecZ() - this.prevOriginSecZ) : 0;
-        MemoryUtil.memPutInt(ptr + 320L, dSecX);
-        MemoryUtil.memPutInt(ptr + 324L, dSecY);
-        MemoryUtil.memPutInt(ptr + 328L, dSecZ);
-        MemoryUtil.memPutInt(ptr + 332L, HybridConfig.SHADOW_RESOLUTION);
+
+        this.paramWriter.reset(paramsBuf)
+                // offset 0: invCurrMVP, offset 64: currJitteredVP, offset 128: shadowVP
+                .putMat4(invCurrMVP)
+                .putMat4(currJitteredVP)
+                .putMat4(shadowMap.getShadowVPMatrix())
+                // offset 192: sunDirAndElev
+                .putVec4(sunDir.x, sunDir.y, sunDir.z, shadowMap.getRawSunElevation())
+                // offset 208: sunColorAndIntensity
+                .putVec4(sunColor.x, sunColor.y, sunColor.z, shadowMap.getSunIntensity())
+                // offset 224: voxelCamOffset (w = worldTimeSec)
+                .putVec4(
+                        (float) (camX - voxelWorld.getOriginBlockX()),
+                        (float) (camY - voxelWorld.getOriginBlockY()),
+                        (float) (camZ - voxelWorld.getOriginBlockZ()),
+                        timeSec)
+                // offset 240: lightGridCamOffset (w = activeLightCount)
+                .putVec4(
+                        (float) (camX - lightGrid.getGridOriginBlockX()),
+                        (float) (camY - lightGrid.getGridOriginBlockY()),
+                        (float) (camZ - lightGrid.getGridOriginBlockZ()),
+                        (float) lightGrid.getActiveLightCount())
+                // offset 256: worldPhase (mod-64 world coords for ripple locking; w = dimMode + nightVisionScale * 0.5)
+                .putVec4(
+                        (float) (camX - Math.floor(camX / 64.0) * 64.0),
+                        (float) (camY - Math.floor(camY / 64.0) * 64.0),
+                        (float) (camZ - Math.floor(camZ / 64.0) * 64.0),
+                        (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f)
+                // offset 272: voxelOriginMod + frameCounter
+                .putIVec4(
+                        voxelWorld.getOriginBlockX() & 127,
+                        voxelWorld.getOriginBlockY() & 127,
+                        voxelWorld.getOriginBlockZ() & 127,
+                        this.frameCounter)
+                // offset 288: lightGridOriginCell + hasIrcHistory
+                .putIVec4(
+                        lightGrid.getGridOriginCellX(),
+                        lightGrid.getGridOriginCellY(),
+                        lightGrid.getGridOriginCellZ(),
+                        this.hasIrcHistory ? 1 : 0)
+                // offset 304: renderAndGiSize
+                .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
+                // offset 320: originSecDelta
+                .putIVec4(dSecX, dSecY, dSecZ, HybridConfig.SHADOW_RESOLUTION)
+                .finish(PARAMS_BYTES);
     }
 
     private void freeScreenTargets() {
-        if (this.giDiffuseHalf != null) {
-            this.giDiffuseHalf.free();
-            this.giDiffuseHalf = null;
-        }
-        if (this.giPrefilteredHalf != null) {
-            this.giPrefilteredHalf.free();
-            this.giPrefilteredHalf = null;
-        }
+        this.giDiffuseHalf = HybridResourceUtil.freeImage(this.giDiffuseHalf);
+        this.giPrefilteredHalf = HybridResourceUtil.freeImage(this.giPrefilteredHalf);
     }
 
     private void freeParamsBuffers() {
         if (this.paramsBuffers != null) {
-            for (StorageBuffer buf : this.paramsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
+            this.paramsBuffers.free();
             this.paramsBuffers = null;
         }
         if (this.prefilterParamsBuffers != null) {
-            for (StorageBuffer buf : this.prefilterParamsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
+            this.prefilterParamsBuffers.free();
             this.prefilterParamsBuffers = null;
         }
     }
 
     public void cleanUp() {
-        if (this.ircPipeline != null) {
-            this.ircPipeline.cleanUp();
-            this.ircPipeline = null;
-        }
-        if (this.diffusePipeline != null) {
-            this.diffusePipeline.cleanUp();
-            this.diffusePipeline = null;
-        }
-        if (this.prefilterPipeline != null) {
-            this.prefilterPipeline.cleanUp();
-            this.prefilterPipeline = null;
-        }
+        this.ircPipeline = HybridResourceUtil.cleanUpPipeline(this.ircPipeline);
+        this.diffusePipeline = HybridResourceUtil.cleanUpPipeline(this.diffusePipeline);
+        this.prefilterPipeline = HybridResourceUtil.cleanUpPipeline(this.prefilterPipeline);
         freeParamsBuffers();
         freeScreenTargets();
-        if (this.ircVolume != null) {
-            this.ircVolume.free();
-            this.ircVolume = null;
-        }
+        this.ircVolume = HybridResourceUtil.freeImage(this.ircVolume);
     }
 
     public VulkanImage getGiDiffuseHalf() {

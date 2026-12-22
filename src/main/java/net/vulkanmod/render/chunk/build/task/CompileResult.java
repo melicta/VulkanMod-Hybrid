@@ -73,6 +73,10 @@ public class CompileResult {
         this.renderSection.setVisibility(((VisibilitySetExtended)visibilitySet).getVisibility());
         this.renderSection.setCompletelyEmpty(compiledSection.isCompletelyEmpty);
         this.renderSection.setContainsBlockEntities(!blockEntities.isEmpty());
+        VoxelSectionData prev = this.renderSection.getVoxelSectionData();
         this.renderSection.setVoxelSectionData(voxelSectionData);
+        if (prev != voxelSectionData) {
+            VoxelSectionData.notifySectionChanged();
+        }
     }
 }

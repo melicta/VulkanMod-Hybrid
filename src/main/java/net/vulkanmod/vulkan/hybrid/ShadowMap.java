@@ -3,24 +3,21 @@ package net.vulkanmod.vulkan.hybrid;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
-import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.AreaEffectCloud;
 import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
-import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.material.FogType;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
-import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
 import net.vulkanmod.render.chunk.RenderSection;
@@ -71,7 +68,8 @@ import static org.lwjgl.vulkan.KHRDynamicRendering.*;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
 
 /**
- * 1024x1024 texel-snapped directional shadow map covering +/-64 blocks around the camera.
+ * 2-cascade texel-snapped directional shadow map (4096^2 near D16_UNORM,
+ * 2048^2 amortized far D16_UNORM, 1024^2 conditional colored).
  */
 public class ShadowMap {
 
@@ -139,20 +137,23 @@ public class ShadowMap {
     private IndirectBuffer[] indirectBuffers;
     private IndirectBuffer[] farIndirectBuffers;
 
+    private static final AABB EMPTY_AABB_SENTINEL = new AABB(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
     private StaticQueue<RenderSection>[] areaQueues = new StaticQueue[0];
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
-    public static final int DIM_OVERWORLD = 0;
-    public static final int DIM_NETHER = 1;
-    public static final int DIM_END = 2;
+    private AABB[] beBoundsCache = new AABB[0];
+    public static final int DIM_OVERWORLD = EnvironmentState.DIM_OVERWORLD;
+    public static final int DIM_NETHER = EnvironmentState.DIM_NETHER;
+    public static final int DIM_END = EnvironmentState.DIM_END;
 
-    public static final int FOG_NONE = 0;
-    public static final int FOG_WATER = 1;
-    public static final int FOG_LAVA = 2;
-    public static final int FOG_POWDER_SNOW = 3;
-    public static final int FOG_BLINDNESS = 4;
-    public static final int FOG_DARKNESS = 5;
+    public static final int FOG_NONE = EnvironmentState.FOG_NONE;
+    public static final int FOG_WATER = EnvironmentState.FOG_WATER;
+    public static final int FOG_LAVA = EnvironmentState.FOG_LAVA;
+    public static final int FOG_POWDER_SNOW = EnvironmentState.FOG_POWDER_SNOW;
+    public static final int FOG_BLINDNESS = EnvironmentState.FOG_BLINDNESS;
+    public static final int FOG_DARKNESS = EnvironmentState.FOG_DARKNESS;
 
     private boolean hasColoredGlassInRange = false;
     private boolean prevHasColoredGlass = false;
@@ -161,97 +162,19 @@ public class ShadowMap {
     private boolean clearedForNoSky = false;
 
     public static int getDimensionMode(ClientLevel level) {
-        if (level == null) {
-            return DIM_OVERWORLD;
-        }
-        if (level.dimension() == Level.NETHER || level.dimensionType().hasCeiling()) {
-            return DIM_NETHER;
-        }
-        if (level.dimension() == Level.END) {
-            return DIM_END;
-        }
-        if (level.dimensionType().hasSkyLight()) {
-            return DIM_OVERWORLD;
-        }
-        return DIM_END;
+        return EnvironmentState.getDimensionMode(level);
     }
 
     public static int getFogMode(Minecraft mc) {
-        if (mc == null) {
-            return FOG_NONE;
-        }
-        FogType fluid = FogType.NONE;
-        if (mc.gameRenderer != null && mc.gameRenderer.getMainCamera() != null) {
-            fluid = mc.gameRenderer.getMainCamera().getFluidInCamera();
-        }
-        if (fluid == FogType.LAVA) {
-            return FOG_LAVA;
-        }
-        if (fluid == FogType.POWDER_SNOW) {
-            return FOG_POWDER_SNOW;
-        }
-        if (mc.player != null) {
-            if (mc.player.hasEffect(MobEffects.BLINDNESS)) {
-                return FOG_BLINDNESS;
-            }
-            if (mc.player.hasEffect(MobEffects.DARKNESS)) {
-                return FOG_DARKNESS;
-            }
-        }
-        if (fluid == FogType.WATER) {
-            return FOG_WATER;
-        }
-        return FOG_NONE;
+        return EnvironmentState.getFogMode(mc);
     }
 
     public static float getNightVisionScale(Minecraft mc) {
-        if (mc == null || mc.player == null || !mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
-            return 0.0f;
-        }
-        float partialTick = mc.getDeltaTracker() != null
-                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
-                : 0.0f;
-        float scale = GameRenderer.getNightVisionScale(mc.player, partialTick);
-        if (!Float.isFinite(scale)) {
-            return 0.0f;
-        }
-        return Math.clamp(scale, 0.0f, 1.0f);
+        return EnvironmentState.getNightVisionScale(mc);
     }
 
     public static void readEnvFogColor(int dimMode, float[] outRgb) {
-        float r = 0.0f;
-        float g = 0.0f;
-        float b = 0.0f;
-        if (VRenderSystem.shaderFogColor != null && VRenderSystem.shaderFogColor.buffer != null) {
-            var fb = VRenderSystem.shaderFogColor.buffer.asFloatBuffer();
-            if (fb.capacity() >= 3) {
-                r = fb.get(0);
-                g = fb.get(1);
-                b = fb.get(2);
-            }
-        }
-        if (!Float.isFinite(r) || !Float.isFinite(g) || !Float.isFinite(b)) {
-            r = 0.0f;
-            g = 0.0f;
-            b = 0.0f;
-        }
-        r = Math.clamp(r, 0.0f, 1.0f);
-        g = Math.clamp(g, 0.0f, 1.0f);
-        b = Math.clamp(b, 0.0f, 1.0f);
-        if ((r + g + b) < 0.005f) {
-            if (dimMode == DIM_NETHER) {
-                r = 0.24f;
-                g = 0.055f;
-                b = 0.04f;
-            } else if (dimMode == DIM_END) {
-                r = 0.09f;
-                g = 0.07f;
-                b = 0.13f;
-            }
-        }
-        outRgb[0] = r;
-        outRgb[1] = g;
-        outRgb[2] = b;
+        EnvironmentState.readEnvFogColor(dimMode, outRgb);
     }
 
     public void init() {
@@ -271,7 +194,7 @@ public class ShadowMap {
                 .setClamp(true)
                 .createVulkanImage();
 
-        this.shadowSampler = SamplerManager.getSampler(false, false, 0, false, 0);
+        this.shadowSampler = SamplerManager.getSampler(true, false, 0, false, 0);
         this.atlasCutoutSampler = SamplerManager.getSampler(false, false, 0, false, 0);
         this.depthImage.setSampler(this.shadowSampler);
         this.farDepthImage.setSampler(this.shadowSampler);
@@ -522,6 +445,7 @@ public class ShadowMap {
         this.hasColoredGlassInRange = false;
         this.skyLightActive = true;
         this.clearedForNoSky = false;
+        Arrays.fill(this.beBoundsCache, null);
     }
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
@@ -1009,8 +933,6 @@ public class ShadowMap {
         VRenderSystem.setPrimitiveTopologyGL(org.lwjgl.opengl.GL11.GL_TRIANGLES);
         VRenderSystem.setPolygonModeGL(org.lwjgl.opengl.GL11.GL_FILL);
 
-        renderer.bindGraphicsPipeline(this.shadowPipeline);
-
         TextureManager textureManager = Minecraft.getInstance().getTextureManager();
         AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
         var texView = atlasTexture.getTextureView();
@@ -1019,7 +941,6 @@ public class ShadowMap {
         long prevAtlasSampler = atlasImage.getSampler();
         atlasImage.setSampler(this.atlasCutoutSampler);
         VRenderSystem.setShaderTexture(0, texView);
-        VTextureSelector.bindShaderTextures(this.shadowPipeline);
 
         try {
             VRenderSystem.setTextureSize(texView.getWidth(0), texView.getHeight(0));
@@ -1383,11 +1304,10 @@ public class ShadowMap {
                     if (state.isSolidRender()) {
                         continue;
                     }
-                    VoxelShape shape = state.getShape(level, pos);
-                    if (shape.isEmpty()) {
+                    AABB bb = resolveBlockEntityBounds(level, pos, state);
+                    if (bb == EMPTY_AABB_SENTINEL) {
                         continue;
                     }
-                    AABB bb = shape.bounds();
                     double shiftX = pos.getX() - camX;
                     double shiftY = pos.getY() - camY;
                     double shiftZ = pos.getZ() - camZ;
@@ -1510,40 +1430,60 @@ public class ShadowMap {
         return this.proxyBuffers[frameIndex];
     }
 
-    private IndirectBuffer getIndirectBuffer(int frameIndex) {
-        int framesNum = Renderer.getFramesNum();
-        if (this.indirectBuffers == null || this.indirectBuffers.length != framesNum) {
-            if (this.indirectBuffers != null) {
-                for (IndirectBuffer buf : this.indirectBuffers) {
-                    if (buf != null) {
-                        buf.scheduleFree();
-                    }
-                }
+    private AABB resolveBlockEntityBounds(ClientLevel level, BlockPos pos, BlockState state) {
+        int stateId = Block.BLOCK_STATE_REGISTRY.getId(state);
+        boolean canCache = stateId >= 0
+                && !state.getBlock().hasDynamicShape()
+                && !state.hasOffsetFunction()
+                && !(state.getBlock() instanceof ShulkerBoxBlock);
+        if (canCache) {
+            if (stateId >= this.beBoundsCache.length) {
+                int newLen = Math.max(Block.BLOCK_STATE_REGISTRY.size(), stateId + 1);
+                this.beBoundsCache = Arrays.copyOf(this.beBoundsCache, newLen);
             }
-            this.indirectBuffers = new IndirectBuffer[framesNum];
-            for (int i = 0; i < framesNum; i++) {
-                this.indirectBuffers[i] = new IndirectBuffer(262144, MemoryTypes.HOST_MEM);
+            AABB cached = this.beBoundsCache[stateId];
+            if (cached != null) {
+                return cached;
             }
+            VoxelShape shape = state.getShape(level, pos);
+            AABB resolved = shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
+            this.beBoundsCache[stateId] = resolved;
+            return resolved;
         }
-        return this.indirectBuffers[frameIndex];
+        VoxelShape shape = state.getShape(level, pos);
+        return shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
+    }
+
+    private IndirectBuffer getIndirectBuffer(int frameIndex) {
+        return getOrCreateIndirectBuffer(false, frameIndex);
     }
 
     private IndirectBuffer getFarIndirectBuffer(int frameIndex) {
+        return getOrCreateIndirectBuffer(true, frameIndex);
+    }
+
+    private IndirectBuffer getOrCreateIndirectBuffer(boolean far, int frameIndex) {
         int framesNum = Renderer.getFramesNum();
-        if (this.farIndirectBuffers == null || this.farIndirectBuffers.length != framesNum) {
-            if (this.farIndirectBuffers != null) {
-                for (IndirectBuffer buf : this.farIndirectBuffers) {
+        IndirectBuffer[] pool = far ? this.farIndirectBuffers : this.indirectBuffers;
+        if (pool == null || pool.length != framesNum) {
+            if (pool != null) {
+                for (IndirectBuffer buf : pool) {
                     if (buf != null) {
                         buf.scheduleFree();
                     }
                 }
             }
-            this.farIndirectBuffers = new IndirectBuffer[framesNum];
+            pool = new IndirectBuffer[framesNum];
             for (int i = 0; i < framesNum; i++) {
-                this.farIndirectBuffers[i] = new IndirectBuffer(262144, MemoryTypes.HOST_MEM);
+                pool[i] = new IndirectBuffer(262144, MemoryTypes.HOST_MEM);
+            }
+            if (far) {
+                this.farIndirectBuffers = pool;
+            } else {
+                this.indirectBuffers = pool;
             }
         }
-        return this.farIndirectBuffers[frameIndex];
+        return pool[frameIndex];
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -1628,6 +1568,7 @@ public class ShadowMap {
             this.coloredShadowImage = null;
         }
         clearAreaQueues();
+        Arrays.fill(this.beBoundsCache, null);
     }
 
     public VulkanImage getDepthImage() {

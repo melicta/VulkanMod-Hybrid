@@ -36,6 +36,7 @@ import static org.lwjgl.glfw.GLFWVulkan.glfwCreateWindowSurface;
 import static org.lwjgl.glfw.GLFWVulkan.glfwGetRequiredInstanceExtensions;
 import static org.lwjgl.system.MemoryStack.*;
 import static org.lwjgl.system.MemoryUtil.NULL;
+import static org.lwjgl.util.vma.Vma.VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 import static org.lwjgl.util.vma.Vma.vmaCreateAllocator;
 import static org.lwjgl.util.vma.Vma.vmaDestroyAllocator;
 import static org.lwjgl.vulkan.EXTDebugUtils.*;
@@ -164,6 +165,9 @@ public class Vulkan {
             allocatorCreateInfo.instance(Instance.instance);
             allocatorCreateInfo.vulkanApiVersion(VK_API_VERSION_1_2);
             allocatorCreateInfo.preferredLargeHeapBlockSize(32L * 1024L * 1024L);
+            if (DeviceManager.bufferDeviceAddressEnabled) {
+                allocatorCreateInfo.flags(allocatorCreateInfo.flags() | VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT);
+            }
 
             PointerBuffer pAllocator = stack.pointers(VK_NULL_HANDLE);
 

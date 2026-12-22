@@ -25,7 +25,7 @@ import static org.lwjgl.vulkan.VK10.*;
  *
  * <ul>
  *     <li>{@code block_fog_volume_update.comp}: {@code 128x64x128} cells of {@code 0.5} blocks
- *         (i.e. {@code +-32} blocks XZ, {@code +-16} Y) in an {@code RGBA16F} 3D texture. Texel
+ *         (i.e. {@code +-32} blocks XZ, {@code +-16} Y) in a {@code B10G11R11_UFLOAT_PACK32} 3D texture. Texel
  *         index is {@code worldCell & (extent - 1)}, so the volume is anchored to world cells and
  *         never reprojects with the camera. Each frame exactly {@code 1/16} of the world cells
  *         (selected by a hash of the world cell) is re-evaluated: the 4 dominant
@@ -83,6 +83,8 @@ public class BlockFogManager {
     private ImageDescriptor mOutFogDesc;
     private ImageDescriptor mShadowDesc;
     private ImageDescriptor mVoxelOccDesc;
+
+    private final VulkanImage[] clearReadBatch = new VulkanImage[1];
 
     private boolean pendingClear = true;
     private boolean halfFogInitialized = false;
@@ -198,10 +200,7 @@ public class BlockFogManager {
         if (newGiW == this.giWidth && newGiH == this.giHeight) {
             return;
         }
-        if (this.halfFog != null) {
-            this.halfFog.free();
-            this.halfFog = null;
-        }
+        this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
         this.giWidth = newGiW;
         this.giHeight = newGiH;
         this.halfFog = createHalfFog();
@@ -257,17 +256,10 @@ public class BlockFogManager {
             }
             if (!this.halfFogInitialized) {
                 try (MemoryStack stack = stackPush()) {
-                    batchTransitionToGeneral(cmd, stack,
-                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                            this.halfFog);
+                    batchTransitionToGeneralForClear(cmd, stack, this.halfFog);
                     clearImage(cmd, stack, this.halfFog, 0.0f);
-                    this.halfFog.transitionLayout2(
-                            stack, cmd,
-                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    );
+                    this.clearReadBatch[0] = this.halfFog;
+                    VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
                 }
                 this.halfFogInitialized = true;
             }
@@ -294,9 +286,7 @@ public class BlockFogManager {
 
         if (this.pendingClear) {
             try (MemoryStack stack = stackPush()) {
-                batchTransitionToGeneral(cmd, stack,
-                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                        this.volume, this.meta);
+                batchTransitionToGeneralForClear(cmd, stack, this.volume, this.meta);
                 clearImage(cmd, stack, this.volume, 0.0f);
                 clearImage(cmd, stack, this.meta, 0);
             }
@@ -353,8 +343,8 @@ public class BlockFogManager {
         this.mShadowDesc.setImage(shadowMap.getDepthImage());
         this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
 
-        int gx = (this.giWidth + 7) / 8;
-        int gy = (this.giHeight + 7) / 8;
+        int gx = HybridResourceUtil.divUp(this.giWidth, 8);
+        int gy = HybridResourceUtil.divUp(this.giHeight, 8);
         this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
         this.halfFogInitialized = true;
     }
@@ -387,9 +377,12 @@ public class BlockFogManager {
         vkCmdClearColorImage(cmd, image.getId(), VK_IMAGE_LAYOUT_GENERAL, clear, range);
     }
 
-    /** Batched layout transition to GENERAL, with configurable destination stage/access. */
-    private static void batchTransitionToGeneral(VkCommandBuffer cmd, MemoryStack stack,
-                                                 long dstStage, long dstAccess, VulkanImage... images) {
+    /**
+     * Minimal batched layout transition to {@code GENERAL} targeting {@code TRANSFER_WRITE}
+     * immediately before {@code vkCmdClearColorImage} (one-time init / teleport only).
+     */
+    private static void batchTransitionToGeneralForClear(VkCommandBuffer cmd, MemoryStack stack,
+                                                         VulkanImage... images) {
         VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(images.length, stack);
         for (int i = 0; i < images.length; i++) {
             VulkanImage image = images[i];
@@ -410,8 +403,8 @@ public class BlockFogManager {
             barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
             barrier.srcStageMask(srcStage);
             barrier.srcAccessMask(srcAccess);
-            barrier.dstStageMask(dstStage);
-            barrier.dstAccessMask(dstAccess);
+            barrier.dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
+            barrier.dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
             barrier.oldLayout(oldLayout);
             barrier.newLayout(VK_IMAGE_LAYOUT_GENERAL);
             barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
@@ -443,25 +436,10 @@ public class BlockFogManager {
     }
 
     public void cleanUp() {
-        if (this.updatePipeline != null) {
-            this.updatePipeline.cleanUp();
-            this.updatePipeline = null;
-        }
-        if (this.marchPipeline != null) {
-            this.marchPipeline.cleanUp();
-            this.marchPipeline = null;
-        }
-        if (this.volume != null) {
-            this.volume.free();
-            this.volume = null;
-        }
-        if (this.meta != null) {
-            this.meta.free();
-            this.meta = null;
-        }
-        if (this.halfFog != null) {
-            this.halfFog.free();
-            this.halfFog = null;
-        }
+        this.updatePipeline = HybridResourceUtil.cleanUpPipeline(this.updatePipeline);
+        this.marchPipeline = HybridResourceUtil.cleanUpPipeline(this.marchPipeline);
+        this.volume = HybridResourceUtil.freeImage(this.volume);
+        this.meta = HybridResourceUtil.freeImage(this.meta);
+        this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
     }
 }

@@ -1,14 +1,12 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.queue.Queue;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
@@ -16,11 +14,7 @@ import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.system.MemoryUtil;
-import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkDependencyInfo;
-import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -35,12 +29,12 @@ import static org.lwjgl.vulkan.VK10.*;
 
 /**
  * Manages Step 7 temporal upscaling (FSR 3.1 primary, DLSS 3 optional via NGX,
- * bilinear fallback when disabled/unavailable) and native-resolution AgX tonemapping.
+ * bilinear fallback when disabled/unavailable). Exposure, bloom, and AgX tonemap
+ * presentation live in {@link PostProcessManager}.
  */
 public class UpscalerManager {
 
-    private static final int PARAMS_BYTES = 48; // ivec4 displayAndRenderSize + vec4 exposureParams + ivec4 swapchainFlags
-    private static final float EXPOSURE_SCALE = 0.85f;
+    private static final int PARAMS_BYTES = 48; // HYBRID_UPSCALER_PARAMS_FIELDS (used by upscale_fallback.comp)
 
     private int renderWidth;
     private int renderHeight;
@@ -50,14 +44,9 @@ public class UpscalerManager {
     private VulkanImage depthR32f;
     private VulkanImage reactiveMask;
     private VulkanImage upscaledHdr;
-    private VulkanImage bloomMip0;
-    private VulkanImage bloomMip1;
-    private VulkanImage bloomMip2;
-    private VulkanImage bloomUp1;
-    private VulkanImage bloomUp0;
 
-    private StorageBuffer[] paramsBuffers;
-    private StorageBuffer exposureStateBuffer;
+    private PerFrameParamBuffer paramsBuffers;
+    private final ParamWriter paramWriter = new ParamWriter();
 
     private ComputePipeline fallbackPipeline;
     private StorageBufferDescriptor fParamsDesc;
@@ -71,31 +60,11 @@ public class UpscalerManager {
     private ImageDescriptor erPrevNormalDesc;
     private ImageDescriptor erMotionDesc;
 
-    private ComputePipeline exposurePipeline;
-    private StorageBufferDescriptor eParamsDesc;
-    private ImageDescriptor eInHdrDesc;
-    private StorageBufferDescriptor eStateDesc;
-
-    private ComputePipeline bloomDownPipeline;
-    private StorageBufferDescriptor bdParamsDesc;
-    private ImageDescriptor bdInDesc;
-    private ImageDescriptor bdOutDesc;
-
-    private ComputePipeline bloomUpPipeline;
-    private ImageDescriptor buLowDesc;
-    private ImageDescriptor buHighDesc;
-    private ImageDescriptor buOutDesc;
-
-    private final VulkanImage[] bloomReadBatch = new VulkanImage[1];
-    private final VulkanImage[] bloomWriteBatch = new VulkanImage[1];
-
     private long nativeHandle = 0L;
     private int activeMode = NativeUpscaler.MODE_NONE;
     private String activeInfo = "BilinearFallback";
     private boolean forceReset = true;
-    private boolean pendingExposureReset = true;
     private long lastFrameNs = 0L;
-    private float lastFrameTimeSec = 1.0f / 60.0f;
 
     public void init(int renderWidth, int renderHeight, int displayWidth, int displayHeight, int framesNum) {
         this.renderWidth = Math.max(1, renderWidth);
@@ -105,7 +74,7 @@ public class UpscalerManager {
 
         initNativeContext();
         createTargets();
-        allocateParamsBuffers(framesNum);
+        this.paramsBuffers = new PerFrameParamBuffer("Hybrid UpscalerParams", PARAMS_BYTES, framesNum);
         createPipelines();
     }
 
@@ -113,13 +82,8 @@ public class UpscalerManager {
         boolean needFsrInputs = (this.activeMode == NativeUpscaler.MODE_FSR3);
         int fsrInputW = needFsrInputs ? this.renderWidth : 1;
         int fsrInputH = needFsrInputs ? this.renderHeight : 1;
-        this.depthR32f = VulkanImage.builder(fsrInputW, fsrInputH)
-                .setName("Hybrid UpscalerDepthR32f")
-                .setFormat(VK_FORMAT_R32_SFLOAT)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(false)
-                .setClamp(true)
-                .createVulkanImage();
+        this.depthR32f = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid UpscalerDepthR32f", fsrInputW, fsrInputH, VK_FORMAT_R32_SFLOAT, false, true);
 
         this.reactiveMask = VulkanImage.builder(fsrInputW, fsrInputH)
                 .setName("Hybrid UpscalerReactiveMask")
@@ -142,57 +106,11 @@ public class UpscalerManager {
                 .setClamp(true)
                 .createVulkanImage();
 
-        int bw0 = Math.max(1, this.renderWidth / 2);
-        int bh0 = Math.max(1, this.renderHeight / 2);
-        int bw1 = Math.max(1, bw0 / 2);
-        int bh1 = Math.max(1, bh0 / 2);
-        int bw2 = Math.max(1, bw1 / 2);
-        int bh2 = Math.max(1, bh1 / 2);
-        this.bloomMip0 = createBloomTarget("Hybrid BloomMip0", bw0, bh0);
-        this.bloomMip1 = createBloomTarget("Hybrid BloomMip1", bw1, bh1);
-        this.bloomMip2 = createBloomTarget("Hybrid BloomMip2", bw2, bh2);
-        this.bloomUp1 = createBloomTarget("Hybrid BloomUp1", bw1, bh1);
-        this.bloomUp0 = createBloomTarget("Hybrid BloomUp0", bw0, bh0);
         this.forceReset = true;
     }
 
-    private static VulkanImage createBloomTarget(String name, int w, int h) {
-        return VulkanImage.builder(w, h)
-                .setName(name)
-                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
-    }
-
-    private void allocateParamsBuffers(int framesNum) {
-        this.paramsBuffers = new StorageBuffer[framesNum];
-        for (int i = 0; i < framesNum; i++) {
-            this.paramsBuffers[i] = new StorageBuffer("Hybrid UpscalerParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
-        }
-        if (this.exposureStateBuffer == null) {
-            this.exposureStateBuffer = new StorageBuffer("Hybrid ExposureState", 16, MemoryTypes.HOST_MEM);
-            resetExposureState();
-        }
-    }
-
-    public void requestReset(boolean resetExposure) {
+    public void requestReset() {
         this.forceReset = true;
-        if (resetExposure) {
-            this.pendingExposureReset = true;
-            this.lastFrameNs = 0L;
-        }
-    }
-
-    private void resetExposureState() {
-        if (this.exposureStateBuffer != null) {
-            long ptr = this.exposureStateBuffer.getDataPtr();
-            MemoryUtil.memPutFloat(ptr, EXPOSURE_SCALE);
-            MemoryUtil.memPutFloat(ptr + 4L, 0.26f);
-            MemoryUtil.memPutFloat(ptr + 8L, 0.0f);
-            MemoryUtil.memPutFloat(ptr + 12L, 1.90f);
-        }
     }
 
     private void createPipelines() {
@@ -219,37 +137,6 @@ public class UpscalerManager {
                 .addImageDescriptor(this.erNormalDesc)
                 .addImageDescriptor(this.erPrevNormalDesc)
                 .addImageDescriptor(this.erMotionDesc)
-                .build();
-
-        this.eParamsDesc = new StorageBufferDescriptor(0, "ExposureParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.eInHdrDesc = new ImageDescriptor(1, "sampler2D", "inUpscaledHdr", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.eStateDesc = new StorageBufferDescriptor(2, "ExposureState", VK_SHADER_STAGE_COMPUTE_BIT);
-
-        this.exposurePipeline = ComputePipeline.builder("exposure_adapt")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/exposure_adapt.comp")
-                .addStorageBuffer(this.eParamsDesc)
-                .addImageDescriptor(this.eInHdrDesc)
-                .addStorageBuffer(this.eStateDesc)
-                .build();
-
-        this.bdParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bdInDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bdOutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomDownPipeline = ComputePipeline.builder("bloom_down")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
-                .addStorageBuffer(this.bdParamsDesc)
-                .addImageDescriptor(this.bdInDesc)
-                .addImageDescriptor(this.bdOutDesc)
-                .build();
-
-        this.buLowDesc = new ImageDescriptor(0, "sampler2D", "inLowMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.buHighDesc = new ImageDescriptor(1, "sampler2D", "inHighMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.buOutDesc = new ImageDescriptor(2, "image2D", "outUp", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.bloomUpPipeline = ComputePipeline.builder("bloom_up")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_upsample.comp")
-                .addImageDescriptor(this.buLowDesc)
-                .addImageDescriptor(this.buHighDesc)
-                .addImageDescriptor(this.buOutDesc)
                 .build();
     }
 
@@ -361,14 +248,10 @@ public class UpscalerManager {
 
     public void recreateForFrames(int newFramesNum) {
         if (this.paramsBuffers != null) {
-            for (StorageBuffer buf : this.paramsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
-            this.paramsBuffers = null;
+            this.paramsBuffers.recreateForFrames(newFramesNum);
+        } else {
+            this.paramsBuffers = new PerFrameParamBuffer("Hybrid UpscalerParams", PARAMS_BYTES, newFramesNum);
         }
-        allocateParamsBuffers(newFramesNum);
     }
 
     public void upscale(
@@ -381,11 +264,11 @@ public class UpscalerManager {
             float fovVerticalRad,
             boolean cameraCut
     ) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length || hdrColor == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || hdrColor == null) {
             return;
         }
 
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
         writeUpscaleParams(paramsBuf);
 
         long nowNs = System.nanoTime();
@@ -393,7 +276,6 @@ public class UpscalerManager {
                 ? Math.clamp((nowNs - this.lastFrameNs) / 1_000_000.0f, 1.0f, 100.0f)
                 : 16.67f;
         this.lastFrameNs = nowNs;
-        this.lastFrameTimeSec = frameTimeMs * 0.001f;
 
         boolean reset = this.forceReset || cameraCut;
         this.forceReset = false;
@@ -462,8 +344,8 @@ public class UpscalerManager {
                         this.erNormalDesc.setImage(gbuffer.getNormalMat());
                         this.erPrevNormalDesc.setImage(gbuffer.getPrevNormalMat());
                         this.erMotionDesc.setImage(gbuffer.getMotion());
-                        int rx = (this.renderWidth + 7) / 8;
-                        int ry = (this.renderHeight + 7) / 8;
+                        int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
+                        int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
                         this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
 
                         transitionToLayout(
@@ -534,8 +416,8 @@ public class UpscalerManager {
                 this.fParamsDesc.setBuffer(paramsBuf);
                 this.fInHdrDesc.setImage(hdrColor);
                 this.fOutHdrDesc.setImage(this.upscaledHdr);
-                int gx = (this.displayWidth + 7) / 8;
-                int gy = (this.displayHeight + 7) / 8;
+                int gx = HybridResourceUtil.divUp(this.displayWidth, 8);
+                int gy = HybridResourceUtil.divUp(this.displayHeight, 8);
                 this.fallbackPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
             }
 
@@ -560,203 +442,23 @@ public class UpscalerManager {
         }
     }
 
-    public void tonemap(VkCommandBuffer cmd, int frameIndex, VulkanImage hdrColor, float sunElevation, boolean cameraCut) {
-        if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
-                || this.exposureStateBuffer == null || hdrColor == null) {
-            return;
-        }
-        StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
-        writeTonemapParams(paramsBuf, sunElevation, cameraCut);
-        try (MemoryStack stack = stackPush()) {
-            ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-            // Barrier 1: transition bloomMip0 -> GENERAL and add WAR/WAW barrier on exposureStateBuffer
-            // before exposure_adapt and bloom_down0 dispatch.
-            {
-                int oldLayout = this.bloomMip0.getCurrentLayout();
-                long srcStage;
-                long srcAccess;
-                if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                    srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-                    srcAccess = 0L;
-                } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-                    srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                    srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-                } else {
-                    srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                    srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-                }
-
-                VkImageMemoryBarrier2.Buffer imgBarrier = VkImageMemoryBarrier2.calloc(1, stack);
-                imgBarrier.sType$Default();
-                imgBarrier.srcStageMask(srcStage);
-                imgBarrier.srcAccessMask(srcAccess);
-                imgBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-                imgBarrier.dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                imgBarrier.oldLayout(oldLayout);
-                imgBarrier.newLayout(VK_IMAGE_LAYOUT_GENERAL);
-                imgBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                imgBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                imgBarrier.image(this.bloomMip0.getId());
-                imgBarrier.subresourceRange().aspectMask(this.bloomMip0.aspect);
-                imgBarrier.subresourceRange().baseMipLevel(0);
-                imgBarrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
-                imgBarrier.subresourceRange().baseArrayLayer(0);
-                imgBarrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
-                this.bloomMip0.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-
-                VkBufferMemoryBarrier2.Buffer bufBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
-                bufBarrier.sType$Default();
-                bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-                bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-                bufBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                bufBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                bufBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                bufBarrier.buffer(this.exposureStateBuffer.getId());
-                bufBarrier.offset(0L);
-                bufBarrier.size(16L);
-
-                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-                depInfo.sType$Default();
-                depInfo.pImageMemoryBarriers(imgBarrier);
-                depInfo.pBufferMemoryBarriers(bufBarrier);
-                vkCmdPipelineBarrier2KHR(cmd, depInfo);
-            }
-
-            // 1. Kick off 1-WG exposure reduction on upscaledHdr BEFORE bloom so it overlaps
-            // completely with the 5 bloom passes on render-res hdrColor.
-            if (this.exposurePipeline != null) {
-                this.eParamsDesc.setBuffer(paramsBuf);
-                this.eInHdrDesc.setImage(this.upscaledHdr);
-                this.eStateDesc.setBuffer(this.exposureStateBuffer);
-                this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
-            }
-
-            // 2. Half/quarter/eighth-res bloom on render-res hdrColor (~0.08ms)
-            this.bdParamsDesc.setBuffer(paramsBuf);
-            this.bdInDesc.setImage(hdrColor);
-            this.bdOutDesc.setImage(this.bloomMip0);
-            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip0.width + 7) / 8, (this.bloomMip0.height + 7) / 8, 1);
-
-            // Barrier 2: down0 -> down1
-            this.bloomReadBatch[0] = this.bloomMip0;
-            this.bloomWriteBatch[0] = this.bloomMip1;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bdParamsDesc.setBuffer(paramsBuf);
-            this.bdInDesc.setImage(this.bloomMip0);
-            this.bdOutDesc.setImage(this.bloomMip1);
-            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip1.width + 7) / 8, (this.bloomMip1.height + 7) / 8, 1);
-
-            // Barrier 3: down1 -> down2
-            this.bloomReadBatch[0] = this.bloomMip1;
-            this.bloomWriteBatch[0] = this.bloomMip2;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bdParamsDesc.setBuffer(paramsBuf);
-            this.bdInDesc.setImage(this.bloomMip1);
-            this.bdOutDesc.setImage(this.bloomMip2);
-            this.bloomDownPipeline.dispatch(cmd, frameIndex, (this.bloomMip2.width + 7) / 8, (this.bloomMip2.height + 7) / 8, 1);
-
-            // Barrier 4: down2 -> up1 (bloomMip1 is already SHADER_READ_ONLY_OPTIMAL)
-            this.bloomReadBatch[0] = this.bloomMip2;
-            this.bloomWriteBatch[0] = this.bloomUp1;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.buLowDesc.setImage(this.bloomMip2);
-            this.buHighDesc.setImage(this.bloomMip1);
-            this.buOutDesc.setImage(this.bloomUp1);
-            this.bloomUpPipeline.dispatch(cmd, frameIndex, (this.bloomUp1.width + 7) / 8, (this.bloomUp1.height + 7) / 8, 1);
-
-            // Barrier 5: up1 -> up0 (bloomMip0 is already SHADER_READ_ONLY_OPTIMAL)
-            this.bloomReadBatch[0] = this.bloomUp1;
-            this.bloomWriteBatch[0] = this.bloomUp0;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.buLowDesc.setImage(this.bloomUp1);
-            this.buHighDesc.setImage(this.bloomMip0);
-            this.buOutDesc.setImage(this.bloomUp0);
-            this.bloomUpPipeline.dispatch(cmd, frameIndex, (this.bloomUp0.width + 7) / 8, (this.bloomUp0.height + 7) / 8, 1);
-
-            // Barrier 6: bloomUp0 -> SHADER_READ_ONLY_OPTIMAL (+ exposureStateBuffer write -> read)
-            {
-                VkImageMemoryBarrier2.Buffer imgBarrier = VkImageMemoryBarrier2.calloc(1, stack);
-                imgBarrier.sType$Default();
-                imgBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-                imgBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                imgBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-                imgBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
-                imgBarrier.oldLayout(VK_IMAGE_LAYOUT_GENERAL);
-                imgBarrier.newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                imgBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                imgBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                imgBarrier.image(this.bloomUp0.getId());
-                imgBarrier.subresourceRange().aspectMask(this.bloomUp0.aspect);
-                imgBarrier.subresourceRange().baseMipLevel(0);
-                imgBarrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
-                imgBarrier.subresourceRange().baseArrayLayer(0);
-                imgBarrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
-                this.bloomUp0.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-                depInfo.sType$Default();
-                depInfo.pImageMemoryBarriers(imgBarrier);
-
-                if (this.exposurePipeline != null) {
-                    VkBufferMemoryBarrier2.Buffer bufBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
-                    bufBarrier.sType$Default();
-                    bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-                    bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-                    bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-                    bufBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
-                    bufBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                    bufBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-                    bufBarrier.buffer(this.exposureStateBuffer.getId());
-                    bufBarrier.offset(0L);
-                    bufBarrier.size(16L);
-                    depInfo.pBufferMemoryBarriers(bufBarrier);
-                }
-
-                vkCmdPipelineBarrier2KHR(cmd, depInfo);
-            }
-        }
-    }
-
     private void writeUpscaleParams(StorageBuffer paramsBuf) {
-        long ptr = paramsBuf.getDataPtr();
-        MemoryUtil.memPutInt(ptr, this.displayWidth);
-        MemoryUtil.memPutInt(ptr + 4L, this.displayHeight);
-        MemoryUtil.memPutInt(ptr + 8L, this.renderWidth);
-        MemoryUtil.memPutInt(ptr + 12L, this.renderHeight);
-    }
-
-    private void writeTonemapParams(StorageBuffer paramsBuf, float sunElevation, boolean cameraCut) {
-        long ptr = paramsBuf.getDataPtr();
-        MemoryUtil.memPutInt(ptr, this.displayWidth);
-        MemoryUtil.memPutInt(ptr + 4L, this.displayHeight);
-        MemoryUtil.memPutInt(ptr + 8L, this.renderWidth);
-        MemoryUtil.memPutInt(ptr + 12L, this.renderHeight);
-        boolean instantReset = cameraCut || this.pendingExposureReset;
-        this.pendingExposureReset = false;
-        float emaAlpha = Math.clamp((float) (1.0 - Math.exp(-this.lastFrameTimeSec / 0.40)), 0.005f, 0.35f);
-        var swapChain = Renderer.getInstance().getSwapChain();
-        int isSrgb = (swapChain != null && swapChain.isSrgbFormat()) ? 1 : 0;
-        MemoryUtil.memPutFloat(ptr + 16L, sunElevation);
-        MemoryUtil.memPutFloat(ptr + 20L, instantReset ? 1.0f : 0.0f);
-        MemoryUtil.memPutFloat(ptr + 24L, EXPOSURE_SCALE);
-        MemoryUtil.memPutFloat(ptr + 28L, emaAlpha);
-        Minecraft mc = Minecraft.getInstance();
-        int dimMode = ShadowMap.getDimensionMode(mc != null ? mc.level : null);
-        int hasSkyLight = (dimMode == ShadowMap.DIM_OVERWORLD) ? 1 : 0;
-        MemoryUtil.memPutInt(ptr + 32L, isSrgb);
-        MemoryUtil.memPutInt(ptr + 36L, hasSkyLight);
-        MemoryUtil.memPutInt(ptr + 40L, dimMode);
-        MemoryUtil.memPutInt(ptr + 44L, 0);
+        this.paramWriter.reset(paramsBuf)
+                .putIVec4(this.displayWidth, this.displayHeight, this.renderWidth, this.renderHeight)
+                .padTo(PARAMS_BYTES)
+                .finish(PARAMS_BYTES);
     }
 
     public float getLastAdaptedExposure() {
-        return this.exposureStateBuffer != null ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr()) : EXPOSURE_SCALE;
+        HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+        PostProcessManager pp = hybrid != null ? hybrid.getPostProcessManager() : null;
+        return pp != null ? pp.getLastAdaptedExposure() : 0.85f;
     }
 
     public float getLastAvgLum() {
-        return this.exposureStateBuffer != null ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr() + 4L) : 0.0f;
+        HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+        PostProcessManager pp = hybrid != null ? hybrid.getPostProcessManager() : null;
+        return pp != null ? pp.getLastAvgLum() : 0.0f;
     }
 
     private static void restoreFromNativeToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
@@ -835,97 +537,24 @@ public class UpscalerManager {
         return this.upscaledHdr;
     }
 
-    public VulkanImage getBloomUp0() {
-        return this.bloomUp0;
-    }
-
-    public StorageBuffer getParamsBuffer(int frameIndex) {
-        return (this.paramsBuffers != null && frameIndex >= 0 && frameIndex < this.paramsBuffers.length)
-                ? this.paramsBuffers[frameIndex]
-                : null;
-    }
-
-    public StorageBuffer getExposureStateBuffer() {
-        return this.exposureStateBuffer;
-    }
-
     public String getActiveInfo() {
         return this.activeInfo;
     }
 
     private void freeTargets() {
-        if (this.depthR32f != null) {
-            this.depthR32f.free();
-            this.depthR32f = null;
-        }
-        if (this.reactiveMask != null) {
-            this.reactiveMask.free();
-            this.reactiveMask = null;
-        }
-        if (this.upscaledHdr != null) {
-            this.upscaledHdr.free();
-            this.upscaledHdr = null;
-        }
-        if (this.bloomMip0 != null) {
-            this.bloomMip0.free();
-            this.bloomMip0 = null;
-        }
-        if (this.bloomMip1 != null) {
-            this.bloomMip1.free();
-            this.bloomMip1 = null;
-        }
-        if (this.bloomMip2 != null) {
-            this.bloomMip2.free();
-            this.bloomMip2 = null;
-        }
-        if (this.bloomUp1 != null) {
-            this.bloomUp1.free();
-            this.bloomUp1 = null;
-        }
-        if (this.bloomUp0 != null) {
-            this.bloomUp0.free();
-            this.bloomUp0 = null;
-        }
-    }
-
-    private void freeParamsBuffers() {
-        if (this.paramsBuffers != null) {
-            for (StorageBuffer buf : this.paramsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
-            this.paramsBuffers = null;
-        }
-        if (this.exposureStateBuffer != null) {
-            this.exposureStateBuffer.scheduleFree();
-            this.exposureStateBuffer = null;
-        }
+        this.depthR32f = HybridResourceUtil.freeImage(this.depthR32f);
+        this.reactiveMask = HybridResourceUtil.freeImage(this.reactiveMask);
+        this.upscaledHdr = HybridResourceUtil.freeImage(this.upscaledHdr);
     }
 
     public void cleanUp() {
         destroyNativeContext();
-        if (this.fallbackPipeline != null) {
-            this.fallbackPipeline.cleanUp();
-            this.fallbackPipeline = null;
-        }
-        if (this.extractReactivePipeline != null) {
-            this.extractReactivePipeline.cleanUp();
-            this.extractReactivePipeline = null;
-        }
-        if (this.exposurePipeline != null) {
-            this.exposurePipeline.cleanUp();
-            this.exposurePipeline = null;
-        }
-        if (this.bloomDownPipeline != null) {
-            this.bloomDownPipeline.cleanUp();
-            this.bloomDownPipeline = null;
-        }
-        if (this.bloomUpPipeline != null) {
-            this.bloomUpPipeline.cleanUp();
-            this.bloomUpPipeline = null;
-        }
+        this.fallbackPipeline = HybridResourceUtil.cleanUpPipeline(this.fallbackPipeline);
+        this.extractReactivePipeline = HybridResourceUtil.cleanUpPipeline(this.extractReactivePipeline);
         freeTargets();
-        freeParamsBuffers();
+        if (this.paramsBuffers != null) {
+            this.paramsBuffers.free();
+            this.paramsBuffers = null;
+        }
     }
 }

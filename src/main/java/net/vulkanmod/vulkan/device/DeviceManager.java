@@ -43,6 +43,7 @@ public abstract class DeviceManager {
     private static SurfaceProperties surfaceProperties;
     public static boolean fullScreenExclusiveControl = false;
     public static boolean dualSrcBlendSupported = false;
+    public static boolean bufferDeviceAddressEnabled = false;
 
     static GraphicsQueue graphicsQueue;
     static PresentQueue presentQueue;
@@ -221,10 +222,12 @@ public abstract class DeviceManager {
                     deviceVulkan12Features.shaderFloat16(true);
                 }
             }
+            bufferDeviceAddressEnabled = false;
             if (net.vulkanmod.vulkan.hybrid.HybridConfig.ENABLED
                     && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
                     && device.availableFeatures12.bufferDeviceAddress()) {
                 deviceVulkan12Features.bufferDeviceAddress(true);
+                bufferDeviceAddressEnabled = true;
             }
 
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack);

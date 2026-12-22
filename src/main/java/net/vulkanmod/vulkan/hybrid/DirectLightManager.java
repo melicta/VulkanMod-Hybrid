@@ -1,7 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
@@ -9,10 +8,7 @@ import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
-import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
-
-import java.nio.FloatBuffer;
 
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -24,7 +20,7 @@ import static org.lwjgl.vulkan.VK10.*;
 public class DirectLightManager {
 
     // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 352 bytes
-    private static final int PARAMS_BYTES = 352;
+    public static final int PARAMS_BYTES = 352;
 
     private int width;
     private int height;
@@ -37,7 +33,8 @@ public class DirectLightManager {
     private VulkanImage resStateTmp;
     private VulkanImage resStatsTmp;
 
-    private StorageBuffer[] paramsBuffers;
+    private PerFrameParamBuffer paramsBuffers;
+    private final ParamWriter paramWriter = new ParamWriter();
 
     private ComputePipeline temporalPipeline;
     private StorageBufferDescriptor tParamsDesc;
@@ -90,16 +87,16 @@ public class DirectLightManager {
     }
 
     private void createImages() {
-        this.blockIrradiance = createComputeTarget("Hybrid BlockIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
-        this.sunIrradiance = createComputeTarget("Hybrid SunIrradiance", VK_FORMAT_B10G11R11_UFLOAT_PACK32);
-        this.distHistory[0] = createComputeTarget("Hybrid DistHistory_0", VK_FORMAT_R32_SFLOAT);
-        this.distHistory[1] = createComputeTarget("Hybrid DistHistory_1", VK_FORMAT_R32_SFLOAT);
-        this.resState[0] = createComputeTarget("Hybrid ResState_0", VK_FORMAT_R16G16B16A16_UINT);
-        this.resState[1] = createComputeTarget("Hybrid ResState_1", VK_FORMAT_R16G16B16A16_UINT);
-        this.resStats[0] = createComputeTarget("Hybrid ResStats_0", VK_FORMAT_R32G32_UINT);
-        this.resStats[1] = createComputeTarget("Hybrid ResStats_1", VK_FORMAT_R32G32_UINT);
-        this.resStateTmp = createComputeTarget("Hybrid ResState_Tmp", VK_FORMAT_R16G16B16A16_UINT);
-        this.resStatsTmp = createComputeTarget("Hybrid ResStats_Tmp", VK_FORMAT_R32G32_UINT);
+        this.blockIrradiance = HybridResourceUtil.createComputeTarget2D("Hybrid BlockIrradiance", this.width, this.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, false, true);
+        this.sunIrradiance = HybridResourceUtil.createComputeTarget2D("Hybrid SunIrradiance", this.width, this.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, false, true);
+        this.distHistory[0] = HybridResourceUtil.createComputeTarget2D("Hybrid DistHistory_0", this.width, this.height, VK_FORMAT_R32_SFLOAT, false, true);
+        this.distHistory[1] = HybridResourceUtil.createComputeTarget2D("Hybrid DistHistory_1", this.width, this.height, VK_FORMAT_R32_SFLOAT, false, true);
+        this.resState[0] = HybridResourceUtil.createComputeTarget2D("Hybrid ResState_0", this.width, this.height, VK_FORMAT_R16G16B16A16_UINT, false, true);
+        this.resState[1] = HybridResourceUtil.createComputeTarget2D("Hybrid ResState_1", this.width, this.height, VK_FORMAT_R16G16B16A16_UINT, false, true);
+        this.resStats[0] = HybridResourceUtil.createComputeTarget2D("Hybrid ResStats_0", this.width, this.height, VK_FORMAT_R32G32_UINT, false, true);
+        this.resStats[1] = HybridResourceUtil.createComputeTarget2D("Hybrid ResStats_1", this.width, this.height, VK_FORMAT_R32G32_UINT, false, true);
+        this.resStateTmp = HybridResourceUtil.createComputeTarget2D("Hybrid ResState_Tmp", this.width, this.height, VK_FORMAT_R16G16B16A16_UINT, false, true);
+        this.resStatsTmp = HybridResourceUtil.createComputeTarget2D("Hybrid ResStats_Tmp", this.width, this.height, VK_FORMAT_R32G32_UINT, false, true);
         this.currPing = 0;
         this.lastPrevPing = 1;
         this.lastCurrPing = 0;
@@ -107,21 +104,8 @@ public class DirectLightManager {
         this.prevHistoryValid = false;
     }
 
-    private VulkanImage createComputeTarget(String name, int format) {
-        return VulkanImage.builder(this.width, this.height)
-                .setName(name)
-                .setFormat(format)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
-                .setLinearFiltering(false)
-                .setClamp(true)
-                .createVulkanImage();
-    }
-
     private void allocateParamsBuffers(int framesNum) {
-        this.paramsBuffers = new StorageBuffer[framesNum];
-        for (int i = 0; i < framesNum; i++) {
-            this.paramsBuffers[i] = new StorageBuffer("Hybrid DirectLightParams_" + i, PARAMS_BYTES, MemoryTypes.HOST_MEM);
-        }
+        this.paramsBuffers = new PerFrameParamBuffer("Hybrid DirectLightParams", PARAMS_BYTES, framesNum);
     }
 
     private void createPipelines() {
@@ -207,8 +191,11 @@ public class DirectLightManager {
     }
 
     public void recreateForFrames(int newFramesNum) {
-        freeParamsBuffers();
-        allocateParamsBuffers(newFramesNum);
+        if (this.paramsBuffers != null) {
+            this.paramsBuffers.recreateForFrames(newFramesNum);
+        } else {
+            allocateParamsBuffers(newFramesNum);
+        }
     }
 
     public void resetHistory() {
@@ -225,12 +212,13 @@ public class DirectLightManager {
             double camX, double camY, double camZ,
             float jitterDeltaX, float jitterDeltaY
     ) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockIrradiance == null || this.sunIrradiance == null
-                || this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
+                || paramsBuf == null
                 || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return false;
         }
-        writeParams(this.paramsBuffers[frameIndex], shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
                 invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
         return true;
     }
@@ -242,14 +230,15 @@ public class DirectLightManager {
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid
     ) {
-        if (this.paramsBuffers == null || gbuffer == null || voxelWorld == null || lightGrid == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || gbuffer == null || voxelWorld == null || lightGrid == null) {
             return;
         }
         int prevPing = 1 - this.currPing;
-        int gx = (this.width + 7) / 8;
-        int gy = (this.height + 7) / 8;
+        int gx = HybridResourceUtil.divUp(this.width, 8);
+        int gy = HybridResourceUtil.divUp(this.height, 8);
 
-        this.tParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.tParamsDesc.setBuffer(paramsBuf);
         this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.tLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
         this.tDepthDesc.setImage(gbuffer.getDepth());
@@ -273,13 +262,14 @@ public class DirectLightManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld
     ) {
-        if (this.paramsBuffers == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
+        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
+        if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
             return;
         }
-        int gx = (this.width + 7) / 8;
-        int gy = (this.height + 7) / 8;
+        int gx = HybridResourceUtil.divUp(this.width, 8);
+        int gy = HybridResourceUtil.divUp(this.height, 8);
 
-        this.dParamsDesc.setBuffer(this.paramsBuffers[frameIndex]);
+        this.dParamsDesc.setBuffer(paramsBuf);
         this.dDepthDesc.setImage(gbuffer.getDepth());
         this.dNormalDesc.setImage(gbuffer.getNormalMat());
         this.dShadowDesc.setImage(shadowMap.getDepthImage());
@@ -324,138 +314,89 @@ public class DirectLightManager {
             double camX, double camY, double camZ,
             float jitterDeltaX, float jitterDeltaY
     ) {
-        long ptr = paramsBuf.getDataPtr();
-        FloatBuffer fb = MemoryUtil.memFloatBuffer(ptr, 32);
-        invCurrMVP.get(0, fb);
-        shadowMap.getShadowVPMatrix().get(16, fb);
-
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
+        Vector3f farOff = shadowMap.getFarCamOffset();
 
-        // offset 128: sunDirAndElev
-        MemoryUtil.memPutFloat(ptr + 128L, sunDir.x);
-        MemoryUtil.memPutFloat(ptr + 132L, sunDir.y);
-        MemoryUtil.memPutFloat(ptr + 136L, sunDir.z);
-        MemoryUtil.memPutFloat(ptr + 140L, shadowMap.getRawSunElevation());
-
-        // offset 144: sunColorAndIntensity
-        MemoryUtil.memPutFloat(ptr + 144L, sunColor.x);
-        MemoryUtil.memPutFloat(ptr + 148L, sunColor.y);
-        MemoryUtil.memPutFloat(ptr + 152L, sunColor.z);
-        MemoryUtil.memPutFloat(ptr + 156L, shadowMap.getSunIntensity());
-
-        // offset 160: cameraDeltaAndLightCnt
-        MemoryUtil.memPutFloat(ptr + 160L, cameraDelta.x);
-        MemoryUtil.memPutFloat(ptr + 164L, cameraDelta.y);
-        MemoryUtil.memPutFloat(ptr + 168L, cameraDelta.z);
-        MemoryUtil.memPutFloat(ptr + 172L, (float) lightGrid.getActiveLightCount());
-
-        // offset 176: voxelCamOffset (.w = jitterDeltaX)
-        MemoryUtil.memPutFloat(ptr + 176L, (float) (camX - voxelWorld.getOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 180L, (float) (camY - voxelWorld.getOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 184L, (float) (camZ - voxelWorld.getOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 188L, jitterDeltaX);
-
-        // offset 192: lightGridCamOffset (.w = jitterDeltaY)
-        MemoryUtil.memPutFloat(ptr + 192L, (float) (camX - lightGrid.getGridOriginBlockX()));
-        MemoryUtil.memPutFloat(ptr + 196L, (float) (camY - lightGrid.getGridOriginBlockY()));
-        MemoryUtil.memPutFloat(ptr + 200L, (float) (camZ - lightGrid.getGridOriginBlockZ()));
-        MemoryUtil.memPutFloat(ptr + 204L, jitterDeltaY);
-
-        // offset 208: voxelOriginMod + frameCounter
-        MemoryUtil.memPutInt(ptr + 208L, voxelWorld.getOriginBlockX() & 127);
-        MemoryUtil.memPutInt(ptr + 212L, voxelWorld.getOriginBlockY() & 127);
-        MemoryUtil.memPutInt(ptr + 216L, voxelWorld.getOriginBlockZ() & 127);
-        MemoryUtil.memPutInt(ptr + 220L, this.frameCounter);
-
-        // offset 224: lightGridOriginCell + hasPrevHistory
-        MemoryUtil.memPutInt(ptr + 224L, lightGrid.getGridOriginCellX());
-        MemoryUtil.memPutInt(ptr + 228L, lightGrid.getGridOriginCellY());
-        MemoryUtil.memPutInt(ptr + 232L, lightGrid.getGridOriginCellZ());
-        MemoryUtil.memPutInt(ptr + 236L, this.hasPrevHistory ? 1 : 0);
-
-        // offset 240: renderSize + shadowRes + hasColoredShadow
-        MemoryUtil.memPutInt(ptr + 240L, this.width);
-        MemoryUtil.memPutInt(ptr + 244L, this.height);
-        MemoryUtil.memPutInt(ptr + 248L, ShadowMap.RESOLUTION);
-        MemoryUtil.memPutInt(ptr + 252L, shadowMap.hasColoredShadow() ? 1 : 0);
-
-        // offset 256: prevLightGridOriginDelta
         int curOX = lightGrid.getGridOriginBlockX();
         int curOY = lightGrid.getGridOriginBlockY();
         int curOZ = lightGrid.getGridOriginBlockZ();
-        if (this.hasPrevHistory) {
-            MemoryUtil.memPutInt(ptr + 256L, curOX - this.prevGridOriginBlockX);
-            MemoryUtil.memPutInt(ptr + 260L, curOY - this.prevGridOriginBlockY);
-            MemoryUtil.memPutInt(ptr + 264L, curOZ - this.prevGridOriginBlockZ);
-        } else {
-            MemoryUtil.memPutInt(ptr + 256L, 0);
-            MemoryUtil.memPutInt(ptr + 260L, 0);
-            MemoryUtil.memPutInt(ptr + 264L, 0);
-        }
-        MemoryUtil.memPutInt(ptr + 268L, 0);
+        int dGridX = this.hasPrevHistory ? (curOX - this.prevGridOriginBlockX) : 0;
+        int dGridY = this.hasPrevHistory ? (curOY - this.prevGridOriginBlockY) : 0;
+        int dGridZ = this.hasPrevHistory ? (curOZ - this.prevGridOriginBlockZ) : 0;
 
-        // offset 272: shadowVP_far (64 bytes)
-        FloatBuffer farFb = MemoryUtil.memFloatBuffer(ptr + 272L, 16);
-        shadowMap.getFarShadowVPMatrix().get(0, farFb);
-
-        // offset 336: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
-        Vector3f farOff = shadowMap.getFarCamOffset();
-        MemoryUtil.memPutFloat(ptr + 336L, farOff.x);
-        MemoryUtil.memPutFloat(ptr + 340L, farOff.y);
-        MemoryUtil.memPutFloat(ptr + 344L, farOff.z);
-        MemoryUtil.memPutFloat(ptr + 348L, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f);
+        this.paramWriter.reset(paramsBuf)
+                // offset 0: invCurrMVP, offset 64: shadowVP
+                .putMat4(invCurrMVP)
+                .putMat4(shadowMap.getShadowVPMatrix())
+                // offset 128: sunDirAndElev
+                .putVec4(sunDir.x, sunDir.y, sunDir.z, shadowMap.getRawSunElevation())
+                // offset 144: sunColorAndIntensity
+                .putVec4(sunColor.x, sunColor.y, sunColor.z, shadowMap.getSunIntensity())
+                // offset 160: cameraDeltaAndLightCnt
+                .putVec4(cameraDelta.x, cameraDelta.y, cameraDelta.z, (float) lightGrid.getActiveLightCount())
+                // offset 176: voxelCamOffset (.w = jitterDeltaX)
+                .putVec4(
+                        (float) (camX - voxelWorld.getOriginBlockX()),
+                        (float) (camY - voxelWorld.getOriginBlockY()),
+                        (float) (camZ - voxelWorld.getOriginBlockZ()),
+                        jitterDeltaX)
+                // offset 192: lightGridCamOffset (.w = jitterDeltaY)
+                .putVec4(
+                        (float) (camX - curOX),
+                        (float) (camY - curOY),
+                        (float) (camZ - curOZ),
+                        jitterDeltaY)
+                // offset 208: voxelOriginMod + frameCounter
+                .putIVec4(
+                        voxelWorld.getOriginBlockX() & 127,
+                        voxelWorld.getOriginBlockY() & 127,
+                        voxelWorld.getOriginBlockZ() & 127,
+                        this.frameCounter)
+                // offset 224: lightGridOriginCell + hasPrevHistory
+                .putIVec4(
+                        lightGrid.getGridOriginCellX(),
+                        lightGrid.getGridOriginCellY(),
+                        lightGrid.getGridOriginCellZ(),
+                        this.hasPrevHistory ? 1 : 0)
+                // offset 240: renderSize + shadowRes + hasColoredShadow
+                .putIVec4(
+                        this.width,
+                        this.height,
+                        ShadowMap.RESOLUTION,
+                        shadowMap.hasColoredShadow() ? 1 : 0)
+                // offset 256: prevLightGridOriginDelta
+                .putIVec4(dGridX, dGridY, dGridZ, 0)
+                // offset 272: shadowVP_far
+                .putMat4(shadowMap.getFarShadowVPMatrix())
+                // offset 336: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
+                .putVec4(farOff.x, farOff.y, farOff.z, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f)
+                .finish(PARAMS_BYTES);
     }
 
     private void freeImages() {
-        freeImage(this.blockIrradiance);
-        this.blockIrradiance = null;
-        freeImage(this.sunIrradiance);
-        this.sunIrradiance = null;
-        freeImage(this.distHistory[0]);
-        this.distHistory[0] = null;
-        freeImage(this.distHistory[1]);
-        this.distHistory[1] = null;
-        freeImage(this.resState[0]);
-        this.resState[0] = null;
-        freeImage(this.resState[1]);
-        this.resState[1] = null;
-        freeImage(this.resStats[0]);
-        this.resStats[0] = null;
-        freeImage(this.resStats[1]);
-        this.resStats[1] = null;
-        freeImage(this.resStateTmp);
-        this.resStateTmp = null;
-        freeImage(this.resStatsTmp);
-        this.resStatsTmp = null;
-    }
-
-    private static void freeImage(VulkanImage image) {
-        if (image != null) {
-            image.free();
-        }
+        this.blockIrradiance = HybridResourceUtil.freeImage(this.blockIrradiance);
+        this.sunIrradiance = HybridResourceUtil.freeImage(this.sunIrradiance);
+        this.distHistory[0] = HybridResourceUtil.freeImage(this.distHistory[0]);
+        this.distHistory[1] = HybridResourceUtil.freeImage(this.distHistory[1]);
+        this.resState[0] = HybridResourceUtil.freeImage(this.resState[0]);
+        this.resState[1] = HybridResourceUtil.freeImage(this.resState[1]);
+        this.resStats[0] = HybridResourceUtil.freeImage(this.resStats[0]);
+        this.resStats[1] = HybridResourceUtil.freeImage(this.resStats[1]);
+        this.resStateTmp = HybridResourceUtil.freeImage(this.resStateTmp);
+        this.resStatsTmp = HybridResourceUtil.freeImage(this.resStatsTmp);
     }
 
     private void freeParamsBuffers() {
         if (this.paramsBuffers != null) {
-            for (StorageBuffer buf : this.paramsBuffers) {
-                if (buf != null) {
-                    buf.scheduleFree();
-                }
-            }
+            this.paramsBuffers.free();
             this.paramsBuffers = null;
         }
     }
 
     public void cleanUp() {
-        if (this.temporalPipeline != null) {
-            this.temporalPipeline.cleanUp();
-            this.temporalPipeline = null;
-        }
-        if (this.directPipeline != null) {
-            this.directPipeline.cleanUp();
-            this.directPipeline = null;
-        }
+        this.temporalPipeline = HybridResourceUtil.cleanUpPipeline(this.temporalPipeline);
+        this.directPipeline = HybridResourceUtil.cleanUpPipeline(this.directPipeline);
         freeParamsBuffers();
         freeImages();
     }

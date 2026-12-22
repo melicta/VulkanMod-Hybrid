@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.shader;
 
+import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
@@ -23,14 +25,20 @@ import static org.lwjgl.vulkan.VK10.vkDestroyDescriptorPool;
 
 public class DescriptorSets {
     private static final VkDevice DEVICE = Vulkan.getVkDevice();
+    private static final int MAX_CACHED_SETS = 16;
 
     private final Pipeline pipeline;
+    private final boolean useComputeCache;
     private int poolSize = 10;
     private long descriptorPool = VK_NULL_HANDLE;
     private long[] sets;
     private long currentSet;
     private int currentIdx = -1;
     private boolean frameReset = false;
+
+    private final CachedSet[] cachedSets;
+    private int cachedCount = 0;
+    private long currentTick = 0L;
 
     private final long[] boundUBs;
     private final ImageDescriptor.State[] boundTextures;
@@ -41,6 +49,8 @@ public class DescriptorSets {
 
     DescriptorSets(Pipeline pipeline) {
         this.pipeline = pipeline;
+        this.useComputeCache = (pipeline instanceof ComputePipeline) && pipeline.buffers.isEmpty();
+        this.cachedSets = this.useComputeCache ? new CachedSet[MAX_CACHED_SETS] : null;
         this.boundTextures = new ImageDescriptor.State[pipeline.imageDescriptors.size()];
         this.dynamicOffsets = MemoryUtil.memAllocInt(pipeline.buffers.size());
         this.boundUBs = new long[pipeline.buffers.size()];
@@ -59,11 +69,226 @@ public class DescriptorSets {
     public void bindSets(VkCommandBuffer commandBuffer, UniformBuffer uniformBuffer, int bindPoint) {
         try (MemoryStack stack = stackPush()) {
 
-            this.updateUniforms(uniformBuffer);
-            this.updateDescriptorSet(stack, uniformBuffer);
+            if (this.useComputeCache) {
+                this.updateComputeCachedDescriptorSet(stack);
+            } else {
+                this.updateUniforms(uniformBuffer);
+                this.updateDescriptorSet(stack, uniformBuffer);
+            }
 
             vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipeline.pipelineLayout,
                                     0, stack.longs(currentSet), dynamicOffsets);
+        }
+    }
+
+    private void ensureReadOnlyLayout(ImageDescriptor imageDescriptor, VulkanImage image) {
+        if (!imageDescriptor.isReadOnlyLayout) {
+            return;
+        }
+        if (this.pipeline instanceof ComputePipeline) {
+            if (image.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                Renderer renderer = Renderer.getInstance();
+                if (renderer != null
+                        && (renderer.getBoundRenderPass() != null
+                        || renderer.isMrtBound()
+                        || renderer.isDynamicRenderingActive())) {
+                    Initializer.LOGGER.error(
+                            "Pipeline {}: compute image descriptor {} (binding {}) expected SHADER_READ_ONLY_OPTIMAL "
+                                    + "but image {} is in layout {} during active render pass; skipping implicit transition",
+                            pipeline.name, imageDescriptor.name, imageDescriptor.getBinding(),
+                            image.name, image.getCurrentLayout());
+                    return;
+                }
+                image.readOnlyLayout();
+            }
+            return;
+        }
+        image.readOnlyLayout();
+    }
+
+    private void updateComputeCachedDescriptorSet(MemoryStack stack) {
+        int imgCount = pipeline.imageDescriptors.size();
+        int ssboCount = pipeline.storageBuffers.size();
+
+        // Validate current descriptors and guard read-only layout transitions once.
+        for (int j = 0; j < imgCount; ++j) {
+            ImageDescriptor imageDescriptor = pipeline.imageDescriptors.get(j);
+            VulkanImage image = imageDescriptor.getImage();
+            if (image == null) {
+                throw new NullPointerException(
+                        "Pipeline %s: image descriptor %s (binding %d) has no image bound"
+                                .formatted(pipeline.name, imageDescriptor.name, imageDescriptor.getBinding()));
+            }
+            ensureReadOnlyLayout(imageDescriptor, image);
+        }
+        for (int j = 0; j < ssboCount; ++j) {
+            StorageBufferDescriptor ssbo = pipeline.storageBuffers.get(j);
+            if (ssbo.getBuffer() == null) {
+                throw new NullPointerException(
+                        "Pipeline %s: storage buffer %s (binding %d) has no buffer bound"
+                                .formatted(pipeline.name, ssbo.getName(), ssbo.getBinding()));
+            }
+        }
+
+        // Fast path: zero-allocation lookup across immutable cached descriptor sets.
+        for (int c = 0; c < this.cachedCount; ++c) {
+            CachedSet entry = this.cachedSets[c];
+            if (entry.matches(pipeline)) {
+                entry.lastUsedTick = this.currentTick;
+                this.currentSet = entry.setHandle;
+                return;
+            }
+        }
+
+        // Cache miss: pick an unused set handle, safely evict a stale slot, or grow the pool.
+        CachedSet target = null;
+        if (this.cachedCount < MAX_CACHED_SETS && (this.currentIdx + 1) < this.sets.length) {
+            this.currentIdx++;
+            long handle = this.sets[this.currentIdx];
+            target = new CachedSet(handle, imgCount, ssboCount);
+            this.cachedSets[this.cachedCount++] = target;
+        } else {
+            long frameSafetyMargin = Math.max(1L, Renderer.getFramesNum());
+            int oldestIdx = -1;
+            long oldestTick = Long.MAX_VALUE;
+            for (int c = 0; c < this.cachedCount; ++c) {
+                long tick = this.cachedSets[c].lastUsedTick;
+                if (tick < oldestTick) {
+                    oldestTick = tick;
+                    oldestIdx = c;
+                }
+            }
+            if (oldestIdx >= 0 && (this.currentTick - oldestTick) > frameSafetyMargin) {
+                target = this.cachedSets[oldestIdx];
+            } else {
+                // All cached slots may still be in flight on the GPU: grow pool & defer destroying old pool.
+                this.poolSize *= 2;
+                this.createDescriptorPool(stack);
+                this.createDescriptorSets(stack);
+                Arrays.fill(this.cachedSets, 0, this.cachedCount, null);
+                this.cachedCount = 0;
+                this.currentIdx = 0;
+                target = new CachedSet(this.sets[0], imgCount, ssboCount);
+                this.cachedSets[this.cachedCount++] = target;
+            }
+        }
+
+        target.captureAndWrite(DEVICE, stack, pipeline, this.currentTick);
+        this.currentSet = target.setHandle;
+    }
+
+    private static final class CachedSet {
+        final long setHandle;
+        final long[] imageViews;
+        final long[] imageSamplers;
+        final int[] imageLayouts;
+        final long[] imageGenerations;
+        final long[] ssboIds;
+        final long[] ssboOffsets;
+        final long[] ssboRanges;
+        long lastUsedTick;
+
+        CachedSet(long setHandle, int imageCount, int ssboCount) {
+            this.setHandle = setHandle;
+            this.imageViews = new long[imageCount];
+            this.imageSamplers = new long[imageCount];
+            this.imageLayouts = new int[imageCount];
+            this.imageGenerations = new long[imageCount];
+            this.ssboIds = new long[ssboCount];
+            this.ssboOffsets = new long[ssboCount];
+            this.ssboRanges = new long[ssboCount];
+        }
+
+        boolean matches(Pipeline pipeline) {
+            for (int j = 0; j < this.imageViews.length; ++j) {
+                ImageDescriptor imageDescriptor = pipeline.imageDescriptors.get(j);
+                VulkanImage image = imageDescriptor.getImage();
+                if (this.imageViews[j] != imageDescriptor.getImageView(image)
+                        || this.imageSamplers[j] != image.getSampler()
+                        || this.imageLayouts[j] != imageDescriptor.getLayout()
+                        || this.imageGenerations[j] != image.generation) {
+                    return false;
+                }
+            }
+            for (int j = 0; j < this.ssboIds.length; ++j) {
+                StorageBufferDescriptor ssbo = pipeline.storageBuffers.get(j);
+                Buffer buffer = ssbo.getBuffer();
+                if (this.ssboIds[j] != buffer.getId()
+                        || this.ssboOffsets[j] != ssbo.getOffset()
+                        || this.ssboRanges[j] != ssbo.getEffectiveRange(buffer)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void captureAndWrite(VkDevice device, MemoryStack stack, Pipeline pipeline, long tick) {
+            int imgCount = this.imageViews.length;
+            int ssboCount = this.ssboIds.length;
+            VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(imgCount + ssboCount, stack);
+            VkDescriptorImageInfo.Buffer[] imageInfos = new VkDescriptorImageInfo.Buffer[imgCount];
+            VkDescriptorBufferInfo.Buffer[] ssboInfos = new VkDescriptorBufferInfo.Buffer[ssboCount];
+
+            int i = 0;
+            for (int j = 0; j < imgCount; ++j) {
+                ImageDescriptor imageDescriptor = pipeline.imageDescriptors.get(j);
+                VulkanImage image = imageDescriptor.getImage();
+                long view = imageDescriptor.getImageView(image);
+                long sampler = image.getSampler();
+                int layout = imageDescriptor.getLayout();
+
+                this.imageViews[j] = view;
+                this.imageSamplers[j] = sampler;
+                this.imageLayouts[j] = layout;
+                this.imageGenerations[j] = image.generation;
+
+                VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.calloc(1, stack);
+                info.imageLayout(layout);
+                info.imageView(view);
+                if (imageDescriptor.useSampler) {
+                    info.sampler(sampler);
+                }
+                imageInfos[j] = info;
+
+                VkWriteDescriptorSet write = descriptorWrites.get(i++);
+                write.sType$Default();
+                write.dstBinding(imageDescriptor.getBinding());
+                write.dstArrayElement(0);
+                write.descriptorType(imageDescriptor.getType());
+                write.descriptorCount(1);
+                write.pImageInfo(info);
+                write.dstSet(this.setHandle);
+            }
+
+            for (int j = 0; j < ssboCount; ++j) {
+                StorageBufferDescriptor ssbo = pipeline.storageBuffers.get(j);
+                Buffer buffer = ssbo.getBuffer();
+                long bufferId = buffer.getId();
+                long offset = ssbo.getOffset();
+                long range = ssbo.getEffectiveRange(buffer);
+
+                this.ssboIds[j] = bufferId;
+                this.ssboOffsets[j] = offset;
+                this.ssboRanges[j] = range;
+
+                VkDescriptorBufferInfo.Buffer info = VkDescriptorBufferInfo.calloc(1, stack);
+                info.buffer(bufferId);
+                info.offset(offset);
+                info.range(range);
+                ssboInfos[j] = info;
+
+                VkWriteDescriptorSet write = descriptorWrites.get(i++);
+                write.sType$Default();
+                write.dstBinding(ssbo.getBinding());
+                write.dstArrayElement(0);
+                write.descriptorType(ssbo.getType());
+                write.descriptorCount(1);
+                write.pBufferInfo(info);
+                write.dstSet(this.setHandle);
+            }
+
+            vkUpdateDescriptorSets(device, descriptorWrites, null);
+            this.lastUsedTick = tick;
         }
     }
 
@@ -119,8 +344,7 @@ public class DescriptorSets {
             long view = imageDescriptor.getImageView(image);
             long sampler = image.getSampler();
 
-            if (imageDescriptor.isReadOnlyLayout)
-                image.readOnlyLayout();
+            ensureReadOnlyLayout(imageDescriptor, image);
 
             if (!this.boundTextures[j].isCurrentState(view, sampler, imageDescriptor.getLayout(), image.generation)) {
                 return true;
@@ -234,8 +458,7 @@ public class DescriptorSets {
             long sampler = image.getSampler();
             int layout = imageDescriptor.getLayout();
 
-            if (imageDescriptor.isReadOnlyLayout)
-                image.readOnlyLayout();
+            ensureReadOnlyLayout(imageDescriptor, image);
 
             imageInfo[j] = VkDescriptorImageInfo.calloc(1, stack);
             imageInfo[j].imageLayout(layout);
@@ -371,6 +594,10 @@ public class DescriptorSets {
     }
 
     public void resetIdx() {
+        if (this.useComputeCache) {
+            this.currentTick++;
+            return;
+        }
         if (this.pipeline.buffers.isEmpty() && this.currentIdx >= 0 && this.sets != null && this.sets.length > 0) {
             this.frameReset = true;
         } else {
@@ -380,6 +607,11 @@ public class DescriptorSets {
     }
 
     public void cleanUp() {
+        if (this.cachedSets != null) {
+            Arrays.fill(this.cachedSets, 0, this.cachedCount, null);
+            this.cachedCount = 0;
+        }
+
         if (this.descriptorPool != VK_NULL_HANDLE) {
             vkResetDescriptorPool(DEVICE, this.descriptorPool, 0);
             vkDestroyDescriptorPool(DEVICE, this.descriptorPool, null);

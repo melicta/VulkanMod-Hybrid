@@ -13,9 +13,9 @@ import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
-import org.lwjgl.vulkan.VkMemoryBarrier2;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -75,6 +75,10 @@ public class LightGridManager {
 
     private final ArrayList<RenderSection> activeEmissiveSections = new ArrayList<>(128);
     private double[] activeEmissiveDistSq = new double[256];
+    private int lastOriginCellX = Integer.MIN_VALUE;
+    private int lastOriginCellY = Integer.MIN_VALUE;
+    private int lastOriginCellZ = Integer.MIN_VALUE;
+    private long lastVoxelChangeGen = -1L;
     private long lastSignature = Long.MIN_VALUE;
     private boolean builtOnce = false;
     private boolean clearedOnce = false;
@@ -121,6 +125,10 @@ public class LightGridManager {
     public void resetTracking() {
         this.builtOnce = false;
         this.clearedOnce = false;
+        this.lastOriginCellX = Integer.MIN_VALUE;
+        this.lastOriginCellY = Integer.MIN_VALUE;
+        this.lastOriginCellZ = Integer.MIN_VALUE;
+        this.lastVoxelChangeGen = -1L;
         this.lastSignature = Long.MIN_VALUE;
         this.activeLightCount = 0;
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
@@ -134,19 +142,13 @@ public class LightGridManager {
 
         if (!this.clearedOnce) {
             vkCmdFillBuffer(cmd, this.lightGridBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-            try (MemoryStack stack = stackPush()) {
-                VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
-                barrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
-                barrier.srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
-                barrier.srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
-                barrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-                barrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-
-                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-                depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-                depInfo.pMemoryBarriers(barrier);
-                vkCmdPipelineBarrier2KHR(cmd, depInfo);
-            }
+            recordLightGridBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+            );
             this.clearedOnce = true;
         }
 
@@ -162,6 +164,15 @@ public class LightGridManager {
         int originCellX = Math.floorDiv(camBlockX - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
         int originCellY = Math.floorDiv(camBlockY - 32, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
         int originCellZ = Math.floorDiv(camBlockZ - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+
+        long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
+        boolean originMoved = this.lastOriginCellX != originCellX
+                || this.lastOriginCellY != originCellY
+                || this.lastOriginCellZ != originCellZ;
+        if (this.clearedOnce && this.builtOnce && !originMoved && this.lastVoxelChangeGen == curVoxelChangeGen) {
+            syncPerFrameLightsBuffer(frameIndex);
+            return;
+        }
 
         int originBlockX = originCellX * CELL_SIZE;
         int originBlockY = originCellY * CELL_SIZE;
@@ -207,6 +218,11 @@ public class LightGridManager {
             }
         }
 
+        this.lastOriginCellX = originCellX;
+        this.lastOriginCellY = originCellY;
+        this.lastOriginCellZ = originCellZ;
+        this.lastVoxelChangeGen = curVoxelChangeGen;
+
         if (this.builtOnce && sig == this.lastSignature) {
             this.activeEmissiveSections.clear();
             syncPerFrameLightsBuffer(frameIndex);
@@ -222,12 +238,7 @@ public class LightGridManager {
         // Sort emissive sections nearest-first so nearby torches/glowstone/fire/portals always win over distant lava oceans.
         sortActiveEmissiveSections(camX, camY, camZ);
 
-        // Two-pass gather: inner sections within 40 blocks first so nearby lights are never starved by distant lava.
-        int count = 0;
-        count = gatherPass(originBlockX, originBlockY, originBlockZ, camX, camY, camZ, true, count);
-        if (count < MAX_LIGHTS) {
-            count = gatherPass(originBlockX, originBlockY, originBlockZ, camX, camY, camZ, false, count);
-        }
+        int count = gatherEmissiveLights(originBlockX, originBlockY, originBlockZ);
         this.activeEmissiveSections.clear();
         this.activeLightCount = count;
         syncPerFrameLightsBuffer(frameIndex);
@@ -247,38 +258,47 @@ public class LightGridManager {
         this.lightsDesc.setBuffer(lightsBuf);
         this.gridDesc.setBuffer(this.lightGridBuffer);
 
-        try (MemoryStack stack = stackPush()) {
-            VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
-            barrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
-            barrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-            barrier.srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
-            barrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-            barrier.dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-
-            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-            depInfo.pMemoryBarriers(barrier);
-            vkCmdPipelineBarrier2KHR(cmd, depInfo);
-        }
+        recordLightGridBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+        );
 
         this.buildPipeline.dispatch(cmd, frameIndex, GRID_XZ / 4, GRID_Y / 4, GRID_XZ / 4);
 
-        try (MemoryStack stack = stackPush()) {
-            VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
-            barrier.sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR);
-            barrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-            barrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
-            barrier.dstStageMask(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-            barrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
-
-            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-            depInfo.pMemoryBarriers(barrier);
-            vkCmdPipelineBarrier2KHR(cmd, depInfo);
-        }
+        recordLightGridBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR
+        );
 
         Renderer.popDebugSection();
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.LIGHT_GRID);
+    }
+
+    private void recordLightGridBarrier(VkCommandBuffer cmd, long srcStage, long srcAccess, long dstStage, long dstAccess) {
+        try (MemoryStack stack = stackPush()) {
+            VkBufferMemoryBarrier2.Buffer barrier = VkBufferMemoryBarrier2.calloc(1, stack);
+            barrier.sType$Default();
+            barrier.srcStageMask(srcStage);
+            barrier.srcAccessMask(srcAccess);
+            barrier.dstStageMask(dstStage);
+            barrier.dstAccessMask(dstAccess);
+            barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrier.buffer(this.lightGridBuffer.getId());
+            barrier.offset(0L);
+            barrier.size(VK_WHOLE_SIZE);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+            depInfo.sType$Default();
+            depInfo.pBufferMemoryBarriers(barrier);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
+        }
     }
 
     private void syncPerFrameLightsBuffer(int frameIndex) {
@@ -334,25 +354,12 @@ public class LightGridManager {
         }
     }
 
-    private int gatherPass(
-            int originBlockX, int originBlockY, int originBlockZ,
-            double camX, double camY, double camZ,
-            boolean nearRing, int count
-    ) {
-        final double nearThresholdSq = 40.0 * 40.0;
-
+    private int gatherEmissiveLights(int originBlockX, int originBlockY, int originBlockZ) {
+        int count = 0;
         for (int s = 0, n = this.activeEmissiveSections.size(); s < n && count < MAX_LIGHTS; s++) {
             RenderSection section = this.activeEmissiveSections.get(s);
             VoxelSectionData vox = section.getVoxelSectionData();
             if (vox == null || vox.emissiveCount() == 0) {
-                continue;
-            }
-
-            double cx = (section.xOffset + 8.0) - camX;
-            double cy = (section.yOffset + 8.0) - camY;
-            double cz = (section.zOffset + 8.0) - camZ;
-            boolean isNear = (cx * cx + cy * cy + cz * cz) <= nearThresholdSq;
-            if (isNear != nearRing) {
                 continue;
             }
 

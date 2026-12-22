@@ -224,6 +224,7 @@ public final class HybridConfig {
 	public static final int VOXEL_TYPE_PARTIAL = 5;
 	public static final int VOXEL_TYPE_PARTIAL_EMISSIVE = 6;
 	public static final int VOXEL_TYPE_COLORED_GLASS = 7;
+	public static final int VOXEL_TYPE_PARTIAL_OCTANT = 8;
 
 	public static final int LIGHT_GRID_XZ = 64;
 	public static final int LIGHT_GRID_Y = 32;

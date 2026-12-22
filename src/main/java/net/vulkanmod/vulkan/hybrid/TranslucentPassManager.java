@@ -30,6 +30,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkImageCopy;
@@ -58,6 +59,8 @@ public class TranslucentPassManager {
     private static final MappedBuffer envMeta4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer blockFog4Buffer = new MappedBuffer(4 * Float.BYTES);
     private final float[] envFogRgbScratch = new float[3];
+    private final VulkanImage[] sampledBarrierBatch = new VulkanImage[10];
+    private FrameLightingContext frameContext;
 
     private int width;
     private int height;
@@ -68,6 +71,10 @@ public class TranslucentPassManager {
     private StorageBufferDescriptor lightGridDesc;
     private long translucentAtlasSampler = 0L;
     private boolean warnedNoDualSrc = false;
+
+    public void setFrameContext(FrameLightingContext ctx) {
+        this.frameContext = ctx;
+    }
 
     public static void registerUniforms() {
         Uniforms.vec4f_uniformMap.put("TranslucentSunDir4", () -> sunDir4Buffer);
@@ -420,49 +427,32 @@ public class TranslucentPassManager {
         }
     }
 
-    private static void transitionSampledImagesBeforeRendering(
+    private void transitionSampledImagesBeforeRendering(
             MemoryStack stack, VkCommandBuffer cmd,
             VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager,
             VulkanImage froxelAccum, VulkanImage blockFogHalf, VulkanImage blockFogVolume,
             VulkanImage cloudNoise3D, VoxelWorldManager voxelWorld
     ) {
-        if (atlasImg != null) {
-            atlasImg.readOnlyLayout(stack, cmd);
-        }
-        if (shadowMap != null) {
-            VulkanImage shadowDepth = shadowMap.getDepthImage();
-            if (shadowDepth != null) {
-                shadowDepth.readOnlyLayout(stack, cmd);
-            }
-            VulkanImage coloredShadow = shadowMap.getColoredShadowImage();
-            if (coloredShadow != null) {
-                coloredShadow.readOnlyLayout(stack, cmd);
-            }
-        }
-        if (giManager != null) {
-            VulkanImage irc = giManager.getIrcReadImage();
-            if (irc != null) {
-                irc.readOnlyLayout(stack, cmd);
-            }
-        }
-        if (froxelAccum != null) {
-            froxelAccum.readOnlyLayout(stack, cmd);
-        }
-        if (blockFogHalf != null) {
-            blockFogHalf.readOnlyLayout(stack, cmd);
-        }
-        if (blockFogVolume != null) {
-            blockFogVolume.readOnlyLayout(stack, cmd);
-        }
-        if (cloudNoise3D != null) {
-            cloudNoise3D.readOnlyLayout(stack, cmd);
-        }
-        if (voxelWorld != null && voxelWorld.getVoxelOccupancy() != null) {
-            voxelWorld.getVoxelOccupancy().readOnlyLayout(stack, cmd);
-        }
-        if (voxelWorld != null && voxelWorld.getVoxelAlbedoEmit() != null) {
-            voxelWorld.getVoxelAlbedoEmit().readOnlyLayout(stack, cmd);
-        }
+        VulkanImage[] batch = this.sampledBarrierBatch;
+        batch[0] = atlasImg;
+        batch[1] = shadowMap != null ? shadowMap.getDepthImage() : null;
+        batch[2] = shadowMap != null ? shadowMap.getColoredShadowImage() : null;
+        batch[3] = giManager != null ? giManager.getIrcReadImage() : null;
+        batch[4] = froxelAccum;
+        batch[5] = blockFogHalf;
+        batch[6] = blockFogVolume;
+        batch[7] = cloudNoise3D;
+        batch[8] = voxelWorld != null ? voxelWorld.getVoxelOccupancy() : null;
+        batch[9] = voxelWorld != null ? voxelWorld.getVoxelAlbedoEmit() : null;
+        VulkanImage.batchTransitionToShaderRead(stack, cmd, batch);
+    }
+
+    private static void putVec4(MappedBuffer buf, float x, float y, float z, float w) {
+        long p = buf.ptr;
+        MemoryUtil.memPutFloat(p, x);
+        MemoryUtil.memPutFloat(p + 4L, y);
+        MemoryUtil.memPutFloat(p + 8L, z);
+        MemoryUtil.memPutFloat(p + 12L, w);
     }
 
     private void updateUniformBuffers(
@@ -470,56 +460,80 @@ public class TranslucentPassManager {
             double camX, double camY, double camZ, float timeSec, float eyeSkyLight,
             float blockFogAnchorX, float blockFogAnchorY, float blockFogAnchorZ, boolean blockFogVolumeActive
     ) {
-        Vector3f sunDir = shadowMap != null ? shadowMap.getSunDirection() : new Vector3f(0.3f, 0.9f, 0.2f);
-        Minecraft mc = Minecraft.getInstance();
-        ClientLevel level = mc != null ? mc.level : null;
-        int dimMode = ShadowMap.getDimensionMode(level);
-        boolean hasSkyLight = (dimMode == ShadowMap.DIM_OVERWORLD);
-        int fogMode = ShadowMap.getFogMode(mc);
-        boolean isUnderwater = (fogMode == ShadowMap.FOG_WATER);
-        float nightVisionScale = ShadowMap.getNightVisionScale(mc);
-        ShadowMap.readEnvFogColor(dimMode, this.envFogRgbScratch);
+        float sunX;
+        float sunY;
+        float sunZ;
+        if (shadowMap != null) {
+            Vector3f sunDir = shadowMap.getSunDirection();
+            sunX = sunDir.x;
+            sunY = sunDir.y;
+            sunZ = sunDir.z;
+        } else {
+            sunX = 0.3f;
+            sunY = 0.9f;
+            sunZ = 0.2f;
+        }
+
+        int dimMode;
+        int fogMode;
+        float nightVisionScale;
+        float envR;
+        float envG;
+        float envB;
+        float renderDistBlocks;
+        if (this.frameContext != null) {
+            dimMode = this.frameContext.dimMode;
+            fogMode = this.frameContext.fogMode;
+            nightVisionScale = this.frameContext.nightVisionScale;
+            envR = this.frameContext.envFogRgb[0];
+            envG = this.frameContext.envFogRgb[1];
+            envB = this.frameContext.envFogRgb[2];
+            renderDistBlocks = this.frameContext.renderDistanceBlocks;
+        } else {
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc != null ? mc.level : null;
+            dimMode = EnvironmentState.getDimensionMode(level);
+            fogMode = EnvironmentState.getFogMode(mc);
+            nightVisionScale = EnvironmentState.getNightVisionScale(mc);
+            EnvironmentState.readEnvFogColor(dimMode, this.envFogRgbScratch);
+            envR = this.envFogRgbScratch[0];
+            envG = this.envFogRgbScratch[1];
+            envB = this.envFogRgbScratch[2];
+            renderDistBlocks = (mc != null && mc.options != null)
+                    ? (mc.options.getEffectiveRenderDistance() * 16.0f)
+                    : 256.0f;
+        }
+        boolean hasSkyLight = (dimMode == EnvironmentState.DIM_OVERWORLD);
+        boolean isUnderwater = (fogMode == EnvironmentState.FOG_WATER);
 
         // Preserve Round 7.8 Snell's window flag in TranslucentSunDir4.w
-        sunDir4Buffer.buffer.asFloatBuffer()
-                .put(0, sunDir.x)
-                .put(1, sunDir.y)
-                .put(2, sunDir.z)
-                .put(3, isUnderwater ? 1.0f : 0.0f);
+        putVec4(sunDir4Buffer, sunX, sunY, sunZ, isUnderwater ? 1.0f : 0.0f);
 
-        camTime4Buffer.buffer.asFloatBuffer()
-                .put(0, (float) (camX - Math.floor(camX / 1024.0) * 1024.0))
-                .put(1, (float) camY)
-                .put(2, (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0))
-                .put(3, timeSec);
+        putVec4(camTime4Buffer,
+                (float) (camX - Math.floor(camX / 1024.0) * 1024.0),
+                (float) camY,
+                (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0),
+                timeSec);
 
-        renderSize4Buffer.buffer.asFloatBuffer()
-                .put(0, (float) this.width)
-                .put(1, (float) this.height)
-                .put(2, hasColoredGlass ? 1.0f : 0.0f)
-                .put(3, eyeSkyLight);
+        putVec4(renderSize4Buffer,
+                (float) this.width,
+                (float) this.height,
+                hasColoredGlass ? 1.0f : 0.0f,
+                eyeSkyLight);
 
-        envFog4Buffer.buffer.asFloatBuffer()
-                .put(0, this.envFogRgbScratch[0])
-                .put(1, this.envFogRgbScratch[1])
-                .put(2, this.envFogRgbScratch[2])
-                .put(3, nightVisionScale);
+        putVec4(envFog4Buffer, envR, envG, envB, nightVisionScale);
 
-        float renderDistBlocks = (mc != null && mc.options != null)
-                ? (mc.options.getEffectiveRenderDistance() * 16.0f)
-                : 256.0f;
+        putVec4(envMeta4Buffer,
+                (float) dimMode,
+                (float) fogMode,
+                hasSkyLight ? 1.0f : 0.0f,
+                renderDistBlocks);
 
-        envMeta4Buffer.buffer.asFloatBuffer()
-                .put(0, (float) dimMode)
-                .put(1, (float) fogMode)
-                .put(2, hasSkyLight ? 1.0f : 0.0f)
-                .put(3, renderDistBlocks);
-
-        blockFog4Buffer.buffer.asFloatBuffer()
-                .put(0, blockFogAnchorX)
-                .put(1, blockFogAnchorY)
-                .put(2, blockFogAnchorZ)
-                .put(3, blockFogVolumeActive ? HybridConfig.BLOCK_FOG_CALIBRATION : 0.0f);
+        putVec4(blockFog4Buffer,
+                blockFogAnchorX,
+                blockFogAnchorY,
+                blockFogAnchorZ,
+                blockFogVolumeActive ? HybridConfig.BLOCK_FOG_CALIBRATION : 0.0f);
     }
 
     private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {

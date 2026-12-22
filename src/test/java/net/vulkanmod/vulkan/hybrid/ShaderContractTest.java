@@ -1,0 +1,144 @@
+package net.vulkanmod.vulkan.hybrid;
+
+import net.vulkanmod.vulkan.shader.SpirvCompiler;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ShaderContractTest {
+
+    private static final Path HYBRID_SHADERS_DIR = Path.of("src/main/resources/assets/vulkanmod/shaders/hybrid");
+    private static final Path HYBRID_INCLUDES_DIR = Path.of("src/main/resources/assets/vulkanmod/shaders/include/hybrid");
+    private static final Path PARAMS_GLSL = HYBRID_INCLUDES_DIR.resolve("params.glsl");
+
+    private static final Pattern INCLUDE_PATTERN = Pattern.compile("(?m)^\\s*#include\\s+\"([^\"]+)\"");
+    private static final Pattern FIELD_PATTERN = Pattern.compile("\\b(mat4|vec4|ivec4|uvec4|float|int|uint)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*;");
+
+    @Test
+    void allHybridIncludesResolveViaSpirvCompilerClasspath() throws IOException {
+        int checkedIncludes = 0;
+
+        try (Stream<Path> shaderFiles = listMatching(HYBRID_SHADERS_DIR, ".comp", ".vsh", ".fsh");
+             Stream<Path> includeFiles = listMatching(HYBRID_INCLUDES_DIR, ".glsl")) {
+            List<Path> allFiles = Stream.concat(shaderFiles, includeFiles).toList();
+            assertFalse(allFiles.isEmpty(), "Expected hybrid shader/include files to exist");
+
+            for (Path file : allFiles) {
+                String src = Files.readString(file);
+                Matcher m = INCLUDE_PATTERN.matcher(src);
+                while (m.find()) {
+                    String target = m.group(1);
+                    String resourcePath = "/assets/vulkanmod/shaders/include/" + target;
+                    try (InputStream in = SpirvCompiler.class.getResourceAsStream(resourcePath)) {
+                        assertNotNull(
+                                in,
+                                () -> "Missing classpath include " + resourcePath + " referenced by " + file
+                        );
+                    }
+                    checkedIncludes++;
+                }
+            }
+        }
+
+        assertTrue(checkedIncludes > 0, "Expected at least one #include directive in hybrid shaders");
+    }
+
+    @Test
+    void deadShadersDoNotExist() {
+        assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("step1_test.comp")), "step1_test.comp must remain deleted");
+        assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("tonemap.comp")), "tonemap.comp must remain deleted");
+    }
+
+    @Test
+    void b10g11r11WritersSanitizeBeforeImageStore() throws IOException {
+        List<String> shaders = List.of(
+                "direct_lighting.comp",
+                "diffuse_gi_dda.comp",
+                "gi_prefilter.comp",
+                "block_fog_volume_update.comp"
+        );
+        for (String name : shaders) {
+            Path path = HYBRID_SHADERS_DIR.resolve(name);
+            assertTrue(Files.isRegularFile(path), "Missing shader: " + path);
+            String src = Files.readString(path);
+            int sanitizeIdx = Math.min(indexOrMax(src, "sanitizeRgb("), indexOrMax(src, "sanitizeFloat("));
+            int lastStoreIdx = src.lastIndexOf("imageStore(");
+            assertTrue(sanitizeIdx < Integer.MAX_VALUE, name + " must call sanitizeRgb or sanitizeFloat");
+            assertTrue(lastStoreIdx >= 0, name + " must call imageStore");
+            assertTrue(sanitizeIdx < lastStoreIdx, name + " must sanitize values before imageStore to B10G11R11 image");
+        }
+    }
+
+    @Test
+    void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
+        String src = Files.readString(PARAMS_GLSL);
+        Map<String, Integer> expected = Map.of(
+                "HYBRID_DIRECT_LIGHT_PARAMS_FIELDS", DirectLightManager.PARAMS_BYTES,
+                "HYBRID_GI_PARAMS_FIELDS", GiManager.PARAMS_BYTES,
+                "HYBRID_VOLUMETRIC_PARAMS_FIELDS", VolumetricManager.PARAMS_BYTES,
+                "HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES,
+                "HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES
+        );
+
+        for (Map.Entry<String, Integer> entry : expected.entrySet()) {
+            String macroName = entry.getKey();
+            int javaBytes = entry.getValue();
+            int glslBytes = computeMacroByteSize(src, macroName);
+            assertEquals(javaBytes, glslBytes, "std430 byte size mismatch for " + macroName);
+        }
+    }
+
+    private static int computeMacroByteSize(String glslSource, String macroName) {
+        Pattern macroPattern = Pattern.compile("(?m)^#define\\s+" + Pattern.quote(macroName) + "\\s*\\\\\\R((?:.*\\\\\\R)*.*)");
+        Matcher m = macroPattern.matcher(glslSource);
+        assertTrue(m.find(), "Macro " + macroName + " not found in " + PARAMS_GLSL);
+        String body = m.group(1);
+
+        int totalBytes = 0;
+        Matcher fieldMatcher = FIELD_PATTERN.matcher(body);
+        while (fieldMatcher.find()) {
+            String type = fieldMatcher.group(1);
+            totalBytes += switch (type) {
+                case "mat4" -> 64;
+                case "vec4", "ivec4", "uvec4" -> 16;
+                case "float", "int", "uint" -> 4;
+                default -> throw new IllegalStateException("Unsupported type in " + macroName + ": " + type);
+            };
+        }
+        assertTrue(totalBytes > 0, "Parsed 0 bytes for macro " + macroName);
+        return totalBytes;
+    }
+
+    private static int indexOrMax(String src, String needle) {
+        int idx = src.indexOf(needle);
+        return idx >= 0 ? idx : Integer.MAX_VALUE;
+    }
+
+    private static Stream<Path> listMatching(Path dir, String... extensions) throws IOException {
+        return Files.list(dir).filter(p -> {
+            if (!Files.isRegularFile(p)) {
+                return false;
+            }
+            String name = p.getFileName().toString();
+            for (String ext : extensions) {
+                if (name.endsWith(ext)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+}

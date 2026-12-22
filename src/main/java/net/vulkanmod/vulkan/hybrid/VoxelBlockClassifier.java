@@ -6,6 +6,7 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.AbstractCandleBlock;
@@ -78,6 +79,14 @@ public final class VoxelBlockClassifier {
             this.emission = emission;
         }
     }
+
+    private static final int RESULT_SKIP = 0;
+    private static final int RESULT_OK = 1;
+    private static final int RESULT_DYNAMIC = 2;
+
+    // Thread-local scratch: [0]=type, [1]=emission, [2]=aabb24, [3]=emissiveSubBits,
+    // [4]=fogParams, [5]=staticRgb24, [6]=rawMapCol
+    private static final ThreadLocal<int[]> SCRATCH_TL = ThreadLocal.withInitial(() -> new int[7]);
 
     private static final Entry SKIPPED_ENTRY = new Entry(
             0, VoxelSectionData.FULL_AABB, 0, 0,
@@ -186,8 +195,6 @@ public final class VoxelBlockClassifier {
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.CALIBRATED_SCULK_SENSOR, 0x40D8F0);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK, 0x107078);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK_VEIN, 0x107078);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES, 0xF0B440);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES_PLANT, 0xF0B440);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES, 0xFFD060);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES_PLANT, 0xFFD060);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.COPPER_BULB, 0xFFAA44);
@@ -249,7 +256,7 @@ public final class VoxelBlockClassifier {
             return entry.packedVoxel;
         }
 
-        int rgb24 = resolveTintedRgb24(entry, region, pos);
+        int rgb24 = resolveTintedRgb24(entry.tintKind, entry.mapCol, entry.staticRgb24, region, pos);
         return VoxelSectionData.packVoxel(entry.type, entry.emission, rgb24);
     }
 
@@ -283,285 +290,213 @@ public final class VoxelBlockClassifier {
     }
 
     private static Entry buildEntry(BlockState state, FluidState fluidState) {
-        boolean hasFluid = !fluidState.isEmpty();
-        if (state.isAir() && !hasFluid) {
+        int[] scratch = SCRATCH_TL.get();
+        int result = classifyVoxel(state, fluidState, null, null, scratch);
+        if (result == RESULT_SKIP) {
             return SKIPPED_ENTRY;
         }
+        if (result == RESULT_DYNAMIC) {
+            return DYNAMIC_ENTRY;
+        }
 
+        int type = scratch[0];
+        int emission = scratch[1];
+        int aabb24 = scratch[2];
+        int emissiveSubBits = scratch[3];
+        int fogParams = scratch[4];
+        byte tintKind = resolveStaticOrTintKind(state, fluidState, type, emission, scratch);
+        int staticRgb24 = scratch[5];
+        int mapCol = scratch[6];
+        int packed = (tintKind == TINT_NONE)
+                ? VoxelSectionData.packVoxel(type, emission, staticRgb24)
+                : 0;
+        return new Entry(packed, aabb24, emissiveSubBits, fogParams,
+                staticRgb24, mapCol, tintKind, false, false, type, emission);
+    }
+
+    /**
+     * Shared zero-allocation voxel classifier used for both {@link #STATE_CACHE} entry
+     * construction ({@code level == null}) and live fallback classification.
+     * Writes {@code out[0]=type, out[1]=emission, out[2]=aabb24, out[3]=emissiveSubBits, out[4]=fogParams}.
+     */
+    private static int classifyVoxel(
+            BlockState state, FluidState fluidState,
+            BlockGetter level, BlockPos pos,
+            int[] out
+    ) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = VoxelSectionData.FULL_AABB;
+        out[3] = 0;
+        out[4] = 0;
+
+        boolean hasFluid = !fluidState.isEmpty();
+        if (state.isAir() && !hasFluid) {
+            return RESULT_SKIP;
+        }
+
+        boolean isCacheBuild = (level == null);
+        BlockGetter queryLevel = isCacheBuild ? EmptyBlockGetter.INSTANCE : level;
+        BlockPos queryPos = isCacheBuild ? BlockPos.ZERO : pos;
         boolean isLava = hasFluid && fluidState.is(FluidTags.LAVA);
         int emission = resolveVoxelEmission(state, isLava);
-        boolean hasDynamicBlockShape = state.getBlock().hasDynamicShape();
+        boolean hasDynamicBlockShape = isCacheBuild && state.getBlock().hasDynamicShape();
 
         int type;
-        int aabb24 = VoxelSectionData.FULL_AABB;
-        int emissiveSubBits = 0;
-        int fogParams = 0;
-
         if (state.is(Blocks.LIGHT)) {
             if (emission <= 0 && !hasFluid) {
-                return SKIPPED_ENTRY;
+                return RESULT_SKIP;
             }
+            // Do not emit solid occupancy for invisible light blocks.
             type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
             if (emission > 0) {
-                int packed = VoxelSectionData.packVoxel(type, emission, 0xFFF4DC);
-                return new Entry(packed, VoxelSectionData.FULL_AABB, 0, 0,
-                        0xFFF4DC, 0, TINT_NONE, false, false, type, emission);
+                out[0] = type;
+                out[1] = emission;
+                return RESULT_OK;
             }
         } else if (emission > 0) {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
-            fogParams = resolveFogParams(state, isLava);
-            emissiveSubBits = resolveSpecialEmissiveSubBits(state);
+            int specialSub = resolveSpecialEmissiveSubBits(state);
+            out[3] = specialSub;
+            out[4] = resolveFogParams(state, isLava);
             if (!isLava) {
                 if (hasDynamicBlockShape) {
-                    return DYNAMIC_ENTRY;
+                    return RESULT_DYNAMIC;
                 }
                 VoxelShape shape;
-                try {
-                    shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-                } catch (Exception ignored) {
-                    return DYNAMIC_ENTRY;
+                if (isCacheBuild) {
+                    try {
+                        shape = state.getShape(queryLevel, queryPos);
+                    } catch (Exception ignored) {
+                        return RESULT_DYNAMIC;
+                    }
+                } else {
+                    shape = state.getShape(queryLevel, queryPos);
                 }
                 if (!shape.isEmpty() && shape != Shapes.block()) {
-                    if (state.hasOffsetFunction()) {
-                        return DYNAMIC_ENTRY;
+                    if (isCacheBuild && state.hasOffsetFunction()) {
+                        return RESULT_DYNAMIC;
                     }
                     AABB box = shape.bounds();
                     int computedAabb = packAabbFromBox(box);
                     if (computedAabb != VoxelSectionData.FULL_AABB) {
                         type = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
-                        aabb24 = computedAabb;
-                        if (emissiveSubBits == 0) {
-                            emissiveSubBits = computeEmissiveSubBits(box);
+                        out[2] = computedAabb;
+                        if (specialSub == 0) {
+                            out[3] = computeEmissiveSubBits(box);
                         }
                     }
                 }
             }
-        } else if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid) {
-            if (state.is(Blocks.BARRIER) || state.is(Blocks.STRUCTURE_VOID)) {
-                return SKIPPED_ENTRY;
-            }
-            if (hasDynamicBlockShape) {
-                return DYNAMIC_ENTRY;
-            }
-            boolean bothEmpty;
-            try {
-                bothEmpty = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty()
-                        && state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
-            } catch (Exception ignored) {
-                return DYNAMIC_ENTRY;
-            }
-            if (bothEmpty) {
-                return SKIPPED_ENTRY;
-            }
-            type = classifyNonEmptyNonEmissive(state, fluidState, hasFluid, hasDynamicBlockShape);
-            if (type < 0) {
-                return DYNAMIC_ENTRY;
-            }
-            if (type == HybridConfig.VOXEL_TYPE_SOLID && !state.is(Blocks.POWDER_SNOW)) {
-                int[] partialOut = tryComputePartialSolidAabb(state, hasDynamicBlockShape);
-                if (partialOut == null) {
-                    return DYNAMIC_ENTRY;
-                }
-                type = partialOut[0];
-                aabb24 = partialOut[1];
-            }
-        } else if (state.is(Blocks.POWDER_SNOW)) {
-            type = HybridConfig.VOXEL_TYPE_SOLID;
-        } else if (!hasFluid && state.isSolidRender()) {
-            type = HybridConfig.VOXEL_TYPE_SOLID;
-        } else if (state.is(BlockTags.LEAVES)) {
-            type = HybridConfig.VOXEL_TYPE_LEAVES;
-        } else if (state.getBlock() instanceof StainedGlassBlock
-                || state.getBlock() instanceof StainedGlassPaneBlock
-                || state.is(Blocks.TINTED_GLASS)) {
-            type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
-        } else if (isSeeThroughTransparent(state)) {
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        } else if (ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT) {
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
         } else {
-            if (hasDynamicBlockShape) {
-                return DYNAMIC_ENTRY;
+            if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid) {
+                if (state.is(Blocks.BARRIER) || state.is(Blocks.STRUCTURE_VOID)) {
+                    return RESULT_SKIP;
+                }
+                if (hasDynamicBlockShape) {
+                    return RESULT_DYNAMIC;
+                }
+                boolean bothEmpty;
+                if (isCacheBuild) {
+                    try {
+                        bothEmpty = state.getCollisionShape(queryLevel, queryPos).isEmpty()
+                                && state.getShape(queryLevel, queryPos).isEmpty();
+                    } catch (Exception ignored) {
+                        return RESULT_DYNAMIC;
+                    }
+                } else {
+                    bothEmpty = state.getCollisionShape(queryLevel, queryPos).isEmpty()
+                            && state.getShape(queryLevel, queryPos).isEmpty();
+                }
+                if (bothEmpty) {
+                    return RESULT_SKIP;
+                }
             }
-            boolean collisionEmpty;
-            try {
-                collisionEmpty = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
-            } catch (Exception ignored) {
-                return DYNAMIC_ENTRY;
-            }
-            if ((hasFluid && collisionEmpty) || (!state.is(Blocks.SNOW) && collisionEmpty)) {
+
+            if (state.is(Blocks.POWDER_SNOW)) {
+                type = HybridConfig.VOXEL_TYPE_SOLID;
+            } else if (!hasFluid && state.isSolidRender()) {
+                // Fast path for ~95% of opaque full cubes (stone, deepslate, dirt, planks, ores):
+                // skips tag checks, ItemBlockRenderTypes HashMap lookup, collision shape, and AABB allocation.
+                type = HybridConfig.VOXEL_TYPE_SOLID;
+            } else if (state.is(BlockTags.LEAVES)) {
+                type = HybridConfig.VOXEL_TYPE_LEAVES;
+            } else if (state.getBlock() instanceof StainedGlassBlock
+                    || state.getBlock() instanceof StainedGlassPaneBlock
+                    || state.is(Blocks.TINTED_GLASS)) {
+                type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
+            } else if (isSeeThroughTransparent(state)) {
+                type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
+            } else if (ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT) {
                 type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
             } else {
-                type = HybridConfig.VOXEL_TYPE_SOLID;
-                VoxelShape shape;
-                try {
-                    shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-                } catch (Exception ignored) {
-                    return DYNAMIC_ENTRY;
+                if (hasDynamicBlockShape) {
+                    return RESULT_DYNAMIC;
                 }
-                if (!shape.isEmpty() && shape != Shapes.block()) {
-                    if (state.hasOffsetFunction()) {
-                        return DYNAMIC_ENTRY;
+                boolean collisionEmpty;
+                if (isCacheBuild) {
+                    try {
+                        collisionEmpty = state.getCollisionShape(queryLevel, queryPos).isEmpty();
+                    } catch (Exception ignored) {
+                        return RESULT_DYNAMIC;
                     }
-                    int[] partialOut = new int[2];
-                    classifyPartialShape(shape, partialOut);
-                    type = partialOut[0];
-                    aabb24 = partialOut[1];
+                } else {
+                    collisionEmpty = state.getCollisionShape(queryLevel, queryPos).isEmpty();
+                }
+                if ((hasFluid && collisionEmpty) || (!state.is(Blocks.SNOW) && collisionEmpty)) {
+                    // Non-solid cross foliage (short grass, ferns, flowers, rails) should not cast 1m solid voxel shadows.
+                    type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
+                } else {
+                    type = HybridConfig.VOXEL_TYPE_SOLID;
+                    VoxelShape shape;
+                    if (isCacheBuild) {
+                        try {
+                            shape = state.getShape(queryLevel, queryPos);
+                        } catch (Exception ignored) {
+                            return RESULT_DYNAMIC;
+                        }
+                    } else {
+                        shape = state.getShape(queryLevel, queryPos);
+                    }
+                    if (!shape.isEmpty() && shape != Shapes.block()) {
+                        if (isCacheBuild && state.hasOffsetFunction()) {
+                            return RESULT_DYNAMIC;
+                        }
+                        classifyPartialShape(shape, out, 2);
+                        type = out[0];
+                    }
                 }
             }
         }
 
-        // Resolve static color or biome tint kind.
-        if (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
-            Integer override = EMISSIVE_COLOR_OVERRIDES.get(state.getBlock());
-            if (override != null) {
-                int packed = VoxelSectionData.packVoxel(type, emission, override);
-                return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                        override, 0, TINT_NONE, false, false, type, emission);
-            }
-        }
-
-        if (type == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
-            if (state.is(Blocks.TINTED_GLASS)) {
-                int rgb = 0x1C1824;
-                int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-                return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                        rgb, 0, TINT_NONE, false, false, type, emission);
-            }
-            if (state.getBlock() instanceof BeaconBeamBlock beamBlock) {
-                int rgb = beamBlock.getColor().getTextureDiffuseColor() & 0x00FFFFFF;
-                int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-                return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                        rgb, 0, TINT_NONE, false, false, type, emission);
-            }
-        }
-
-        if (state.is(Blocks.SNOW) || state.is(Blocks.SNOW_BLOCK)) {
-            int rgb = 0xF2F6FC;
-            int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-            return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                    rgb, 0, TINT_NONE, false, false, type, emission);
-        }
-
+        // Preserve Phase 3B water voxel tag.
         if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && hasFluid && fluidState.is(FluidTags.WATER)) {
-            return new Entry(0, VoxelSectionData.FULL_AABB | 1, emissiveSubBits, fogParams,
-                    0x3F76E4, 0, TINT_WATER, false, false, type, emission);
+            out[2] = VoxelSectionData.FULL_AABB | 1;
         }
-
-        int mapCol = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
-
-        if (type == HybridConfig.VOXEL_TYPE_LEAVES) {
-            int staticLeafTint = resolveStaticLeafTint(state);
-            if (staticLeafTint != -1) {
-                int rgb = mapCol != 0 ? lerpRgb24(staticLeafTint, mapCol, 0.25f) : staticLeafTint;
-                int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-                return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                        rgb, mapCol, TINT_NONE, false, false, type, emission);
-            }
-            if (!state.is(Blocks.CHERRY_LEAVES)
-                    && !state.is(Blocks.AZALEA_LEAVES)
-                    && !state.is(Blocks.FLOWERING_AZALEA_LEAVES)) {
-                return new Entry(0, aabb24, emissiveSubBits, fogParams,
-                        0x489030, mapCol, TINT_FOLIAGE, false, false, type, emission);
-            }
-        } else if (isBiomeTintedBlock(state)) {
-            if (state.is(Blocks.VINE)) {
-                return new Entry(0, aabb24, emissiveSubBits, fogParams,
-                        0x489030, mapCol, TINT_FOLIAGE, false, false, type, emission);
-            }
-            if (state.is(Blocks.LILY_PAD)) {
-                int rgb = mapCol != 0 ? lerpRgb24(0x208030, mapCol, 0.25f) : 0x208030;
-                int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-                return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                        rgb, mapCol, TINT_NONE, false, false, type, emission);
-            }
-            byte kind = state.is(Blocks.GRASS_BLOCK) ? TINT_GRASS_BLOCK : TINT_GRASS;
-            return new Entry(0, aabb24, emissiveSubBits, fogParams,
-                    0x7CBD6B, mapCol, kind, false, false, type, emission);
-        }
-
-        int rgb = mapCol != 0 ? mapCol : defaultRgbForType(type);
-        int packed = VoxelSectionData.packVoxel(type, emission, rgb);
-        return new Entry(packed, aabb24, emissiveSubBits, fogParams,
-                rgb, mapCol, TINT_NONE, false, false, type, emission);
-    }
-
-    private static int classifyNonEmptyNonEmissive(BlockState state, FluidState fluidState, boolean hasFluid, boolean hasDynamicBlockShape) {
-        if (state.is(Blocks.POWDER_SNOW)) {
-            return HybridConfig.VOXEL_TYPE_SOLID;
-        }
-        if (!hasFluid && state.isSolidRender()) {
-            return HybridConfig.VOXEL_TYPE_SOLID;
-        }
-        if (state.is(BlockTags.LEAVES)) {
-            return HybridConfig.VOXEL_TYPE_LEAVES;
-        }
-        if (state.getBlock() instanceof StainedGlassBlock
-                || state.getBlock() instanceof StainedGlassPaneBlock
-                || state.is(Blocks.TINTED_GLASS)) {
-            return HybridConfig.VOXEL_TYPE_COLORED_GLASS;
-        }
-        if (isSeeThroughTransparent(state)) {
-            return HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        }
-        if (ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT) {
-            return HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        }
-        if (hasDynamicBlockShape) {
-            return -1;
-        }
-        boolean collisionEmpty;
-        try {
-            collisionEmpty = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
-        } catch (Exception ignored) {
-            return -1;
-        }
-        if ((hasFluid && collisionEmpty) || (!state.is(Blocks.SNOW) && collisionEmpty)) {
-            return HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        }
-        return HybridConfig.VOXEL_TYPE_SOLID;
-    }
-
-    private static int[] tryComputePartialSolidAabb(BlockState state, boolean hasDynamicBlockShape) {
-        if (hasDynamicBlockShape) {
-            return null;
-        }
-        VoxelShape shape;
-        try {
-            shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-        } catch (Exception ignored) {
-            return null;
-        }
-        if (!shape.isEmpty() && shape != Shapes.block()) {
-            if (state.hasOffsetFunction()) {
-                return null;
-            }
-            int[] out = new int[2];
-            classifyPartialShape(shape, out);
-            return out;
-        }
-        return new int[]{HybridConfig.VOXEL_TYPE_SOLID, VoxelSectionData.FULL_AABB};
+        out[0] = type;
+        out[1] = emission;
+        return RESULT_OK;
     }
 
     /**
      * Classifies a non-empty, non-full partial solid {@link VoxelShape}.
-     * Writes {@code outResult[0] = vtype} and {@code outResult[1] = aabb24 or 8-bit octant mask}.
+     * Writes {@code outResult[0] = vtype} and {@code outResult[aabbIndex] = aabb24 or 8-bit octant mask}.
      */
-    private static void classifyPartialShape(VoxelShape shape, int[] outResult) {
+    private static void classifyPartialShape(VoxelShape shape, int[] outResult, int aabbIndex) {
         List<AABB> boxes = shape.toAabbs();
         if (boxes.isEmpty()) {
             outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
-            outResult[1] = VoxelSectionData.FULL_AABB;
+            outResult[aabbIndex] = VoxelSectionData.FULL_AABB;
             return;
         }
         if (boxes.size() == 1) {
             int aabb24 = packAabbFromBox(boxes.get(0));
             if (aabb24 == VoxelSectionData.FULL_AABB) {
                 outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
-                outResult[1] = VoxelSectionData.FULL_AABB;
+                outResult[aabbIndex] = VoxelSectionData.FULL_AABB;
             } else {
                 outResult[0] = HybridConfig.VOXEL_TYPE_PARTIAL;
-                outResult[1] = aabb24;
+                outResult[aabbIndex] = aabb24;
             }
             return;
         }
@@ -592,20 +527,109 @@ public final class VoxelBlockClassifier {
 
         if (mask == 0xFF) {
             outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
-            outResult[1] = VoxelSectionData.FULL_AABB;
+            outResult[aabbIndex] = VoxelSectionData.FULL_AABB;
         } else if (mask == 0) {
             int aabb24 = packAabbFromBox(shape.bounds());
             if (aabb24 == VoxelSectionData.FULL_AABB) {
                 outResult[0] = HybridConfig.VOXEL_TYPE_SOLID;
-                outResult[1] = VoxelSectionData.FULL_AABB;
+                outResult[aabbIndex] = VoxelSectionData.FULL_AABB;
             } else {
                 outResult[0] = HybridConfig.VOXEL_TYPE_PARTIAL;
-                outResult[1] = aabb24;
+                outResult[aabbIndex] = aabb24;
             }
         } else {
-            outResult[0] = VoxelSectionData.VOXEL_TYPE_PARTIAL_OCTANT;
-            outResult[1] = mask;
+            outResult[0] = HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT;
+            outResult[aabbIndex] = mask;
         }
+    }
+
+    private static byte resolveStaticOrTintKind(
+            BlockState state, FluidState fluidState,
+            int type, int emission, int[] out
+    ) {
+        out[6] = 0;
+        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && emission > 0 && state.is(Blocks.LIGHT)) {
+            out[5] = 0xFFF4DC;
+            return TINT_NONE;
+        }
+
+        if (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
+            Integer override = EMISSIVE_COLOR_OVERRIDES.get(state.getBlock());
+            if (override != null) {
+                out[5] = override;
+                return TINT_NONE;
+            }
+        }
+
+        if (type == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
+            if (state.is(Blocks.TINTED_GLASS)) {
+                out[5] = 0x1C1824;
+                return TINT_NONE;
+            }
+            if (state.getBlock() instanceof BeaconBeamBlock beamBlock) {
+                out[5] = beamBlock.getColor().getTextureDiffuseColor() & 0x00FFFFFF;
+                return TINT_NONE;
+            }
+        }
+
+        if (state.is(Blocks.SNOW) || state.is(Blocks.SNOW_BLOCK)) {
+            out[5] = 0xF2F6FC;
+            return TINT_NONE;
+        }
+
+        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && !fluidState.isEmpty() && fluidState.is(FluidTags.WATER)) {
+            out[5] = 0x3F76E4;
+            return TINT_WATER;
+        }
+
+        if (type == HybridConfig.VOXEL_TYPE_LEAVES) {
+            int mapCol = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+            out[6] = mapCol;
+            int staticLeafTint = resolveStaticLeafTint(state);
+            if (staticLeafTint != -1) {
+                out[5] = mapCol != 0 ? lerpRgb24(staticLeafTint, mapCol, 0.25f) : staticLeafTint;
+                return TINT_NONE;
+            }
+            if (!state.is(Blocks.CHERRY_LEAVES)
+                    && !state.is(Blocks.AZALEA_LEAVES)
+                    && !state.is(Blocks.FLOWERING_AZALEA_LEAVES)) {
+                out[5] = 0x489030;
+                return TINT_FOLIAGE;
+            }
+            out[5] = mapCol != 0 ? mapCol : defaultRgbForType(type);
+            return TINT_NONE;
+        }
+
+        if (isBiomeTintedBlock(state)) {
+            int mapCol = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+            out[6] = mapCol;
+            if (state.is(Blocks.VINE)) {
+                out[5] = 0x489030;
+                return TINT_FOLIAGE;
+            }
+            if (state.is(Blocks.LILY_PAD)) {
+                out[5] = mapCol != 0 ? lerpRgb24(0x208030, mapCol, 0.25f) : 0x208030;
+                return TINT_NONE;
+            }
+            out[5] = 0x7CBD6B;
+            return state.is(Blocks.GRASS_BLOCK) ? TINT_GRASS_BLOCK : TINT_GRASS;
+        }
+
+        out[5] = lookupStaticMapColor(state, type);
+        return TINT_NONE;
+    }
+
+    private static int lookupStaticMapColor(BlockState state, int type) {
+        Integer cached = STATIC_COLOR_CACHE.get(state);
+        if (cached != null) {
+            return cached;
+        }
+        int col = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+        if (col == 0) {
+            col = defaultRgbForType(type);
+        }
+        STATIC_COLOR_CACHE.putIfAbsent(state, col);
+        return col;
     }
 
     private static int resolveStaticLeafTint(BlockState state) {
@@ -626,8 +650,8 @@ public final class VoxelBlockClassifier {
                 : (type == HybridConfig.VOXEL_TYPE_TRANSPARENT ? 0xA8D8EA : 0x989898);
     }
 
-    private static int resolveTintedRgb24(Entry entry, RenderRegion region, BlockPos pos) {
-        switch (entry.tintKind) {
+    private static int resolveTintedRgb24(byte tintKind, int mapCol, int staticRgb24, RenderRegion region, BlockPos pos) {
+        switch (tintKind) {
             case TINT_WATER -> {
                 try {
                     return BiomeColors.getAverageWaterColor(region, pos) & 0x00FFFFFF;
@@ -642,7 +666,7 @@ public final class VoxelBlockClassifier {
                 } catch (Exception ignored) {
                     tint = 0x489030;
                 }
-                return entry.mapCol != 0 ? lerpRgb24(tint, entry.mapCol, 0.25f) : tint;
+                return mapCol != 0 ? lerpRgb24(tint, mapCol, 0.25f) : tint;
             }
             case TINT_GRASS -> {
                 int tint;
@@ -651,7 +675,7 @@ public final class VoxelBlockClassifier {
                 } catch (Exception ignored) {
                     tint = 0x7CBD6B;
                 }
-                return entry.mapCol != 0 ? lerpRgb24(tint, entry.mapCol, 0.25f) : tint;
+                return mapCol != 0 ? lerpRgb24(tint, mapCol, 0.25f) : tint;
             }
             case TINT_GRASS_BLOCK -> {
                 int tint;
@@ -660,11 +684,11 @@ public final class VoxelBlockClassifier {
                 } catch (Exception ignored) {
                     tint = 0x7CBD6B;
                 }
-                int rgb = entry.mapCol != 0 ? lerpRgb24(tint, entry.mapCol, 0.25f) : tint;
+                int rgb = mapCol != 0 ? lerpRgb24(tint, mapCol, 0.25f) : tint;
                 return lerpRgb24(rgb, 0x79553A, 0.55f);
             }
             default -> {
-                return entry.staticRgb24;
+                return staticRgb24;
             }
         }
     }
@@ -748,106 +772,28 @@ public final class VoxelBlockClassifier {
     }
 
     private static int classifyAndPackLive(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos, int[] outExtra) {
+        int[] scratch = SCRATCH_TL.get();
+        int result = classifyVoxel(state, fluidState, region, pos, scratch);
         if (outExtra != null) {
             if (outExtra.length >= 1) {
-                outExtra[0] = VoxelSectionData.FULL_AABB;
+                outExtra[0] = scratch[2];
             }
             if (outExtra.length >= 2) {
-                outExtra[1] = 0;
+                outExtra[1] = scratch[3];
             }
             if (outExtra.length >= 3) {
-                outExtra[2] = 0;
+                outExtra[2] = scratch[4];
             }
         }
-
-        boolean hasFluid = !fluidState.isEmpty();
-        if (state.isAir() && !hasFluid) {
+        if (result == RESULT_SKIP) {
             return 0;
         }
-
-        boolean isLava = hasFluid && fluidState.is(FluidTags.LAVA);
-        int emission = resolveVoxelEmission(state, isLava);
-
-        int type;
-        if (state.is(Blocks.LIGHT)) {
-            if (emission <= 0 && !hasFluid) {
-                return 0;
-            }
-            // Do not emit solid occupancy for invisible light blocks.
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
-            if (emission > 0) {
-                return VoxelSectionData.packVoxel(type, emission, 0xFFF4DC);
-            }
-        } else if (emission > 0) {
-            type = HybridConfig.VOXEL_TYPE_EMISSIVE;
-            int specialSub = resolveSpecialEmissiveSubBits(state);
-            if (outExtra != null) {
-                if (outExtra.length >= 2 && specialSub != 0) {
-                    outExtra[1] = specialSub;
-                }
-                if (outExtra.length >= 3) {
-                    outExtra[2] = resolveFogParams(state, isLava);
-                }
-            }
-            if (!isLava) {
-                VoxelShape shape = state.getShape(region, pos);
-                if (!shape.isEmpty() && shape != Shapes.block()) {
-                    AABB box = shape.bounds();
-                    int aabb24 = packAabbFromBox(box);
-                    if (aabb24 != VoxelSectionData.FULL_AABB) {
-                        type = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
-                        if (outExtra != null && outExtra.length >= 2) {
-                            outExtra[0] = aabb24;
-                            if (specialSub == 0) {
-                                outExtra[1] = computeEmissiveSubBits(box);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid
-                && (state.is(Blocks.BARRIER)
-                        || state.is(Blocks.STRUCTURE_VOID)
-                        || (state.getCollisionShape(region, pos).isEmpty() && state.getShape(region, pos).isEmpty()))) {
-            return 0;
-        } else if (state.is(Blocks.POWDER_SNOW)) {
-            type = HybridConfig.VOXEL_TYPE_SOLID;
-        } else if (!hasFluid && state.isSolidRender()) {
-            // Fast path for ~95% of opaque full cubes (stone, deepslate, dirt, planks, ores):
-            // skips tag checks, ItemBlockRenderTypes HashMap lookup, collision shape, and AABB allocation.
-            type = HybridConfig.VOXEL_TYPE_SOLID;
-        } else if (state.is(BlockTags.LEAVES)) {
-            type = HybridConfig.VOXEL_TYPE_LEAVES;
-        } else if (state.getBlock() instanceof StainedGlassBlock
-                || state.getBlock() instanceof StainedGlassPaneBlock
-                || state.is(Blocks.TINTED_GLASS)) {
-            type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
-        } else if (isSeeThroughTransparent(state)) {
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        } else if (ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT
-                || (hasFluid && state.getCollisionShape(region, pos).isEmpty())) {
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        } else if (!state.is(Blocks.SNOW) && state.getCollisionShape(region, pos).isEmpty()) {
-            // Non-solid cross foliage (short grass, ferns, flowers, rails) should not cast 1m solid voxel shadows.
-            type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
-        } else {
-            type = HybridConfig.VOXEL_TYPE_SOLID;
-            VoxelShape shape = state.getShape(region, pos);
-            if (!shape.isEmpty() && shape != Shapes.block()) {
-                int[] partialOut = new int[2];
-                classifyPartialShape(shape, partialOut);
-                type = partialOut[0];
-                if (type != HybridConfig.VOXEL_TYPE_SOLID && outExtra != null && outExtra.length >= 1) {
-                    outExtra[0] = partialOut[1];
-                }
-            }
-        }
-
-        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && hasFluid && fluidState.is(FluidTags.WATER)
-                && outExtra != null && outExtra.length >= 1) {
-            outExtra[0] = VoxelSectionData.FULL_AABB | 1;
-        }
-        int rgb24 = resolveRgb24(state, fluidState, region, pos, type);
+        int type = scratch[0];
+        int emission = scratch[1];
+        byte tintKind = resolveStaticOrTintKind(state, fluidState, type, emission, scratch);
+        int rgb24 = (tintKind == TINT_NONE)
+                ? scratch[5]
+                : resolveTintedRgb24(tintKind, scratch[6], scratch[5], region, pos);
         return VoxelSectionData.packVoxel(type, emission, rgb24);
     }
 
@@ -861,104 +807,6 @@ public final class VoxelBlockClassifier {
             profile = CANDLE_FOG;
         }
         return profile != null ? VoxelSectionData.packFogParams(profile.strength(), profile.radius()) : 0;
-    }
-
-    private static int resolveRgb24(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos, int type) {
-        if (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
-            Integer override = EMISSIVE_COLOR_OVERRIDES.get(state.getBlock());
-            if (override != null) {
-                return override;
-            }
-        }
-
-        if (type == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
-            if (state.is(Blocks.TINTED_GLASS)) {
-                return 0x1C1824;
-            }
-            if (state.getBlock() instanceof BeaconBeamBlock beamBlock) {
-                return beamBlock.getColor().getTextureDiffuseColor() & 0x00FFFFFF;
-            }
-        }
-
-        if (state.is(Blocks.SNOW) || state.is(Blocks.SNOW_BLOCK)) {
-            return 0xF2F6FC;
-        }
-
-        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && !fluidState.isEmpty() && fluidState.is(FluidTags.WATER)) {
-            try {
-                return BiomeColors.getAverageWaterColor(region, pos) & 0x00FFFFFF;
-            } catch (Exception ignored) {
-                return 0x3F76E4;
-            }
-        }
-
-        if (type == HybridConfig.VOXEL_TYPE_LEAVES || isBiomeTintedBlock(state)) {
-            int tint = resolveBiomeTint(state, region, pos, type);
-            if (tint != -1) {
-                int rgb = tint & 0x00FFFFFF;
-                // Blend slightly toward block map color so birch/spruce/oak retain tonal variety.
-                int mapCol = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
-                if (mapCol != 0) {
-                    rgb = lerpRgb24(rgb, mapCol, 0.25f);
-                }
-                if (state.is(Blocks.GRASS_BLOCK)) {
-                    return lerpRgb24(rgb, 0x79553A, 0.55f);
-                }
-                return rgb;
-            }
-        }
-
-        Integer cached = STATIC_COLOR_CACHE.get(state);
-        if (cached != null) {
-            return cached;
-        }
-
-        int col = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
-        if (col == 0) {
-            col = (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) ? 0xFFCC77
-                    : (type == HybridConfig.VOXEL_TYPE_TRANSPARENT ? 0xA8D8EA : 0x989898);
-        }
-        STATIC_COLOR_CACHE.putIfAbsent(state, col);
-        return col;
-    }
-
-    private static int resolveBiomeTint(BlockState state, RenderRegion region, BlockPos pos, int type) {
-        if (type == HybridConfig.VOXEL_TYPE_LEAVES) {
-            if (state.is(Blocks.SPRUCE_LEAVES)) {
-                return 0x619961;
-            }
-            if (state.is(Blocks.BIRCH_LEAVES)) {
-                return 0x80A755;
-            }
-            if (state.is(Blocks.MANGROVE_LEAVES)) {
-                return 0x92C648;
-            }
-            if (state.is(Blocks.CHERRY_LEAVES)
-                    || state.is(Blocks.AZALEA_LEAVES)
-                    || state.is(Blocks.FLOWERING_AZALEA_LEAVES)) {
-                return -1;
-            }
-            try {
-                return BiomeColors.getAverageFoliageColor(region, pos) & 0x00FFFFFF;
-            } catch (Exception ignored) {
-                return 0x489030;
-            }
-        }
-        if (state.is(Blocks.VINE)) {
-            try {
-                return BiomeColors.getAverageFoliageColor(region, pos) & 0x00FFFFFF;
-            } catch (Exception ignored) {
-                return 0x489030;
-            }
-        }
-        if (state.is(Blocks.LILY_PAD)) {
-            return 0x208030;
-        }
-        try {
-            return BiomeColors.getAverageGrassColor(region, pos) & 0x00FFFFFF;
-        } catch (Exception ignored) {
-            return 0x7CBD6B;
-        }
     }
 
     private static boolean isSeeThroughTransparent(BlockState state) {
