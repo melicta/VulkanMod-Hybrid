@@ -1,5 +1,7 @@
-#include "fsr3_backend.hpp"
 #include "dlss_plugin_api.h"
+#include "fsr3_backend.hpp"
+#include "upscaler_types.hpp"
+#include "volk_loader_util.hpp"
 
 #include <dlfcn.h>
 #include <jni.h>
@@ -22,47 +24,9 @@ namespace {
 
 constexpr int32_t kMaxDimension = 16384;
 
-std::mutex g_volkMutex;
-bool g_volkInitialized = false;
-bool g_volkReady = false;
-VkInstance g_loadedInstance = VK_NULL_HANDLE;
-VkDevice g_loadedDevice = VK_NULL_HANDLE;
-
-void ensureVolkInit() {
-    std::lock_guard<std::mutex> lock(g_volkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-}
-
-void ensureInstanceLoaded(VkInstance instance) {
-    std::lock_guard<std::mutex> lock(g_volkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-    if (g_volkReady && instance != VK_NULL_HANDLE && g_loadedInstance != instance) {
-        volkLoadInstance(instance);
-        g_loadedInstance = instance;
-    }
-}
-
-void ensureDeviceLoaded(VkInstance instance, VkDevice device) {
-    std::lock_guard<std::mutex> lock(g_volkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-    if (g_volkReady && instance != VK_NULL_HANDLE && g_loadedInstance != instance) {
-        volkLoadInstance(instance);
-        g_loadedInstance = instance;
-    }
-    if (g_volkReady && device != VK_NULL_HANDLE && g_loadedDevice != device) {
-        volkLoadDevice(device);
-        g_loadedDevice = device;
-    }
-}
+using vkmod::upscaler::volk_util::ensureDeviceLoaded;
+using vkmod::upscaler::volk_util::ensureInstanceLoaded;
+using vkmod::upscaler::volk_util::ensureVolkInit;
 
 std::string toStdString(JNIEnv *env, jstring str) {
     if (env == nullptr || str == nullptr || env->ExceptionCheck()) {
@@ -204,7 +168,9 @@ void emitExtensionName(const char *extName, void *user) {
 }
 
 std::mutex g_contextMutex;
-std::unordered_map<jlong, std::shared_ptr<UpscalerContext>> g_contexts;
+// Intentionally heap-allocated for process lifetime so __cxa_finalize never destroys
+// UpscalerContext / calls vkDeviceWaitIdle against an already-destroyed VkDevice.
+auto *g_contexts = new std::unordered_map<jlong, std::shared_ptr<UpscalerContext>>();
 std::atomic<jlong> g_nextHandle{1};
 
 std::shared_ptr<UpscalerContext> findContext(jlong handle) {
@@ -212,14 +178,14 @@ std::shared_ptr<UpscalerContext> findContext(jlong handle) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(g_contextMutex);
-    auto it = g_contexts.find(handle);
-    return it != g_contexts.end() ? it->second : nullptr;
+    auto it = g_contexts->find(handle);
+    return it != g_contexts->end() ? it->second : nullptr;
 }
 
 jlong registerContext(std::shared_ptr<UpscalerContext> ctx) {
     const jlong handle = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_contextMutex);
-    g_contexts[handle] = std::move(ctx);
+    (*g_contexts)[handle] = std::move(ctx);
     return handle;
 }
 
@@ -237,7 +203,10 @@ JNIEXPORT jobjectArray JNICALL
 Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredInstanceExtensions(
         JNIEnv *env, jclass, jboolean wantDlss, jstring dlssPluginPath) {
     try {
-        ensureVolkInit();
+        if (!ensureVolkInit()) {
+            std::cerr << "[NativeUpscaler] volkInitialize failed" << std::endl;
+            return nullptr;
+        }
         std::vector<std::string> exts;
         if (wantDlss) {
             std::string pluginPath = toStdString(env, dlssPluginPath);
@@ -268,7 +237,10 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredDeviceExtensions(
     try {
         VkInstance instance = reinterpret_cast<VkInstance>(static_cast<uintptr_t>(vkInstanceHandle));
         VkPhysicalDevice physDevice = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(vkPhysicalDeviceHandle));
-        ensureInstanceLoaded(instance);
+        if (!ensureInstanceLoaded(instance)) {
+            std::cerr << "[NativeUpscaler] Failed to load Vulkan instance via volk" << std::endl;
+            return nullptr;
+        }
 
         std::vector<std::string> exts;
         exts.emplace_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -328,7 +300,10 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nCreateContext(
             std::cerr << "[NativeUpscaler] Null Vulkan handle in nCreateContext" << std::endl;
             return 0L;
         }
-        ensureDeviceLoaded(instance, device);
+        if (!ensureDeviceLoaded(instance, device)) {
+            std::cerr << "[NativeUpscaler] Failed to load Vulkan device via volk" << std::endl;
+            return 0L;
+        }
 
         auto ctx = std::make_shared<UpscalerContext>();
 
@@ -345,6 +320,7 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nCreateContext(
 
                 if (const VkmodDlssPluginApi *api = loadDlssPlugin(pluginPathStr)) {
                     VkmodDlssCreateDesc desc{};
+                    desc.struct_size = sizeof(VkmodDlssCreateDesc);
                     desc.instance = instance;
                     desc.physical_device = physDevice;
                     desc.device = device;
@@ -418,8 +394,15 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetActiveInfo(JNIEnv *env, jcla
         if (env == nullptr || env->ExceptionCheck()) {
             return nullptr;
         }
-        auto ctx = findContext(handle);
-        return env->NewStringUTF(ctx ? ctx->info.c_str() : "");
+        std::string infoCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_contextMutex);
+            auto it = g_contexts->find(handle);
+            if (it != g_contexts->end() && it->second) {
+                infoCopy = it->second->info;
+            }
+        }
+        return env->NewStringUTF(infoCopy.c_str());
     } catch (...) {
         return nullptr;
     }
@@ -528,6 +511,7 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
 
         if (ctx->activeMode == 2 && ctx->dlssApi != nullptr && ctx->dlssHandle != nullptr) {
             VkmodDlssDispatchDesc desc{};
+            desc.struct_size = sizeof(VkmodDlssDispatchDesc);
             desc.cmd = p.commandBuffer;
             desc.color_in = p.colorImage;
             desc.color_in_view = p.colorView;
@@ -578,12 +562,23 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nResizeContext(
             return JNI_FALSE;
         }
         if (ctx->activeMode == 2 && ctx->dlssApi != nullptr && ctx->dlssHandle != nullptr) {
-            return ctx->dlssApi->resize(
+            int ok = ctx->dlssApi->resize(
                     ctx->dlssHandle,
                     static_cast<uint32_t>(renderW),
                     static_cast<uint32_t>(renderH),
                     static_cast<uint32_t>(displayW),
-                    static_cast<uint32_t>(displayH)) != 0 ? JNI_TRUE : JNI_FALSE;
+                    static_cast<uint32_t>(displayH));
+            if (ok != 0) {
+                char infoBuf[256]{};
+                ctx->dlssApi->get_info(ctx->dlssHandle, infoBuf, sizeof(infoBuf));
+                infoBuf[sizeof(infoBuf) - 1] = '\0';
+                if (infoBuf[0] != '\0') {
+                    std::lock_guard<std::mutex> lock(g_contextMutex);
+                    ctx->info = infoBuf;
+                }
+                return JNI_TRUE;
+            }
+            return JNI_FALSE;
         }
         if (ctx->activeMode == 1 && ctx->fsr3) {
             return ctx->fsr3->resize(
@@ -609,12 +604,12 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDestroyContext(JNIEnv *, jclass
         std::shared_ptr<UpscalerContext> ctx;
         {
             std::lock_guard<std::mutex> lock(g_contextMutex);
-            auto it = g_contexts.find(handle);
-            if (it == g_contexts.end()) {
+            auto it = g_contexts->find(handle);
+            if (it == g_contexts->end()) {
                 return;
             }
             ctx = std::move(it->second);
-            g_contexts.erase(it);
+            g_contexts->erase(it);
         }
         ctx.reset();
     } catch (const std::exception &e) {

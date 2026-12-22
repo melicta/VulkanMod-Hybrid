@@ -1,57 +1,20 @@
 #include "dlss_backend.hpp"
 #include "dlss_plugin_api.h"
+#include "upscaler_types.hpp"
+#include "volk_loader_util.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
 namespace {
 
-std::mutex g_pluginVolkMutex;
-bool g_volkInitialized = false;
-bool g_volkReady = false;
-VkInstance g_loadedInstance = VK_NULL_HANDLE;
-VkDevice g_loadedDevice = VK_NULL_HANDLE;
-
-void ensureVolkInit() {
-    std::lock_guard<std::mutex> lock(g_pluginVolkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-}
-
-void ensureInstanceLoaded(VkInstance instance) {
-    std::lock_guard<std::mutex> lock(g_pluginVolkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-    if (g_volkReady && instance != VK_NULL_HANDLE && g_loadedInstance != instance) {
-        volkLoadInstance(instance);
-        g_loadedInstance = instance;
-    }
-}
-
-void ensureDeviceLoaded(VkInstance instance, VkDevice device) {
-    std::lock_guard<std::mutex> lock(g_pluginVolkMutex);
-    if (!g_volkInitialized) {
-        g_volkReady = (volkInitialize() == VK_SUCCESS);
-        g_volkInitialized = true;
-    }
-    if (g_volkReady && instance != VK_NULL_HANDLE && g_loadedInstance != instance) {
-        volkLoadInstance(instance);
-        g_loadedInstance = instance;
-    }
-    if (g_volkReady && device != VK_NULL_HANDLE && g_loadedDevice != device) {
-        volkLoadDevice(device);
-        g_loadedDevice = device;
-    }
-}
+using vkmod::upscaler::volk_util::ensureDeviceLoaded;
+using vkmod::upscaler::volk_util::ensureInstanceLoaded;
+using vkmod::upscaler::volk_util::ensureVolkInit;
 
 void copyInfoString(const std::string &src, char *outInfo, size_t infoCap) {
     if (outInfo == nullptr || infoCap == 0) {
@@ -69,7 +32,10 @@ void pluginGetRequiredInstanceExts(VkmodDlssExtEmitFn emit, void *user) {
         return;
     }
     try {
-        ensureVolkInit();
+        if (!ensureVolkInit()) {
+            std::cerr << "[DLSS Plugin] volkInitialize failed" << std::endl;
+            return;
+        }
         std::vector<std::string> exts = vkmod::upscaler::DlssBackend::queryRequiredInstanceExtensions();
         for (const auto &ext : exts) {
             emit(ext.c_str(), user);
@@ -87,7 +53,10 @@ void pluginGetRequiredDeviceExts(
         return;
     }
     try {
-        ensureInstanceLoaded(instance);
+        if (!ensureInstanceLoaded(instance)) {
+            std::cerr << "[DLSS Plugin] Failed to load Vulkan instance via volk" << std::endl;
+            return;
+        }
         std::vector<std::string> exts =
                 vkmod::upscaler::DlssBackend::queryRequiredDeviceExtensions(instance, physicalDevice);
         for (const auto &ext : exts) {
@@ -104,11 +73,14 @@ VkmodDlssHandle pluginCreate(const VkmodDlssCreateDesc *desc, char *outInfo, siz
     if (outInfo != nullptr && infoCap > 0) {
         outInfo[0] = '\0';
     }
-    if (desc == nullptr) {
+    if (desc == nullptr || desc->struct_size < sizeof(VkmodDlssCreateDesc)) {
         return nullptr;
     }
     try {
-        ensureDeviceLoaded(desc->instance, desc->device);
+        if (!ensureDeviceLoaded(desc->instance, desc->device)) {
+            std::cerr << "[DLSS Plugin] Failed to load Vulkan device via volk" << std::endl;
+            return nullptr;
+        }
 
         vkmod::upscaler::DlssInitConfig cfg{};
         cfg.instance = desc->instance;
@@ -160,7 +132,7 @@ int pluginResize(
 }
 
 int pluginDispatch(VkmodDlssHandle handle, const VkmodDlssDispatchDesc *desc) {
-    if (handle == nullptr || desc == nullptr) {
+    if (handle == nullptr || desc == nullptr || desc->struct_size < sizeof(VkmodDlssDispatchDesc)) {
         return 0;
     }
     try {

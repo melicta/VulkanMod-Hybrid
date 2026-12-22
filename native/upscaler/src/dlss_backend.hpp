@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fsr3_backend.hpp"
+#include "upscaler_types.hpp"
 
 #include <string>
 #include <vector>

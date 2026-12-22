@@ -191,6 +191,7 @@ add_library(vulkanmod_upscaler SHARED
 set_target_properties(vulkanmod_upscaler PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "vulkanmod_upscaler"
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
 )
 
 target_compile_definitions(vulkanmod_upscaler PRIVATE
@@ -198,6 +199,8 @@ target_compile_definitions(vulkanmod_upscaler PRIVATE
 )
 
 target_compile_options(vulkanmod_upscaler PRIVATE
+    -Wall
+    -Wextra
     -ffunction-sections
     -fdata-sections
     -fvisibility=hidden
@@ -212,11 +215,14 @@ target_link_options(vulkanmod_upscaler PRIVATE
     -Wl,--gc-sections
     -Wl,-z,relro,-z,now
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
-    -Wl,-s
+    $<$<CONFIG:Release>:-Wl,-s>
 )
 
 target_include_directories(vulkanmod_upscaler PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_include_directories(vulkanmod_upscaler SYSTEM PRIVATE
     "${VOLK_DIR}"
     "${Vulkan_INCLUDE_DIR}"
     "${FFX_API_DIR}/include"
@@ -244,6 +250,7 @@ if(VULKANMOD_BUILD_DLSS_PLUGIN)
         set_target_properties(vulkanmod_dlss_plugin PROPERTIES
             PREFIX "lib"
             OUTPUT_NAME "vulkanmod_dlss_plugin"
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
         )
 
         target_compile_definitions(vulkanmod_dlss_plugin PRIVATE
@@ -252,6 +259,8 @@ if(VULKANMOD_BUILD_DLSS_PLUGIN)
         )
 
         target_compile_options(vulkanmod_dlss_plugin PRIVATE
+            -Wall
+            -Wextra
             -ffunction-sections
             -fdata-sections
             -fvisibility=hidden
@@ -266,11 +275,16 @@ if(VULKANMOD_BUILD_DLSS_PLUGIN)
             -Wl,--gc-sections
             -Wl,-z,relro,-z,now
             "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
-            -Wl,-s
+            $<$<CONFIG:Release>:-Wl,-s>
         )
 
+        # src/ includes src/prism/all_extern.hpp, a minimal header shim forwarding
+        # to <volk.h> for the patched NGX headers in the read-only Radiante checkout.
         target_include_directories(vulkanmod_dlss_plugin PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        )
+
+        target_include_directories(vulkanmod_dlss_plugin SYSTEM PRIVATE
             "${VOLK_DIR}"
             "${Vulkan_INCLUDE_DIR}"
             "${DLSS_DIR}/include"

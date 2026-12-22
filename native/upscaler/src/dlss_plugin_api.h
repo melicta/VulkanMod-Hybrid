@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define VKMOD_DLSS_PLUGIN_ABI_VERSION 1u
+#define VKMOD_DLSS_PLUGIN_ABI_VERSION 2u
 
 #if defined(_WIN32)
 #  if defined(VKMOD_DLSS_PLUGIN_BUILD)
@@ -25,6 +25,7 @@ typedef void *VkmodDlssHandle;
 typedef void (*VkmodDlssExtEmitFn)(const char *ext_name, void *user);
 
 typedef struct VkmodDlssCreateDesc {
+    uint32_t struct_size;
     VkInstance instance;
     VkPhysicalDevice physical_device;
     VkDevice device;
@@ -41,6 +42,7 @@ typedef struct VkmodDlssCreateDesc {
 } VkmodDlssCreateDesc;
 
 typedef struct VkmodDlssDispatchDesc {
+    uint32_t struct_size;
     VkCommandBuffer cmd;
     VkImage color_in;
     VkImageView color_in_view;

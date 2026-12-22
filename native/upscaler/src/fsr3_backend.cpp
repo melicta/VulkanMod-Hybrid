@@ -5,10 +5,9 @@
 #include <ffx_api/vk/ffx_api_vk.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cfloat>
-#include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -40,20 +39,23 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fsrGetDeviceProcAddr(VkDevice device, c
     return nullptr;
 }
 
+std::string toNarrow(const wchar_t *ws) {
+    if (ws == nullptr) {
+        return {};
+    }
+    std::string out;
+    for (; *ws != L'\0'; ++ws) {
+        char32_t c = static_cast<char32_t>(*ws);
+        out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    }
+    return out;
+}
+
 void fsrMessageCallback(uint32_t type, const wchar_t *message) {
     const char *kind = type == FFX_API_MESSAGE_TYPE_ERROR ? "ERROR"
                        : type == FFX_API_MESSAGE_TYPE_WARNING ? "WARNING"
                                                               : "INFO";
-    std::array<char, 1024> buf{};
-    if (message != nullptr) {
-        size_t written = std::wcstombs(buf.data(), message, buf.size() - 1);
-        if (written == static_cast<size_t>(-1)) {
-            buf[0] = '\0';
-        } else {
-            buf[written] = '\0';
-        }
-    }
-    std::cerr << "[FSR3 " << kind << "] " << buf.data() << std::endl;
+    std::cerr << "[FSR3 " << kind << "] " << toNarrow(message) << std::endl;
 }
 
 FfxApiSurfaceFormat toFfxFormat(VkFormat format) {
@@ -228,7 +230,12 @@ bool Fsr3Backend::resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, 
 }
 
 bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
-    if (context_ == nullptr || params.commandBuffer == VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> lock(g_fsrLifecycleMutex);
+    if (!initialized_ || context_ == nullptr || params.commandBuffer == VK_NULL_HANDLE ||
+        params.renderWidth == 0 || params.renderHeight == 0 ||
+        params.displayWidth == 0 || params.displayHeight == 0 ||
+        params.renderWidth > maxRenderWidth_ || params.renderHeight > maxRenderHeight_ ||
+        params.displayWidth > maxDisplayWidth_ || params.displayHeight > maxDisplayHeight_) {
         return false;
     }
 
@@ -264,14 +271,15 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
     desc.motionVectorScale = {params.mvScaleX, params.mvScaleY};
     desc.renderSize = {params.renderWidth, params.renderHeight};
     desc.upscaleSize = {params.displayWidth, params.displayHeight};
-    desc.enableSharpening = params.sharpness > 0.001f;
-    desc.sharpness = std::clamp(params.sharpness, 0.0f, 1.0f);
-    desc.frameTimeDelta = std::max(1.0f, params.frameTimeMs);
-    desc.preExposure = std::max(0.001f, params.preExposure);
+    const float sharpness = std::isfinite(params.sharpness) ? params.sharpness : 0.0f;
+    desc.enableSharpening = sharpness > 0.001f;
+    desc.sharpness = sharpness;
+    desc.frameTimeDelta = std::isfinite(params.frameTimeMs) ? params.frameTimeMs : 16.67f;
+    desc.preExposure = std::isfinite(params.preExposure) ? params.preExposure : 1.0f;
     desc.reset = params.reset;
-    desc.cameraNear = std::max(0.001f, params.cameraNear);
+    desc.cameraNear = std::isfinite(params.cameraNear) ? std::max(0.001f, params.cameraNear) : 0.05f;
     desc.cameraFar = FLT_MAX;
-    desc.cameraFovAngleVertical = std::max(0.05f, params.fovVerticalRad);
+    desc.cameraFovAngleVertical = std::isfinite(params.fovVerticalRad) ? std::max(0.05f, params.fovVerticalRad) : 1.22173f;
     desc.viewSpaceToMetersFactor = 1.0f;
     desc.flags = 0;
 

@@ -36,7 +36,7 @@ auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
         Fn *func;
         Ret result{};
         std::exception_ptr exception;
-    } state{&fn};
+    } state{&fn, {}, nullptr};
 
     pthread_t thread{};
     pthread_attr_t attr{};
@@ -310,17 +310,23 @@ std::vector<std::string> DlssBackend::queryRequiredDeviceExtensions(VkInstance i
 }
 
 bool DlssBackend::init(const DlssInitConfig &config) {
-    destroy();
-
-    if (config.instance == VK_NULL_HANDLE || config.physicalDevice == VK_NULL_HANDLE ||
-        config.device == VK_NULL_HANDLE || config.graphicsQueue == VK_NULL_HANDLE ||
-        config.renderWidth == 0 || config.renderHeight == 0 ||
-        config.displayWidth == 0 || config.displayHeight == 0) {
+    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
+    const bool hasResources = (dlssHandle_ != nullptr || ngxParams_ != nullptr || device_ != VK_NULL_HANDLE);
+    const bool validConfig = !(config.instance == VK_NULL_HANDLE || config.physicalDevice == VK_NULL_HANDLE ||
+                               config.device == VK_NULL_HANDLE || config.graphicsQueue == VK_NULL_HANDLE ||
+                               config.renderWidth == 0 || config.renderHeight == 0 ||
+                               config.displayWidth == 0 || config.displayHeight == 0);
+    if (!hasResources && !validConfig) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
     return runOnLargeStack([&]() -> bool {
+        if (hasResources) {
+            destroyOnCurrentStack();
+        }
+        if (!validConfig) {
+            return false;
+        }
         if (config.appDataDir.empty()) {
             std::cerr << "[DLSS] appDataDir must be non-empty" << std::endl;
             return false;
@@ -422,7 +428,6 @@ bool DlssBackend::init(const DlssInitConfig &config) {
             return false;
         }
 
-        presetName_ = "E";
         presetCode_ = parsePresetCode(config.dlssPreset, searchDirs, &presetName_);
         graphicsQueueFamily_ = config.graphicsQueueFamily;
         graphicsQueue_ = config.graphicsQueue;
@@ -488,6 +493,17 @@ bool DlssBackend::createDlssFeatureOnCurrentStack(
     if (NVSDK_NGX_FAILED(res) && presetCode_ != static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default)) {
         std::cerr << "[DLSS] Preset " << presetName_ << " rejected (" << toNarrow(GetNGXResultAsString(res))
                   << "), retrying Default preset" << std::endl;
+        if (dlssHandle_ != nullptr) {
+            NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+            dlssHandle_ = nullptr;
+        }
+        vkEndCommandBuffer(cmd);
+        if (vkResetCommandPool(device_, tempPool, 0) != VK_SUCCESS ||
+            vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+            std::cerr << "[DLSS] Failed resetting command pool for Default preset retry" << std::endl;
+            vkDestroyCommandPool(device_, tempPool, nullptr);
+            return false;
+        }
         presetName_ = "Default";
         presetCode_ = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
         applyDlssPresetHints(ngxParams_, presetCode_);
@@ -529,15 +545,22 @@ bool DlssBackend::createDlssFeatureOnCurrentStack(
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
     VkResult submitRes = vkQueueSubmit(graphicsQueue_, 1, &submitInfo, fence);
+    VkResult waitRes = VK_SUCCESS;
     if (submitRes == VK_SUCCESS) {
-        vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        waitRes = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
     }
     vkDestroyFence(device_, fence, nullptr);
     vkDestroyCommandPool(device_, tempPool, nullptr);
-    if (submitRes != VK_SUCCESS) {
-        std::cerr << "[DLSS] vkQueueSubmit failed during DLSS feature create: " << submitRes << std::endl;
-        NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
-        dlssHandle_ = nullptr;
+    if (submitRes != VK_SUCCESS || waitRes != VK_SUCCESS) {
+        if (submitRes != VK_SUCCESS) {
+            std::cerr << "[DLSS] vkQueueSubmit failed during DLSS feature create: " << submitRes << std::endl;
+        } else {
+            std::cerr << "[DLSS] vkWaitForFences failed during DLSS feature create: " << waitRes << std::endl;
+        }
+        if (dlssHandle_ != nullptr) {
+            NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+            dlssHandle_ = nullptr;
+        }
         return false;
     }
 
@@ -575,7 +598,8 @@ bool DlssBackend::resize(uint32_t renderW, uint32_t renderH, uint32_t displayW, 
 }
 
 bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
-    if (dlssHandle_ == nullptr || ngxParams_ == nullptr || params.commandBuffer == VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> lock(g_dlssLifecycleMutex);
+    if (!initialized_ || dlssHandle_ == nullptr || ngxParams_ == nullptr || params.commandBuffer == VK_NULL_HANDLE) {
         return false;
     }
 
@@ -592,13 +616,13 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
         params.outImage, params.outView, params.outFormat,
         params.displayWidth, params.displayHeight, VK_IMAGE_ASPECT_COLOR_BIT, true);
 
-    const float clampedSharpness = std::isfinite(params.sharpness)
-            ? std::clamp(params.sharpness, 0.0f, 1.0f)
-            : 0.0f;
+    const float sharpness = std::isfinite(params.sharpness) ? params.sharpness : 0.0f;
+    const float preExposure = std::isfinite(params.preExposure) ? params.preExposure : 1.0f;
+    const float frameTimeMs = std::isfinite(params.frameTimeMs) ? params.frameTimeMs : 16.67f;
     NVSDK_NGX_VK_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = &colorRes;
     eval.Feature.pInOutput = &outRes;
-    eval.Feature.InSharpness = clampedSharpness;
+    eval.Feature.InSharpness = sharpness;
     eval.pInDepth = &depthRes;
     eval.pInMotionVectors = &mvRes;
     eval.InJitterOffsetX = params.jitterX;
@@ -607,9 +631,9 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     eval.InReset = params.reset ? 1 : 0;
     eval.InMVScaleX = params.mvScaleX;
     eval.InMVScaleY = params.mvScaleY;
-    eval.InPreExposure = std::max(0.001f, params.preExposure);
-    eval.InFrameTimeDeltaInMsec = std::max(1.0f, params.frameTimeMs);
-    ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, clampedSharpness);
+    eval.InPreExposure = preExposure;
+    eval.InFrameTimeDeltaInMsec = frameTimeMs;
+    ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, sharpness);
 
     NVSDK_NGX_Result res = NGX_VULKAN_EVALUATE_DLSS_EXT(params.commandBuffer, dlssHandle_, ngxParams_, &eval);
     if (NVSDK_NGX_FAILED(res)) {

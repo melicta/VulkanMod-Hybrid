@@ -144,40 +144,6 @@ public final class NativeUpscaler {
             int displayHeight,
             String appDataDir,
             String dlssLibDir,
-            String dlssPreset
-    ) {
-        return createContext(
-                requestedMode,
-                instance,
-                physicalDevice,
-                device,
-                queueFamilyIndex,
-                vkQueueHandle,
-                renderWidth,
-                renderHeight,
-                displayWidth,
-                displayHeight,
-                appDataDir,
-                dlssLibDir,
-                dlssPreset,
-                requestedMode == MODE_DLSS ? resolveDlssPluginPath() : "",
-                HybridConfig.NGX_DEBUG_LOGGING
-        );
-    }
-
-    public static long createContext(
-            int requestedMode,
-            VkInstance instance,
-            VkPhysicalDevice physicalDevice,
-            VkDevice device,
-            int queueFamilyIndex,
-            long vkQueueHandle,
-            int renderWidth,
-            int renderHeight,
-            int displayWidth,
-            int displayHeight,
-            String appDataDir,
-            String dlssLibDir,
             String dlssPreset,
             String dlssPluginPath,
             boolean enableNgxLogging
@@ -209,7 +175,11 @@ public final class NativeUpscaler {
     }
 
     public static String getActiveInfo(long handle) {
-        return (LOADED && handle != 0L) ? nGetActiveInfo(handle) : "";
+        if (!LOADED || handle == 0L) {
+            return "";
+        }
+        String info = nGetActiveInfo(handle);
+        return info != null ? info : "";
     }
 
     public static boolean dispatch(
