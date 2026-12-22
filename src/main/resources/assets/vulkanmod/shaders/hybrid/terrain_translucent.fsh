@@ -403,8 +403,9 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int
 }
 
 vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ, int dimMode, int fogMode, vec3 sunDir, vec3 envFogLin) {
-    vec3 haze;
-    return mix(haze, col, evalDistanceHorizonFade(uv, dist, froxelZ, dimMode, fogMode, sunDir, envFogLin, haze));
+    vec3 haze = vec3(0.0);
+    float farFade = evalDistanceHorizonFade(uv, dist, froxelZ, dimMode, fogMode, sunDir, envFogLin, haze);
+    return mix(haze, col, farFade);
 }
 
 void main() {
