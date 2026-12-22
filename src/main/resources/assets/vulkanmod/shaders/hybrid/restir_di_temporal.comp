@@ -45,6 +45,9 @@ bool sameMatClass(uint a, uint b) {
     if (a == 0u || b == 0u) {
         return false;
     }
+    if ((a == 8u) != (b == 8u)) {
+        return false;
+    }
     bool aFol = (a == 2u || a == 5u);
     bool bFol = (b == 2u || b == 5u);
     return aFol == bFol;
@@ -97,6 +100,17 @@ vec3 reconstructCamRelPos(vec2 uv, float depth) {
     return worldH.xyz / worldH.w;
 }
 
+float evalDirectionalEmitterWeight(vec3 lightPosGrid, vec3 lightToSurfDir) {
+    vec3 f = fract(lightPosGrid);
+    vec3 emitDir = vec3(0.0);
+    if (f.x < 0.08) emitDir.x = -1.0;
+    else if (f.x > 0.92) emitDir.x = 1.0;
+    else if (f.z < 0.08) emitDir.z = -1.0;
+    else if (f.z > 0.92) emitDir.z = 1.0;
+    else return 1.0;
+    return smoothstep(-0.02, 0.28, dot(lightToSurfDir, emitDir));
+}
+
 float evalTargetPDF(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 lightColor, float power, float radius) {
     vec3 toLight = lightPosCamRel - surfPos;
     float dist2 = dot(toLight, toLight);
@@ -110,13 +124,17 @@ float evalTargetPDF(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 
     if (ndotl <= 0.0) {
         return 0.0;
     }
+    float dirW = evalDirectionalEmitterWeight(lightPosCamRel + params.lightGridCamOffset.xyz, -L);
+    if (dirW <= 0.001) {
+        return 0.0;
+    }
 
     float rRatio = dist / max(radius, 1.0);
     float r4 = rRatio * rRatio * rRatio * rRatio;
     float window = clamp(1.0 - r4, 0.0, 1.0);
     window *= window;
 
-    float atten = (power * 0.25) / (dist2 + 0.65) * window;
+    float atten = (power * 0.25) / (dist2 + 0.65) * window * dirW;
     float lum = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 0.05);
     return lum * atten * ndotl;
 }
@@ -146,18 +164,22 @@ void main() {
     float sunElev = params.sunDirAndElev.w;
     float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * step(0.15, sunElev));
 
-    // Look up LightGrid cell for camRelPos.
+    // Look up LightGrid cell for camRelPos (bounds-check instead of clamping so distant blocks don't pull edge emitters).
     vec3 posGridLocal = camRelPos + params.lightGridCamOffset.xyz;
-    ivec3 relCell = clamp(ivec3(floor(posGridLocal * 0.5)), ivec3(0), ivec3(63, 31, 63));
-    ivec3 originCell = params.lightGridOriginCell.xyz;
-    ivec3 toroidalCell = ivec3(
-        (originCell.x + relCell.x) & 63,
-        (originCell.y + relCell.y) & 31,
-        (originCell.z + relCell.z) & 63
-    );
-    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    uint cellBase = cellFlat * 16u;
-    uint cellLightCount = min(cells[cellBase], 15u);
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    uint cellBase = 0u;
+    uint cellLightCount = 0u;
+    if (all(greaterThanEqual(relCell, ivec3(0))) && all(lessThan(relCell, ivec3(64, 32, 64)))) {
+        ivec3 originCell = params.lightGridOriginCell.xyz;
+        ivec3 toroidalCell = ivec3(
+            (originCell.x + relCell.x) & 63,
+            (originCell.y + relCell.y) & 31,
+            (originCell.z + relCell.z) & 63
+        );
+        uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+        cellBase = cellFlat * 16u;
+        cellLightCount = min(cells[cellBase], 15u);
+    }
 
     uint rng = hashUint(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ uint(params.voxelOriginMod.w) * 26699u ^ 0x9e3779b9u);
 

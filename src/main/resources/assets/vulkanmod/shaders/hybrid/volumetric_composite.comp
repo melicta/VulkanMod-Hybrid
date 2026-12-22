@@ -124,23 +124,21 @@ vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
     float sunAlign = max(dot(rayDir, sunDir), 0.0);
     procSky += vec3(0.85, 0.38, 0.14) * (twilight * pow(sunAlign, 4.0) * pow(1.0 - upMask, 2.5) * 0.65);
 
-    // Sun Mie glow & solar disc
+    // Sun Mie glow & solar disc (or subtle procedural moon disc at night)
     if (rawElev > -0.05) {
         float sunGlow = pow(sunAlign, 48.0) * 0.45 + pow(sunAlign, 512.0) * 14.0;
         procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunGlow * 0.35);
+    } else if (rawElev < -0.02) {
+        float moonDisc = smoothstep(0.9991, 0.9996, sunAlign) * 1.35 + pow(sunAlign, 96.0) * 0.14;
+        procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * moonDisc);
     }
 
-    // Preserve vanilla sky features (stars/sun/moon) above the horizon without painting a flat horizon band
-    // or doubling the procedural solar disc lobe.
+    // Preserve vanilla sky features (stars) above the horizon without painting a flat horizon band.
+    // Vanilla sun and moon are cancelled by SkyRendererMixin when hybrid mode is enabled.
     if (albedoSample.a > 0.001) {
         vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
         float skyVanillaMask = smoothstep(0.05, 0.22, rayDir.y);
-        float vanillaBlend = 0.25 * skyVanillaMask;
-        if (rawElev > 0.0) {
-            float sunMask = 1.0 - smoothstep(0.985, 0.996, dot(rayDir, sunDir));
-            vanillaBlend *= sunMask;
-        }
-        procSky = mix(procSky, vanillaLin, vanillaBlend);
+        procSky = mix(procSky, vanillaLin, 0.25 * skyVanillaMask);
     }
     return procSky;
 }
@@ -169,7 +167,9 @@ void main() {
     vec3 rayDir;
     float fogSliceW;
     float worldDist = 0.0;
+    float cylDist = 0.0;
     float extraDist = 0.0;
+    uint matId = 0u;
     bool isSky = (depth >= 0.999999);
     int envFlags = params.voxelOriginMod.w;
     int dimMode = envFlags & 0xF;
@@ -237,7 +237,7 @@ void main() {
         fogSliceW = maxFroxelW;
     } else {
         vec4 nm = texelFetch(gNormalMat, px, 0);
-        uint matId = uint(floor(nm.a + 0.001));
+        matId = uint(floor(nm.a + 0.001));
         vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
 
         if (matId == 0u) {
@@ -263,6 +263,7 @@ void main() {
 
         vec3 camRelPos = reconstructCamRelPos(uv, depth);
         worldDist = length(camRelPos);
+        cylDist = max(length(camRelPos.xz), abs(camRelPos.y));
         rayDir = camRelPos / max(worldDist, 1e-4);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
         extraDist = max(worldDist - farD, 0.0);
@@ -315,23 +316,27 @@ void main() {
             }
         } else if (dimMode == 1 || dimMode == 2) {
             float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
-            float horizonStart = (dimMode == 1) ? (renderDistBlocks * 0.45) : (renderDistBlocks * 0.65);
-            if (worldDist > horizonStart) {
+            float fogEnd = max(renderDistBlocks - 16.0, 32.0);
+            float fogStart = (dimMode == 1) ? (fogEnd * 0.40) : (fogEnd * 0.55);
+            if (cylDist > fogStart) {
                 vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
                 vec3 horizonHaze = dimBackdrop * skyFog.a + skyFog.rgb;
-                float falloff = (dimMode == 1) ? 0.016 : 0.010;
-                float tailTrans = exp(-(worldDist - horizonStart) * falloff - extraDist * 0.004);
+                float t = clamp((cylDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
+                float s = t * t * (3.0 - 2.0 * t);
+                float tailTrans = (1.0 - s) * (1.0 - s * 0.35);
                 hdr = mix(horizonHaze, hdr, tailTrans);
             }
         } else {
             float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
-            float horizonStart = renderDistBlocks * 0.82;
-            if (worldDist > horizonStart) {
-                // Blend distant world/ocean smoothly toward exact horizon sky+fog color so chunk borders and far ridges have zero seam
+            float fogEnd = max(renderDistBlocks - 16.0, 32.0);
+            float fogStart = min(fogEnd * 0.68, max(fogEnd - 32.0, 16.0));
+            if (cylDist > fogStart) {
+                // Blend distant world smoothly toward exact sky+fog color reaching 0.0 at chunk border
                 vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
-                vec3 horizonDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.015), rayDir.z));
-                vec3 horizonHaze = evalAtmosphericSky(horizonDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
-                float tailTrans = exp(-(worldDist - horizonStart) * 0.0055 - extraDist * 0.0025);
+                vec3 horizonHaze = evalAtmosphericSky(rayDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
+                float t = clamp((cylDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
+                float s = t * t * (3.0 - 2.0 * t);
+                float tailTrans = (1.0 - s) * (1.0 - s * 0.35);
                 hdr = mix(horizonHaze, hdr, tailTrans);
             }
         }
@@ -349,6 +354,7 @@ void main() {
         (isnan(hdr.b) || isinf(hdr.b)) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
     );
 
-    // Alpha stores FSR3 reactive mask (0.0 for opaque pixels; translucent pass blends reactive weight into alpha).
-    imageStore(outHdrColor, px, vec4(hdr, 0.0));
+    // Alpha stores FSR3 reactive mask (0.0 for static opaque; entities get reactive weight; translucent blends on top).
+    float reactive = (!isSky && matId == 8u) ? 0.55 : 0.0;
+    imageStore(outHdrColor, px, vec4(hdr, reactive));
 }

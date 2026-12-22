@@ -71,11 +71,19 @@ void main() {
     vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
     vec2 ndcXY = vec2(fullUV.x * 2.0 - 1.0, 1.0 - fullUV.y * 2.0);
     bool isSky = (depth >= 0.999999);
-    vec4 worldH = params.invCurrMVP * vec4(ndcXY, isSky ? 0.5 : depth, 1.0);
-    vec3 camRel = worldH.xyz / worldH.w;
-    float camDist = length(camRel);
-    vec3 rayDir = camRel / max(camDist, 1e-6);
-    float tEnd = isSky ? MARCH_RANGE : min(camDist, MARCH_RANGE);
+    vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
+    vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
+    vec3 rayOrigin = 2.0 * nearP - midP; // exact bobbed eye offset (cancels bobView/bobHurt)
+    vec3 rawRay = midP - nearP;
+    vec3 rayDir = rawRay / max(length(rawRay), 1e-6);
+    float tEnd = MARCH_RANGE;
+    if (!isSky) {
+        vec4 worldH = params.invCurrMVP * vec4(ndcXY, depth, 1.0);
+        vec3 camRel = worldH.xyz / (abs(worldH.w) > 1e-6 ? worldH.w : 1.0);
+        tEnd = min(length(camRel - rayOrigin), MARCH_RANGE);
+    }
     int envFlags = params.voxelOriginMod.w;
     int dimMode = envFlags & 0xF;
     int fogMode = (envFlags >> 4) & 0xF;
@@ -97,7 +105,7 @@ void main() {
 
     for (int i = 0; i < MARCH_STEPS; ++i) {
         // Deterministic midpoint quadrature: step center (i + 0.5) / MARCH_STEPS.
-        vec3 pos = rayDir * ((float(i) + 0.5) * dt);
+        vec3 pos = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
         float worldY = params.camWorldPosAndTime.y + pos.y;
 
         float density;
@@ -113,9 +121,9 @@ void main() {
             density = 0.00065 + 0.0014 * heightMask;
         }
 
-        // Fade out before the toroidal wrap seam so unrelated cells never leak in.
-        vec3 margin = vec3(31.0, 15.0, 31.0) - abs(pos);
-        float edgeFade = smoothstep(0.0, 3.0, min(margin.x, min(margin.y, margin.z)));
+        // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
+        vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
+        float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
         if (edgeFade > 0.0) {
             vec3 field = sampleBlockFogField(pos) * edgeFade;
             accum += transmittance * field * (density * dt * INV_4PI * calibration);

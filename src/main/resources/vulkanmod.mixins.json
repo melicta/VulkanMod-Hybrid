@@ -49,6 +49,7 @@
     "render.RenderSetupAccessor",
     "render.RenderSystemMixin",
     "render.RenderTypeM",
+    "render.SkyRendererMixin",
     "render.biome.BiomeManagerM",
     "render.block.BakedQuadM",
     "render.buffer.VertexFormatMixin",

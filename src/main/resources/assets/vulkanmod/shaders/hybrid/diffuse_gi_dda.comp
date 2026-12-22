@@ -95,8 +95,7 @@ float evalSunShadowFast(vec3 camRelPos, vec3 hitNormal, float skyLight) {
     if (getDimMode() != 0) {
         return 0.0;
     }
-    float sunElev = params.sunDirAndElev.w;
-    if (sunElev <= -0.05) {
+    if (params.sunColorAndIntensity.w <= 0.001) {
         return 0.0;
     }
     vec4 sc = params.shadowVP * vec4(camRelPos + hitNormal * 0.06, 1.0);
@@ -386,11 +385,20 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         if (ndotl <= 0.0) {
             continue;
         }
+        vec3 lf = fract(l.posAndRadius.xyz);
+        float dirW = 1.0;
+        if (lf.x < 0.08) dirW = smoothstep(-0.02, 0.28, -L.x * -1.0);
+        else if (lf.x > 0.92) dirW = smoothstep(-0.02, 0.28, -L.x);
+        else if (lf.z < 0.08) dirW = smoothstep(-0.02, 0.28, -L.z * -1.0);
+        else if (lf.z > 0.92) dirW = smoothstep(-0.02, 0.28, -L.z);
+        if (dirW <= 0.001) {
+            continue;
+        }
         float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float window = clamp(1.0 - r4, 0.0, 1.0);
         window *= window;
-        float atten = window / (dist2 + 0.65);
+        float atten = window / (dist2 + 0.65) * dirW;
         vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.65 * ndotl * atten);
         float w = max(dot(contrib, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
         wSum += w;
@@ -418,8 +426,8 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
         return vec3(0.030, 0.024, 0.050);
     }
     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-    vec3 horizon = mix(vec3(0.025, 0.04, 0.09), vec3(0.45, 0.58, 0.78), dayFactor);
-    vec3 zenith = mix(vec3(0.012, 0.02, 0.06), vec3(0.24, 0.42, 0.74), dayFactor);
+    vec3 horizon = mix(vec3(0.065, 0.095, 0.175), vec3(0.45, 0.58, 0.78), dayFactor);
+    vec3 zenith = mix(vec3(0.035, 0.060, 0.130), vec3(0.24, 0.42, 0.74), dayFactor);
     vec3 sky = mix(horizon, zenith, clamp(rayDir.y * 0.8 + 0.2, 0.0, 1.0));
     vec3 caveFloor = vec3(0.006, 0.008, 0.012);
 
@@ -453,45 +461,53 @@ vec3 traceDiffuseRay(
         ivec2 fullPx, ivec2 renderSize, int frameCounter,
         float u1, float u2, float subPick, inout uint rng
 ) {
-    vec3 rayOrigin = camRelPos + N * 0.06;
+    float camDist = length(camRelPos);
+    float originBias = max(0.06, camDist * 0.0025);
+    vec3 rayOrigin = camRelPos + N * originBias;
     vec3 rayDir = sampleCosineHemisphere(N, u1, u2);
     if ((matId == 2u || matId == 5u) && subPick < 0.14) {
         rayDir = sampleCosineHemisphere(-N, u1, u2);
-        rayOrigin = camRelPos - N * 0.06;
+        rayOrigin = camRelPos - N * originBias;
     }
 
     // 1. 6-step Screen-Space Tracing (SST) for tight corner AO and near bounce bleeding
-    for (int s = 0; s < 6; ++s) {
-        float t = SST_STEPS[s];
-        vec3 sp = rayOrigin + rayDir * t;
-        vec4 clip = params.currJitteredVP * vec4(sp, 1.0);
-        if (clip.w <= 0.001) {
-            break;
-        }
-        vec3 ndc = clip.xyz / clip.w;
-        vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (any(lessThan(sUV, vec2(0.0))) || any(greaterThan(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
-            break;
-        }
+    // Skip SST on far/grazing pixels where D32F quantization exceeds the normal bias and triggers self-hits.
+    if (camDist < 48.0 && dot(rayDir, N) > 0.12) {
+        float minThick = max(0.015, camDist * 0.0015);
+        for (int s = 0; s < 6; ++s) {
+            float t = SST_STEPS[s];
+            vec3 sp = rayOrigin + rayDir * t;
+            vec4 clip = params.currJitteredVP * vec4(sp, 1.0);
+            if (clip.w <= 0.001) {
+                break;
+            }
+            vec3 ndc = clip.xyz / clip.w;
+            vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (any(lessThan(sUV, vec2(0.0))) || any(greaterThan(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+                break;
+            }
 
-        ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
-        if (sPx == fullPx) {
-            continue;
-        }
-        float sDepth = texelFetch(gDepth, sPx, 0).r;
-        if (sDepth >= 0.999999) {
-            continue;
-        }
-        if (ndc.z > sDepth) {
-            vec3 hitPos = reconstructCamRelPos((vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
-            float thickness = length(sp) - length(hitPos);
-            if (thickness > 0.01 && thickness < 0.65) {
-                vec3 hitAlbedo = pow(max(texelFetch(gAlbedo, sPx, 0).rgb, vec3(0.0)), vec3(2.2));
-                vec3 hitDirect = texelFetch(directIrradiance, sPx, 0).rgb + texelFetch(blockIrradiance, sPx, 0).rgb;
-                vec3 hitEmit = texelFetch(gEmissive, sPx, 0).rgb;
-                vec3 hitWin = clamp(hitPos + params.voxelCamOffset.xyz - rayDir * 0.15, vec3(0.5), vec3(127.5));
-                vec3 hitIrc = sampleIrcAirOnly(hitWin, params.voxelOriginMod.xyz) * 0.95;
-                return bounceReflectance(hitAlbedo) * (hitDirect * 1.15 + hitIrc) + hitEmit;
+            ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+            if (sPx == fullPx) {
+                continue;
+            }
+            float sDepth = texelFetch(gDepth, sPx, 0).r;
+            if (sDepth >= 0.999999) {
+                continue;
+            }
+            if (ndc.z > sDepth) {
+                vec3 hitPos = reconstructCamRelPos((vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
+                float thickness = length(sp) - length(hitPos);
+                if (thickness > minThick && thickness < 0.65) {
+                    vec3 hitAlbedo = pow(max(texelFetch(gAlbedo, sPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                    vec3 hitDirect = texelFetch(directIrradiance, sPx, 0).rgb + texelFetch(blockIrradiance, sPx, 0).rgb;
+                    vec3 hitEmit = texelFetch(gEmissive, sPx, 0).rgb;
+                    vec3 hitWinRaw = hitPos + params.voxelCamOffset.xyz - rayDir * 0.15;
+                    vec3 hitIrc = (all(greaterThanEqual(hitWinRaw, vec3(0.5))) && all(lessThanEqual(hitWinRaw, vec3(127.5))))
+                        ? sampleIrcAirOnly(hitWinRaw, params.voxelOriginMod.xyz) * 0.95
+                        : vec3(0.0);
+                    return bounceReflectance(hitAlbedo) * (hitDirect * 1.15 + hitIrc) + hitEmit;
+                }
             }
         }
     }
@@ -578,8 +594,9 @@ vec3 traceDiffuseRay(
                             ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
                             : max(dot(surfN, sunDir), 0.0);
                         if (ndotl > 0.0) {
-                            float vis = evalSunShadowFast(hitCamRel, surfN, skyLight);
-                            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                            float vis = evalSunShadowFast(hitCamRel, surfN, min(skyLight, 0.25));
+                            float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
                         }
                     }
 
@@ -636,11 +653,13 @@ void main() {
     vec3 camRelPos = reconstructCamRelPos(fullUV, depth);
 
     uint rng = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ uint(frameCounter) * 14293u ^ 0x9e3779b9u);
-    int phase = frameCounter & 63;
-    float spatialHash1 = fract(52.9829189 * fract(dot(vec2(giPx), vec2(0.06711056, 0.00583715))));
-    float spatialHash2 = fract(37.719 * fract(dot(vec2(giPx), vec2(0.09371, 0.02113))));
-    float u1 = fract(spatialHash1 + fract(float(phase) * 0.7548776662));
-    float u2 = fract(spatialHash2 + fract(float(phase) * 0.5698402910));
+    uint h1 = hashUint(uint(giPx.x) * 1664525u ^ uint(giPx.y) * 1013904223u ^ 0x68bc21ebu);
+    uint h2 = hashUint(h1 ^ 0x02e5be93u);
+    float seed1 = float(h1 & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    float seed2 = float(h2 & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    float phaseF = float(frameCounter & 1023);
+    float u1 = fract(seed1 + fract(phaseF * 0.7548776662));
+    float u2 = fract(seed2 + fract(phaseF * 0.5698402910));
 
     // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (64-frame R2 + blue-noise,
     // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
