@@ -876,6 +876,28 @@ public class VolumetricManager {
         return this.cloudNoise3D;
     }
 
+    public float getBlockFogAnchorX() {
+        return (float) (this.camCellX & (BlockFogManager.EXTENT_X - 1)) + this.camFracCellX;
+    }
+
+    public float getBlockFogAnchorY() {
+        return (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY;
+    }
+
+    public float getBlockFogAnchorZ() {
+        return (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ;
+    }
+
+    public VulkanImage getBlockFogVolume() {
+        return (this.blockFog != null && this.blockFog.isVolumeActive())
+                ? this.blockFog.getVolume()
+                : this.cloudNoise3D;
+    }
+
+    public boolean isBlockFogVolumeActive() {
+        return this.blockFog != null && this.blockFog.isVolumeActive();
+    }
+
     public boolean isUnderwaterOverworld() {
         return this.pendingUnderwater && this.pendingDimensionMode == ShadowMap.DIM_OVERWORLD;
     }

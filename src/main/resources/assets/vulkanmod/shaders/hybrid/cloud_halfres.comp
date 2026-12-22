@@ -99,7 +99,7 @@ void main() {
     float bottomY = params.fogParams.y;
     float topY = params.fogParams.z;
 
-    if (abs(rayDir.y) < 1e-4) {
+    if (abs(rayDir.y) < 0.004) {
         imageStore(outCloudCurr, giPx, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -178,9 +178,10 @@ void main() {
     }
 
     // Horizon distance fade so clouds blend gently into distant sky
-    float horizonFade = 1.0 - smoothstep(550.0, 1750.0, tEnter);
+    float horizonFade = (1.0 - smoothstep(550.0, 1750.0, tEnter)) * smoothstep(0.004, 0.045, abs(rayDir.y));
     vec4 currCloud = vec4(accumScatter * horizonFade, mix(1.0, transmittance, horizonFade));
-    float tHit = (tHitWeight > 1e-4) ? (tHitAccum / tHitWeight) : 500.0;
+    float midCloudDist = clamp((0.5 * (bottomY + topY) - camY) / max(abs(rayDir.y), 0.05), 80.0, 1200.0);
+    float tHit = (tHitWeight > 1e-4) ? (tHitAccum / tHitWeight) : midCloudDist;
 
     // Temporal reprojection using weighted cloud hit distance + camera delta
     if (params.lightGridOriginCell.w != 0) {

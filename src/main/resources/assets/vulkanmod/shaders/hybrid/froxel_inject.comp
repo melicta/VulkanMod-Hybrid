@@ -44,20 +44,25 @@ float phaseHG(float cosTheta, float g) {
     return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
-float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY) {
+float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        if (eyeSkyLight < 0.08 && worldY < 110.0) {
+            return 0.0;
+        }
         return (worldY < 60.0) ? smoothstep(0.05, 0.45, eyeSkyLight) : 1.0;
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
-    const float UP_DISTS[6] = float[](1.5, 3.5, 7.0, 12.0, 20.0, 32.0);
-    for (int i = 0; i < 6; ++i) {
-        vec3 sp = p + vec3(0.0, UP_DISTS[i], 0.0);
-        if (sp.y >= 128.0) {
+    int vx = int(floor(p.x));
+    int vy0 = int(floor(p.y));
+    int vz = int(floor(p.z));
+    // Dense 1-block upward march up to +24m catches 1-block cave ceilings, then 2-block steps to +56m.
+    for (int dy = 1; dy <= 56; dy += (dy < 24 ? 1 : 2)) {
+        int vy = vy0 + dy;
+        if (vy >= 128) {
             break;
         }
-        ivec3 vCoord = ivec3(floor(sp));
-        ivec3 texCoord = (vCoord + originMod) & 127;
+        ivec3 texCoord = (ivec3(vx, vy, vz) + originMod) & 127;
         uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
         if (occ != 0u) {
             uint vtype = occ >> 28u;
@@ -66,18 +71,34 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY) {
             }
         }
     }
+    if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
+        return 0.0;
+    }
     return 1.0;
 }
 
-float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
+float evalUnblockedSunFallback(float worldY, float eyeSkyLight) {
+    if (worldY < 58.0) {
+        return 0.0;
+    }
+    if (eyeSkyLight < 0.08 && worldY < 110.0) {
+        return 0.0;
+    }
+    if (worldY >= 96.0 || (worldY >= 64.0 && eyeSkyLight > 0.5)) {
+        return 1.0;
+    }
+    return 0.40;
+}
+
+float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    float worldY = params.camWorldPosAndTime.y + camRelPos.y;
     if (any(lessThan(p, vec3(-24.0))) || any(greaterThan(p, vec3(152.0)))) {
-        float worldY = params.camWorldPosAndTime.y + camRelPos.y;
-        return (worldY < 58.0) ? 0.0 : 0.40;
+        return evalUnblockedSunFallback(worldY, eyeSkyLight);
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
-    const float STEP_DISTS[8] = float[](1.0, 2.0, 3.5, 5.5, 8.5, 12.5, 18.0, 25.0);
-    for (int i = 0; i < 8; ++i) {
+    const float STEP_DISTS[12] = float[](0.8, 1.6, 2.6, 3.8, 5.2, 7.0, 9.5, 12.5, 16.5, 21.5, 28.0, 36.0);
+    for (int i = 0; i < 12; ++i) {
         vec3 sp = p + sunDir * STEP_DISTS[i];
         if (any(lessThan(sp, vec3(0.0))) || any(greaterThanEqual(sp, vec3(128.0)))) {
             break;
@@ -92,32 +113,31 @@ float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir) {
             }
         }
     }
-    float worldY = params.camWorldPosAndTime.y + camRelPos.y;
-    return (worldY < 58.0) ? 0.0 : 0.40;
+    return evalUnblockedSunFallback(worldY, eyeSkyLight);
 }
 
-float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
+float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     if (params.farShadowCamOffset.w < 0.5) {
-        return evalVoxelSunFallback(camRelPos, sunDir);
+        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
     }
     vec4 sc = params.shadowVP_far * vec4(camRelPos + params.farShadowCamOffset.xyz, 1.0);
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalVoxelSunFallback(camRelPos, sunDir);
+        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMapFar, suv).r;
     if (mapZ >= 0.99999) {
-        return evalVoxelSunFallback(camRelPos, sunDir);
+        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
     }
     float vis = ((ndc.z - 0.00055) <= mapZ) ? 1.0 : 0.0;
     float borderBlend = smoothstep(0.88, 1.0, max(edgeDist, ndc.z));
-    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir) : 0.0;
+    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight) : 0.0;
     return mix(vis, fallback, borderBlend);
 }
 
-float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
+float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     if (params.sunColorAndIntensity.w <= 0.001) {
         return 0.0;
     }
@@ -125,18 +145,18 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir) {
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalFarShadowSingleTap(camRelPos, sunDir);
+        return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     float mapZ = texture(shadowMap, suv).r;
     if (mapZ >= 0.99999) {
-        return evalFarShadowSingleTap(camRelPos, sunDir);
+        return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
     }
     float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
     float zFade = smoothstep(0.86, 1.0, ndc.z);
     float borderBlend = max(xyFade, zFade);
-    float fallback = (borderBlend > 0.001) ? evalFarShadowSingleTap(camRelPos, sunDir) : 0.0;
+    float fallback = (borderBlend > 0.001) ? evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight) : 0.0;
     return mix(vis, fallback, borderBlend);
 }
 
@@ -214,7 +234,7 @@ void main() {
                 ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.18, 0.28, 0.45), dayFactor) * 0.25;
             } else {
                 // Use 3D ceiling probe instead of eyeSkyLight (which drops to 0 at ~15m depth in open ocean).
-                float uwSky = evalCeilingSkyFactor(camRelPos, 1.0, worldY);
+                float uwSky = evalCeilingSkyFactor(camRelPos, 1.0, worldY, false);
                 density = 0.022;
                 float vertGrad = clamp(rayDir.y, -1.0, 1.0) * 0.35 + 0.65;
                 ambientFog = mix(vec3(0.002, 0.015, 0.036), vec3(0.0055, 0.048, 0.098), dayFactor) * vertGrad * mix(0.03, 1.0, uwSky);
@@ -238,12 +258,17 @@ void main() {
     } else {
         // Overworld: crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-        float sunVis = evalShadowSingleTap(camRelPos, sunDir);
+        float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
+        float sunVis = evalShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
         float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
         float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-        float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
-        float skyOpen = (sunVis < 0.01) ? evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY) : 1.0;
+        float skyOpen = (sunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0)
+                ? 1.0
+                : evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY, true);
+        if (eyeSkyLight < 0.15) {
+            sunVis *= skyOpen;
+        }
         density = 0.00065 + 0.0014 * heightMask;
         sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
         ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask) * skyOpen;

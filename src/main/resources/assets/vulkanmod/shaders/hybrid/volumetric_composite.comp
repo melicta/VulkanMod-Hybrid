@@ -85,8 +85,8 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
 
     vec3 weightedSum = vec3(0.0);
     float wSum = 0.0;
-    vec3 plainSum = vec3(0.0);
-    float plainWeight = 0.0;
+    vec3 scaledSum = vec3(0.0);
+    float scaledWeight = 0.0;
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(giSize) - 1);
@@ -94,21 +94,33 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
             float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
             // Sky pixels prefer taps that marched the full range; geometry pixels match distance
             // (both sides clamped to MARCH_RANGE so far-background vs foreground layers separate).
-            float depthWeight = isSky
-                    ? smoothstep(4.0, 16.0, s.a)
-                    : exp(-abs(s.a - refDist) * 1.5);
-            weightedSum += s.rgb * (bilinear * depthWeight);
-            wSum += bilinear * depthWeight;
-            plainSum += s.rgb * bilinear;
-            plainWeight += bilinear;
+            if (isSky) {
+                float depthWeight = smoothstep(4.0, 16.0, s.a);
+                weightedSum += s.rgb * (bilinear * depthWeight);
+                wSum += bilinear * depthWeight;
+                scaledSum += s.rgb * bilinear;
+                scaledWeight += bilinear;
+            } else {
+                float depthDiff = abs(s.a - refDist);
+                float depthWeight = (s.a <= refDist + 0.55)
+                        ? exp(-depthDiff * 1.15)
+                        : exp(-depthDiff * 2.2);
+                weightedSum += s.rgb * (bilinear * depthWeight);
+                wSum += bilinear * depthWeight;
+                float ratio = clamp(refDist / max(s.a, 0.20), 0.0, 1.0);
+                scaledSum += (s.rgb * ratio) * bilinear;
+                scaledWeight += bilinear;
+            }
         }
     }
-    // If no tap is near the matched depth layer (or the weight is negligible), fall back to
-    // plain bilinear so far surfaces stay smooth instead of amplifying noise.
-    if (wSum > 1e-3) {
-        return weightedSum / wSum;
+    vec3 scaled = scaledSum / max(scaledWeight, 1e-6);
+    if (isSky) {
+        return (wSum > 1e-3) ? (weightedSum / wSum) : scaled;
     }
-    return plainSum / max(plainWeight, 1e-6);
+    // Blend cleanly to distance-scaled foreground estimate across thin cutout edges (e.g. grass blades).
+    float matchConf = smoothstep(0.05, 0.35, wSum);
+    vec3 matched = (wSum > 1e-4) ? (weightedSum / wSum) : vec3(0.0);
+    return mix(scaled, matched, matchConf);
 }
 
 vec3 reconstructCamRelPos(vec2 uv, float depth) {
@@ -164,12 +176,13 @@ vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
         procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * moonDisc);
     }
 
-    // Preserve vanilla sky features (stars) above the horizon without painting a flat horizon band.
-    // Vanilla sun and moon are cancelled by SkyRendererMixin when hybrid mode is enabled.
-    if (albedoSample.a > 0.001) {
+    // Preserve vanilla stars only at night; never blend daytime vanilla sky-disc / clearColor
+    // (prevents 8-triangle disc seams and sky flashes under infinite far plane).
+    if (rawElev < -0.02 && albedoSample.a > 0.001) {
         vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
-        float skyVanillaMask = smoothstep(0.05, 0.22, rayDir.y);
-        procSky = mix(procSky, vanillaLin, 0.25 * skyVanillaMask);
+        float nightMask = smoothstep(-0.02, -0.10, rawElev) * smoothstep(0.05, 0.22, rayDir.y);
+        vec3 stars = max(vanillaLin - vec3(0.012), vec3(0.0));
+        procSky += stars * (nightMask * 0.85);
     }
     return procSky;
 }

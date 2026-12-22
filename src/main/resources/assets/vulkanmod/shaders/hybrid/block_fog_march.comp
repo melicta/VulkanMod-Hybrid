@@ -93,10 +93,14 @@ void main() {
     }
 
     ivec2 renderSize = params.renderAndGiSize.xy;
-    ivec2 fullPx = clamp(giPx * 2, ivec2(0), renderSize - 1);
-    float depth = texelFetch(gDepth, fullPx, 0).r;
+    ivec2 fp = giPx * 2;
+    float d00 = texelFetch(gDepth, clamp(fp + ivec2(0, 0), ivec2(0), renderSize - 1), 0).r;
+    float d10 = texelFetch(gDepth, clamp(fp + ivec2(1, 0), ivec2(0), renderSize - 1), 0).r;
+    float d01 = texelFetch(gDepth, clamp(fp + ivec2(0, 1), ivec2(0), renderSize - 1), 0).r;
+    float d11 = texelFetch(gDepth, clamp(fp + ivec2(1, 1), ivec2(0), renderSize - 1), 0).r;
+    float depth = max(max(d00, d10), max(d01, d11));
 
-    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec2 fullUV = (vec2(giPx) + 0.5) / vec2(giSize);
     vec2 ndcXY = vec2(fullUV.x * 2.0 - 1.0, 1.0 - fullUV.y * 2.0);
     bool isSky = (depth >= 0.999999);
     vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);

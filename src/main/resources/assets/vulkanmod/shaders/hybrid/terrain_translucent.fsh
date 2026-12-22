@@ -20,6 +20,7 @@ layout (binding = 0) uniform TranslucentUB {
     mat4 ModelViewMat;
     vec4 TranslucentEnvFog4;     // rgb = envFogColor (sRGB), w = nightVisionScale
     vec4 TranslucentEnvMeta4;    // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = renderDistBlocks
+    vec4 TranslucentBlockFog4;   // xyz = blockFogAnchor, w = calibration (0 when inactive)
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -33,6 +34,7 @@ layout (binding = 12) uniform sampler3D CloudNoise3D;
 layout (binding = 13) uniform usampler3D VoxelOccupancy;
 layout (binding = 14) uniform sampler2D BlockFogHalf;
 layout (binding = 15) uniform sampler3D VoxelAlbedoEmit;
+layout (binding = 16) uniform sampler3D BlockFogVolume;
 
 layout (binding = 9, std430) readonly buffer EmissiveLightsBuf {
     EmissiveLight lights[];
@@ -194,29 +196,157 @@ vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, f
     return normalize(Nw + rawN * (flatWeight / (max(dot(rawN, V), 0.0) + 0.001)));
 }
 
-// Fast 8-step voxel reflection fallback when SSR misses (dark caves/overhangs keep real dark rock color).
+// Exact 16-step 3D voxel DDA reflection fallback when SSR misses (cannot tunnel through 1-block walls).
 vec3 traceWaterVoxelRefl(vec3 originCamRel, vec3 R, float dayFactor, float skyLight, out float voxelSkyVis) {
     ivec3 originMod = ivec3(VoxelOriginMod.xyz);
-    const float DISTS[8] = float[](0.6, 1.3, 2.3, 3.8, 6.0, 9.5, 15.0, 24.0);
-    for (int i = 0; i < 8; ++i) {
-        vec3 sp = originCamRel + R * DISTS[i] + VoxelCamOffset.xyz;
-        if (any(lessThan(sp, vec3(0.0))) || any(greaterThanEqual(sp, vec3(128.0)))) {
+    vec3 p = originCamRel + VoxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        voxelSkyVis = 1.0;
+        return vec3(0.0);
+    }
+    ivec3 voxel = ivec3(floor(p));
+    ivec3 startVoxel = voxel;
+    ivec3 stepDir = ivec3(
+        R.x >= 0.0 ? 1 : -1,
+        R.y >= 0.0 ? 1 : -1,
+        R.z >= 0.0 ? 1 : -1
+    );
+    vec3 invR = vec3(
+        abs(R.x) > 1e-5 ? (1.0 / R.x) : 1e30,
+        abs(R.y) > 1e-5 ? (1.0 / R.y) : 1e30,
+        abs(R.z) > 1e-5 ? (1.0 / R.z) : 1e30
+    );
+    vec3 nextBoundary = vec3(
+        R.x >= 0.0 ? float(voxel.x + 1) : float(voxel.x),
+        R.y >= 0.0 ? float(voxel.y + 1) : float(voxel.y),
+        R.z >= 0.0 ? float(voxel.z + 1) : float(voxel.z)
+    );
+    vec3 tMax = vec3(
+        abs(R.x) > 1e-5 ? (nextBoundary.x - p.x) * invR.x : 1e30,
+        abs(R.y) > 1e-5 ? (nextBoundary.y - p.y) * invR.y : 1e30,
+        abs(R.z) > 1e-5 ? (nextBoundary.z - p.z) * invR.z : 1e30
+    );
+    vec3 tDelta = vec3(
+        abs(R.x) > 1e-5 ? abs(invR.x) : 1e30,
+        abs(R.y) > 1e-5 ? abs(invR.y) : 1e30,
+        abs(R.z) > 1e-5 ? abs(invR.z) : 1e30
+    );
+
+    for (int i = 0; i < 16; ++i) {
+        if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
             break;
         }
-        ivec3 tc = (ivec3(floor(sp)) + originMod) & 127;
+        ivec3 tc = (voxel + originMod) & 127;
         uint occ = texelFetch(VoxelOccupancy, tc, 0).r;
         if (occ != 0u) {
             uint vtype = occ >> 28u;
-            if (vtype != 3u && vtype != 7u) {
+            bool skipStart = (voxel == startVoxel) && (vtype == 0u || vtype == 3u);
+            if (!skipStart && vtype != 3u && vtype != 7u) {
                 vec4 ae = texelFetch(VoxelAlbedoEmit, tc, 0);
                 voxelSkyVis = 0.0;
                 return ae.rgb * (0.045 * mix(0.12, 1.0, dayFactor) * smoothstep(0.0, 0.45, skyLight) + 0.006)
-                        + ae.rgb * (ae.a * 2.5);
+                        + ae.rgb * (ae.a * 1.4);
             }
+        }
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            voxel.x += stepDir.x;
+            tMax.x += tDelta.x;
+        } else if (tMax.y <= tMax.z) {
+            voxel.y += stepDir.y;
+            tMax.y += tDelta.y;
+        } else {
+            voxel.z += stepDir.z;
+            tMax.z += tDelta.z;
         }
     }
     voxelSkyVis = 1.0;
     return vec3(0.0);
+}
+
+// Fast 28-step 3D voxel DDA visibility check for water LightGrid specular reflections.
+// Always skips startVoxel to prevent self-shadowing on slabs/snow/water edges.
+float traceWaterVoxelVis(vec3 startCamRel, vec3 targetCamRel) {
+    vec3 delta = targetCamRel - startCamRel;
+    float totalDist = length(delta);
+    if (totalDist <= 0.2) {
+        return 1.0;
+    }
+    vec3 rayDir = delta / totalDist;
+    float targetDist = totalDist - 0.1;
+    vec3 p = startCamRel + VoxelCamOffset.xyz;
+    vec3 tp = targetCamRel + VoxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        return 1.0;
+    }
+    ivec3 originMod = ivec3(VoxelOriginMod.xyz);
+    ivec3 voxel = ivec3(floor(p));
+    ivec3 startVoxel = voxel;
+    ivec3 targetVoxel = ivec3(floor(tp));
+    ivec3 stepDir = ivec3(
+        rayDir.x >= 0.0 ? 1 : -1,
+        rayDir.y >= 0.0 ? 1 : -1,
+        rayDir.z >= 0.0 ? 1 : -1
+    );
+    vec3 invDir = vec3(
+        abs(rayDir.x) > 1e-5 ? (1.0 / rayDir.x) : 1e30,
+        abs(rayDir.y) > 1e-5 ? (1.0 / rayDir.y) : 1e30,
+        abs(rayDir.z) > 1e-5 ? (1.0 / rayDir.z) : 1e30
+    );
+    vec3 nextBoundary = vec3(
+        rayDir.x >= 0.0 ? float(voxel.x + 1) : float(voxel.x),
+        rayDir.y >= 0.0 ? float(voxel.y + 1) : float(voxel.y),
+        rayDir.z >= 0.0 ? float(voxel.z + 1) : float(voxel.z)
+    );
+    vec3 tMax = vec3(
+        abs(rayDir.x) > 1e-5 ? (nextBoundary.x - p.x) * invDir.x : 1e30,
+        abs(rayDir.y) > 1e-5 ? (nextBoundary.y - p.y) * invDir.y : 1e30,
+        abs(rayDir.z) > 1e-5 ? (nextBoundary.z - p.z) * invDir.z : 1e30
+    );
+    vec3 tDelta = vec3(
+        abs(rayDir.x) > 1e-5 ? abs(invDir.x) : 1e30,
+        abs(rayDir.y) > 1e-5 ? abs(invDir.y) : 1e30,
+        abs(rayDir.z) > 1e-5 ? abs(invDir.z) : 1e30
+    );
+
+    float vis = 1.0;
+    float t = 0.0;
+    for (int i = 0; i < 28; ++i) {
+        if (voxel == targetVoxel || t >= targetDist) {
+            return vis;
+        }
+        if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
+            return vis;
+        }
+        if (voxel != startVoxel) {
+            ivec3 tc = (voxel + originMod) & 127;
+            uint occ = texelFetch(VoxelOccupancy, tc, 0).r;
+            if (occ != 0u) {
+                uint vtype = occ >> 28u;
+                if (vtype == 2u) {
+                    vis *= 0.45;
+                    if (vis < 0.05) {
+                        return 0.0;
+                    }
+                } else if (vtype != 3u && vtype != 6u && vtype != 7u) {
+                    return 0.0;
+                }
+            }
+        }
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            t = tMax.x;
+            voxel.x += stepDir.x;
+            tMax.x += tDelta.x;
+        } else if (tMax.y <= tMax.z) {
+            t = tMax.y;
+            voxel.y += stepDir.y;
+            tMax.y += tDelta.y;
+        } else {
+            t = tMax.z;
+            voxel.z += stepDir.z;
+            tMax.z += tDelta.z;
+        }
+    }
+    return vis;
 }
 
 // 4-ray diagonal-up open-air check (only called when skyGate < 0.99).
@@ -502,11 +632,11 @@ vec4 traceWaterSSR(vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, ve
     vec4 clipDir = MVP * vec4(R, 0.0);
     float ign = fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715))));
 
-    float stepLen = max(0.14, surfDist * 0.022);
+    float stepLen = max(0.10, surfDist * 0.016);
     float tPrev = 0.0;
     float tCurr = stepLen * (0.45 + 0.55 * ign);
 
-    for (int i = 0; i < 18; ++i) {
+    for (int i = 0; i < 20; ++i) {
         vec4 c = clip0 + clipDir * tCurr;
         if (c.w <= 0.05) {
             return vec4(0.0);
@@ -518,12 +648,12 @@ vec4 traceWaterSSR(vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, ve
         }
         float sceneD = textureLod(GDepth, suv, 0.0).r;
         if (sceneD < 0.999999 && ndc.z >= sceneD) {
-            // 5-step binary refinement between tPrev and tCurr
+            // 4-step binary refinement between tPrev and tCurr
             float lo = tPrev;
             float hi = tCurr;
             vec2 hitUV = suv;
             float hitD = sceneD;
-            for (int b = 0; b < 5; ++b) {
+            for (int b = 0; b < 4; ++b) {
                 float mid = 0.5 * (lo + hi);
                 vec4 cm = clip0 + clipDir * mid;
                 if (cm.w <= 0.05) {
@@ -547,8 +677,8 @@ vec4 traceWaterSSR(vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, ve
             vec3 hitCamRel = reconstructCamRel(hitUV, hitD);
             float rayDist = length(originCamRel + R * hi);
             float sceneDist = length(hitCamRel);
-            float thicknessTol = max(0.45, hi * 0.22);
-            if (abs(sceneDist - rayDist) < thicknessTol) {
+            float thicknessTol = max(0.20, min(hi * 0.085, 0.75));
+            if (rayDist >= sceneDist - 0.12 && (rayDist - sceneDist) < thicknessTol) {
                 float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
                 float edgeFade = smoothstep(0.0, 0.07, edge);
                 return vec4(textureLod(HdrOpaqueBg, hitUV, 0.0).rgb, edgeFade);
@@ -556,7 +686,7 @@ vec4 traceWaterSSR(vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, ve
             return vec4(0.0);
         }
         tPrev = tCurr;
-        stepLen *= 1.24;
+        stepLen *= 1.20;
         tCurr += stepLen;
     }
     return vec4(0.0);
@@ -615,8 +745,8 @@ float evalWaterSunGGX(vec3 N, vec3 V, vec3 L, float roughness) {
     return min((D * G * F) / max(4.0 * ndotv, 1e-4), 18.0);
 }
 
-// Specular shimmer from nearby LightGrid point lights (torches, lanterns, lava) on water.
-vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 N, vec3 V) {
+// Physical GGX specular glints from visible nearby LightGrid point lights on water.
+vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 rawN, vec3 Nw, vec3 V, float ssrAlpha) {
     int totalLights = int(LightGridOriginInfo.w + 0.5);
     if (totalLights <= 0) {
         return vec3(0.0);
@@ -648,7 +778,8 @@ vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 N, vec3 V) {
             continue;
         }
         EmissiveLight l = lights[lightIdx];
-        vec3 toL = (l.posAndRadius.xyz - LightGridCamOffset.xyz) - posCamRel;
+        vec3 lPosCamRel = l.posAndRadius.xyz - LightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - posCamRel;
         float dist2 = dot(toL, toL);
         float radius = l.posAndRadius.w;
         if (dist2 > radius * radius) {
@@ -656,18 +787,28 @@ vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 N, vec3 V) {
         }
         float dist = sqrt(max(dist2, 0.25));
         vec3 L = toL / dist;
-        float ndotl = max(dot(N, L), 0.0);
+        float ndotl = max(dot(Nw, L), 0.0);
         if (ndotl <= 0.0) {
             continue;
         }
-        vec3 H = normalize(V + L);
-        float spec = pow(max(dot(N, H), 0.0), 96.0);
+        float dirW = evalDirectionalEmitterWeight(l.posAndRadius.xyz, -L);
+        if (dirW <= 0.001) {
+            continue;
+        }
+        float ggx = evalWaterSunGGX(Nw, V, L, 0.065);
+        if (ggx <= 0.001) {
+            continue;
+        }
+        float vis = traceWaterVoxelVis(posCamRel + rawN * 0.08, lPosCamRel);
+        if (vis <= 0.001) {
+            continue;
+        }
         float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float win = clamp(1.0 - r4, 0.0, 1.0);
-        accum += l.colorAndPower.rgb * (l.colorAndPower.w * spec * win * win * 0.45 / max(dist2, 0.5));
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * vis * dirW * win * win * min(ggx, 8.0) * 0.065 / (dist2 + 0.65));
     }
-    return accum * scale;
+    return accum * (scale * (1.0 - ssrAlpha * 0.85));
 }
 
 // 6-step voxel water-thickness probe for vertical waterfall columns (avoids measuring 48m of air behind them).
@@ -719,6 +860,54 @@ vec3 sanitizeMul(vec3 m) {
         (isnan(m.g) || isinf(m.g)) ? 1.0 : clamp(m.g, 0.0, 1.0),
         (isnan(m.b) || isinf(m.b)) ? 1.0 : clamp(m.b, 0.0, 1.0)
     );
+}
+
+// 8-step midpoint march of the world-anchored BlockFogVolume from camera to the translucent surface,
+// matching block_fog_march.comp density/calibration so foreground light halos are never erased by water/glass.
+vec3 marchFrontBlockFog(vec3 camRelPos, float surfDist, int dimMode, int fogMode, bool isUnderwater) {
+    float calib = TranslucentBlockFog4.w;
+    if (calib <= 0.0 || fogMode >= 2 || surfDist <= 0.05) {
+        return vec3(0.0);
+    }
+    const int STEPS = 8;
+    const float INV_4PI = 0.0795774715;
+    const float UNDERWATER_DENSITY = 0.020;
+    const float UNDERWATER_CALIBRATION = 0.85;
+    float tEnd = min(surfDist, 32.0);
+    float dt = tEnd / float(STEPS);
+    vec3 rayDir = camRelPos / max(surfDist, 1e-4);
+    vec3 accum = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int i = 0; i < STEPS; ++i) {
+        vec3 pos = rayDir * ((float(i) + 0.5) * dt);
+        float worldY = TranslucentCamTime4.y + pos.y;
+        float density;
+        float stepCalib = calib;
+        if (isUnderwater) {
+            density = UNDERWATER_DENSITY;
+            stepCalib *= UNDERWATER_CALIBRATION;
+        } else if (dimMode == 1) {
+            float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
+            density = 0.0045 + 0.0035 * heightMask;
+        } else if (dimMode == 2) {
+            density = 0.0022;
+        } else {
+            float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+            density = 0.00065 + 0.0014 * heightMask;
+        }
+
+        vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
+        float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
+        if (edgeFade > 0.0) {
+            vec3 q = TranslucentBlockFog4.xyz + pos * 2.0;
+            vec3 bfUv = vec3(q.x * (1.0 / 128.0), q.y * (1.0 / 64.0), q.z * (1.0 / 128.0));
+            vec3 field = texture(BlockFogVolume, bfUv).rgb * edgeFade;
+            accum += transmittance * field * (density * dt * INV_4PI * stepCalib);
+        }
+        transmittance *= exp(-density * dt);
+    }
+    return sanitizeHdr(accum);
 }
 
 float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, out vec3 haze) {
@@ -873,9 +1062,21 @@ void main() {
         if (isHoriz) {
             // Transform world-space wave normal offset into view space (VulkanMod inverted-Y viewport: +view.y -> -uv.y)
             vec3 dNView = mat3(ModelViewMat) * (Nw - rawN);
-            vec2 candidateUV = clamp(uv + vec2(dNView.x, -dNView.y) * (clamp(thickness, 0.0, 1.0) * 0.28 / (surfDist + 1.0)), vec2(0.002), vec2(0.998));
+            float warpScale = isUnderwater
+                    ? (0.045 / (surfDist + 1.5))
+                    : (clamp(thickness, 0.0, 1.0) * 0.28 / (surfDist + 1.0));
+            vec2 candidateUV = clamp(uv + vec2(dNView.x, -dNView.y) * warpScale, vec2(0.002), vec2(0.998));
             float candidateD = texture(GDepth, candidateUV).r;
-            if (candidateD >= gl_FragCoord.z) {
+            bool bgIsSky = (bgDepth >= 0.999999);
+            bool candIsSky = (candidateD >= 0.999999);
+            bool acceptCand = (candidateD >= gl_FragCoord.z) && (!isUnderwater || (bgIsSky == candIsSky));
+            if (acceptCand && isUnderwater && !bgIsSky) {
+                vec3 candCamRel = reconstructCamRel(candidateUV, candidateD);
+                if (abs(length(candCamRel) - length(bgCamRel)) > 1.5) {
+                    acceptCand = false;
+                }
+            }
+            if (acceptCand) {
                 refrUV = candidateUV;
                 refrDepth = candidateD;
             }
@@ -925,8 +1126,8 @@ void main() {
                     winLit = winCol * winAbs * mix(1.0, surfFog.a, 0.35) + surfFog.rgb * 0.35;
                 }
 
-                // Tight critical-angle rim transition (cos(56.44 deg) = 0.5528).
-                float critEdge = smoothstep(0.585, 0.553, max(dot(Nw, V), 0.0));
+                // Smooth critical-angle rim transition (cos(56.44 deg) = 0.5528).
+                float critEdge = smoothstep(0.62, 0.545, max(dot(Nw, V), 0.0));
                 if (critEdge > 0.01) {
                     vec3 R = reflect(-V, Nw);
                     vec4 ssr = traceWaterSSR(camRelPos + rawN * 0.04, R, surfDist, gl_FragCoord.xy, uv);
@@ -962,6 +1163,8 @@ void main() {
         }
 
         // Above water (Option 4A): unified ocean turquoise-blue matching underwater visual profile.
+        int fogMode = int(floor(TranslucentEnvMeta4.y + 0.5));
+        vec3 frontBf = marchFrontBlockFog(camRelPos, surfDist, dimMode, fogMode, false);
         float openAir = (skyGate < 0.99) ? max(skyGate, evalVoxelOpenAir4(camRelPos + rawN * 0.12)) : 1.0;
         vec3 biomeTint = clamp(pow(max(vertexColor.rgb, vec3(0.08)), vec3(2.2)), vec3(0.15), vec3(1.0));
         vec3 baseAtt = vec3(0.22, 0.56, 0.76);
@@ -974,7 +1177,8 @@ void main() {
         vec3 scatterCol = scatterTint * ((0.036 + 0.048 * vDotS * sunVis) * mix(0.08, 1.0, dayFactor) * scatterSky);
 
         // Energy-conserving multiplicative caustics peaking at focal depth (~2-5m), zero at shoreline (0..0.95m).
-        vec3 litBg = bg * waterAbs;
+        vec3 cleanBg = max(bg - frontBf, vec3(0.0));
+        vec3 litBg = cleanBg * waterAbs;
         float caustDepth = smoothstep(0.95, 2.60, refrThickness) * exp(-max(refrThickness - 2.60, 0.0) * 0.18);
         if (caustDepth > 0.001 && refrDepth < 0.999999 && TranslucentEnvMeta4.z > 0.5 && SunColorAndElev.w > -0.02) {
             vec3 bgTint;
@@ -1016,8 +1220,8 @@ void main() {
             sunGlint = SunColorAndElev.rgb * (ggx * sunVis * openAir * cloudTrans * (1.0 - ssr.a) * 1.35);
         }
 
-        // Shimmering torch / lantern / lava reflections from LightGrid.
-        vec3 blockSpec = evalWaterLightGridSpec(camRelPos, Nw, V);
+        // Shimmering visible torch / lantern / lava GGX glints from LightGrid.
+        vec3 blockSpec = evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a);
 
         float ndotv = max(dot(Nw, V), 0.001);
         float fresnel = 0.02 + 0.98 * fresnelPow5(ndotv);
@@ -1028,7 +1232,7 @@ void main() {
         fresnel = clamp(fresnel + 0.55 * diff * (1.0 - fresnel) * fresnel, 0.02, 0.95);
 
         vec3 waterCol = mix(refrCol, refl, fresnel) + sunGlint + blockSpec;
-        waterCol = applyDistanceHorizonFade(waterCol, uv, surfDist, froxelZ);
+        waterCol = applyDistanceHorizonFade(waterCol + frontBf, uv, surfDist, froxelZ);
         float shoreAlpha = smoothstep(0.0, 0.08, refrThickness) * fadeFactor;
         float reactive = clamp(0.70 * shoreAlpha, 0.0, 1.0);
         outHdrAdd = vec4(sanitizeHdr(waterCol * shoreAlpha), reactive);
@@ -1036,6 +1240,9 @@ void main() {
         return;
     }
 
+    int envDimMode = int(floor(TranslucentEnvMeta4.x + 0.5));
+    int envFogMode = int(floor(TranslucentEnvMeta4.y + 0.5));
+    vec3 frontBf = marchFrontBlockFog(camRelPos, surfDist, envDimMode, envFogMode, isUnderwater);
     vec3 ircIrr = sampleIrcAir(camRelPos, N);
     bool isSlimeOrHoney = (matId == MAT_SLIME || matId == MAT_HONEY);
     float rawSunNdotL = dot(N, sunDir);
@@ -1053,7 +1260,7 @@ void main() {
         vec3 surfScatter = texLin * (sunIrr + blockIrr + ircIrr) * 0.14;
 
         vec3 add = (surfScatter + refl * clamp(fresnel, 0.04, 0.65)) * surfFog.a
-                + surfFog.rgb * (vec3(1.0) - T);
+                + (surfFog.rgb + frontBf) * (vec3(1.0) - T);
         vec3 horizonHaze;
         float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, horizonHaze);
         vec3 addTotal = add * farFade + horizonHaze * (1.0 - farFade);
@@ -1088,7 +1295,7 @@ void main() {
         float diffScale = isInnerCore ? 0.95 : 0.62;
         vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.95 + vec3(0.005)) * diffScale + sss;
 
-        vec3 add = (diffuseLit + refl) * surfFog.a + surfFog.rgb * (vec3(1.0) - gelTrans);
+        vec3 add = (diffuseLit + refl) * surfFog.a + (surfFog.rgb + frontBf) * (vec3(1.0) - gelTrans);
         vec3 horizonHaze;
         float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, horizonHaze);
         float gelFade = (isInnerCore ? (isHoney ? 0.88 : 0.84) : (isHoney ? 0.62 : 0.58)) * fadeFactor;
@@ -1111,7 +1318,7 @@ void main() {
     vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.90 + vec3(0.005)) * 0.48;
 
     vec3 add = (diffuseLit + refl * clamp(fresnel, 0.04, 0.65)) * surfFog.a
-            + surfFog.rgb * (vec3(1.0) - gelTrans);
+            + (surfFog.rgb + frontBf) * (vec3(1.0) - gelTrans);
     vec3 horizonHaze;
     float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, horizonHaze);
     float gelFade = clamp(tex.a * 1.1, 0.55, 0.94) * fadeFactor;

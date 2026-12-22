@@ -887,7 +887,7 @@ public class HybridWorldRenderer {
                     this.windowBWriteBatch[6] = bfMarchActive ? blockFog.getHalfFog() : null;
 
                     VulkanImage.batchTransitionCompute(stack, cmd,
-                            this.windowBReadBatch, this.windowBWriteBatch, null, false);
+                            this.windowBReadBatch, this.windowBWriteBatch, null, true);
 
                     this.directLightManager.dispatchDirectLighting(
                             cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
@@ -979,6 +979,11 @@ public class HybridWorldRenderer {
                     this.volumetricManager.getHdrColor(),
                     this.volumetricManager.getFroxelAccum(),
                     this.volumetricManager.getBlockFog() != null ? this.volumetricManager.getBlockFog().getHalfFog() : null,
+                    this.volumetricManager.getBlockFogVolume(),
+                    this.volumetricManager.getBlockFogAnchorX(),
+                    this.volumetricManager.getBlockFogAnchorY(),
+                    this.volumetricManager.getBlockFogAnchorZ(),
+                    this.volumetricManager.isBlockFogVolumeActive(),
                     this.volumetricManager.getCloudNoise3D(),
                     this.voxelWorldManager,
                     this.shadowMap,
