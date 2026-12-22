@@ -106,6 +106,10 @@ public class Uniform {
         };
     }
 
+    public static Info createUniformInfoArray(String type, String name, int align, int sizeInFloats) {
+        return new Info(type, name, align, sizeInFloats);
+    }
+
     public static class Info {
         public final String type;
         public final String name;

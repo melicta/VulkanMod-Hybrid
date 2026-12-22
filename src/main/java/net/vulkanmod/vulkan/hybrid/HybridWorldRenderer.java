@@ -2,9 +2,14 @@ package net.vulkanmod.vulkan.hybrid;
 
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.platform.NativeImage;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.AABB;
+import org.joml.Vector3d;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
@@ -62,8 +67,22 @@ public class HybridWorldRenderer {
     private static final MappedBuffer lightGridCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer lightGridOriginInfoBuffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer sunColorAndElevBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final int MAX_MOVING_ENTITIES = 32;
     private static final MappedBuffer hybridCamDelta4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer hybridRenderSize4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer hybridMovingEntityMetaBuffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer hybridMovingEntitiesBuffer = new MappedBuffer(MAX_MOVING_ENTITIES * 12 * Float.BYTES);
+
+    private Int2ObjectOpenHashMap<Vector3d> prevEntityPositions = new Int2ObjectOpenHashMap<>();
+    private Int2ObjectOpenHashMap<Vector3d> currEntityPositions = new Int2ObjectOpenHashMap<>();
+    private final java.util.ArrayList<MovingEntityEntry> movingEntityEntries = new java.util.ArrayList<>(64);
+
+    private static final class MovingEntityEntry {
+        double dist2;
+        float minX, minY, minZ;
+        float maxX, maxY, maxZ;
+        float dx, dy, dz;
+    }
 
     private static HybridWorldRenderer instance;
 
@@ -163,6 +182,8 @@ public class HybridWorldRenderer {
         Uniforms.vec4f_uniformMap.put("SunColorAndElev", HybridWorldRenderer::getSunColorAndElev);
         Uniforms.vec4f_uniformMap.put("HybridCamDelta4", () -> hybridCamDelta4Buffer);
         Uniforms.vec4f_uniformMap.put("HybridRenderSize4", () -> hybridRenderSize4Buffer);
+        Uniforms.vec4f_uniformMap.put("HybridMovingEntityMeta", () -> hybridMovingEntityMetaBuffer);
+        Uniforms.vec4f_uniformMap.put("HybridMovingEntities", () -> hybridMovingEntitiesBuffer);
         Uniforms.vec1i_uniformMap.put("HybridDebugView", () -> HybridConfig.DEBUG_VIEW.ordinal());
         TranslucentPassManager.registerUniforms();
     }
@@ -342,6 +363,9 @@ public class HybridWorldRenderer {
         if (this.volumetricManager != null) {
             this.volumetricManager.resetHistory();
         }
+        this.prevEntityPositions.clear();
+        this.currEntityPositions.clear();
+        hybridMovingEntityMetaBuffer.buffer.asFloatBuffer().put(0, 0.0f);
         if (this.upscalerManager != null) {
             this.upscalerManager.requestReset(true);
         }
@@ -532,6 +556,7 @@ public class HybridWorldRenderer {
             this.lightGridManager.update(cmd, frameIndex, level, camX, camY, camZ);
         }
         updateWorldVolumeUniforms(camX, camY, camZ);
+        updateMovingEntities(level, camX, camY, camZ, partialTick);
 
         if (this.shadowMap != null) {
             this.shadowMap.render(level, camX, camY, camZ, partialTick);
@@ -542,6 +567,83 @@ public class HybridWorldRenderer {
         renderer.beginMrtRenderPass(this.mrtGbuffer, true);
 
         Renderer.pushDebugSection("Hybrid_GBuffer");
+    }
+
+    private void updateMovingEntities(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
+        this.movingEntityEntries.clear();
+        this.currEntityPositions.clear();
+        if (level == null || !HybridConfig.ENABLED) {
+            hybridMovingEntityMetaBuffer.buffer.asFloatBuffer().put(0, 0.0f);
+            return;
+        }
+        final double maxDist2 = 48.0 * 48.0;
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity == null || entity.isRemoved()) {
+                continue;
+            }
+            double ex = Mth.lerp(partialTick, entity.xo, entity.getX());
+            double ey = Mth.lerp(partialTick, entity.yo, entity.getY());
+            double ez = Mth.lerp(partialTick, entity.zo, entity.getZ());
+            double rx = ex - camX;
+            double ry = ey - camY;
+            double rz = ez - camZ;
+            double dist2 = rx * rx + ry * ry + rz * rz;
+            if (dist2 > maxDist2) {
+                continue;
+            }
+            int id = entity.getId();
+            Vector3d currPos = new Vector3d(ex, ey, ez);
+            this.currEntityPositions.put(id, currPos);
+
+            Vector3d prevPos = this.prevEntityPositions.get(id);
+            if (prevPos == null) {
+                continue;
+            }
+            double dx = ex - prevPos.x;
+            double dy = ey - prevPos.y;
+            double dz = ez - prevPos.z;
+            if (dx * dx + dy * dy + dz * dz < 1e-8) {
+                continue;
+            }
+            AABB bb = entity.getBoundingBox();
+            double bxOff = ex - entity.getX();
+            double byOff = ey - entity.getY();
+            double bzOff = ez - entity.getZ();
+            MovingEntityEntry entry = new MovingEntityEntry();
+            entry.dist2 = dist2;
+            entry.minX = (float) (bb.minX + bxOff - camX - 0.25);
+            entry.minY = (float) (bb.minY + byOff - camY - 0.25);
+            entry.minZ = (float) (bb.minZ + bzOff - camZ - 0.25);
+            entry.maxX = (float) (bb.maxX + bxOff - camX + 0.25);
+            entry.maxY = (float) (bb.maxY + byOff - camY + 0.25);
+            entry.maxZ = (float) (bb.maxZ + bzOff - camZ + 0.25);
+            entry.dx = (float) dx;
+            entry.dy = (float) dy;
+            entry.dz = (float) dz;
+            this.movingEntityEntries.add(entry);
+        }
+
+        if (this.movingEntityEntries.size() > MAX_MOVING_ENTITIES) {
+            this.movingEntityEntries.sort(java.util.Comparator.comparingDouble(e -> e.dist2));
+        }
+        int count = Math.min(this.movingEntityEntries.size(), MAX_MOVING_ENTITIES);
+        var fb = hybridMovingEntitiesBuffer.buffer.asFloatBuffer();
+        for (int i = 0; i < count; i++) {
+            MovingEntityEntry e = this.movingEntityEntries.get(i);
+            int base = i * 12;
+            fb.put(base, e.minX).put(base + 1, e.minY).put(base + 2, e.minZ).put(base + 3, 0.0f);
+            fb.put(base + 4, e.maxX).put(base + 5, e.maxY).put(base + 6, e.maxZ).put(base + 7, 0.0f);
+            fb.put(base + 8, e.dx).put(base + 9, e.dy).put(base + 10, e.dz).put(base + 11, 0.0f);
+        }
+        hybridMovingEntityMetaBuffer.buffer.asFloatBuffer()
+                .put(0, (float) count)
+                .put(1, 0.0f)
+                .put(2, 0.0f)
+                .put(3, 0.0f);
+
+        Int2ObjectOpenHashMap<Vector3d> tmp = this.prevEntityPositions;
+        this.prevEntityPositions = this.currEntityPositions;
+        this.currEntityPositions = tmp;
     }
 
     private void updateWorldVolumeUniforms(double camX, double camY, double camZ) {

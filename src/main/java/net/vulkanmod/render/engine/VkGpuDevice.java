@@ -515,6 +515,32 @@ public class VkGpuDevice implements GpuDevice {
             "translucent_particle"
     );
 
+    private static final Set<String> MRT_ENTITY_SEGMENTS = Set.of(
+            "entity",
+            "entity_solid",
+            "entity_solid_z_offset_forward",
+            "entity_cutout",
+            "entity_cutout_no_cull",
+            "entity_cutout_no_cull_z_offset",
+            "entity_smooth_cutout",
+            "entity_no_outline",
+            "entity_translucent",
+            "entity_translucent_emissive",
+            "entity_decal",
+            "armor_cutout_no_cull",
+            "armor_decal_cutout_no_cull",
+            "armor_translucent",
+            "breeze_wind",
+            "energy_swirl",
+            "eyes",
+            "item_entity_translucent_cull",
+            "rendertype_entity_decal",
+            "rendertype_item_entity_translucent_cull",
+            "rendertype_entity_alpha",
+            "rendertype_leash",
+            "leash"
+    );
+
     private static final Set<String> MRT_FULL_EMISSIVE_SEGMENTS = Set.of(
             "end_portal",
             "rendertype_end_portal",
@@ -533,6 +559,8 @@ public class VkGpuDevice implements GpuDevice {
                 mat4 PrevUnjitteredVP;
                 vec4 HybridCamDelta4;
                 vec4 HybridRenderSize4;
+                vec4 HybridMovingEntityMeta;
+                vec4 HybridMovingEntities[96];
             };
             """;
 
@@ -686,7 +714,9 @@ public class VkGpuDevice implements GpuDevice {
 
                 void main() {
                     _orig_main();
-                    if (HybridRenderSize4.x < -1.0) { fragColor.r += HybridCamDelta4.x; }
+                    if (HybridRenderSize4.x < -1.0) {
+                        fragColor.r += HybridCamDelta4.x + HybridMovingEntityMeta.x + HybridMovingEntities[0].x;
+                    }
                 }
                 """;
     }
@@ -702,6 +732,8 @@ public class VkGpuDevice implements GpuDevice {
                 || hasAnySegment(fragPath, MRT_FULL_EMISSIVE_SEGMENTS);
         boolean isParticle = hasAnySegment(pipePath, MRT_PARTICLE_SEGMENTS)
                 || hasAnySegment(fragPath, MRT_PARTICLE_SEGMENTS);
+        boolean isEntity = !isParticle && !isEntityShadow
+                && (hasAnySegment(pipePath, MRT_ENTITY_SEGMENTS) || hasAnySegment(fragPath, MRT_ENTITY_SEGMENTS));
         boolean forceOpaqueAlpha = renderPipeline.getBlendFunction().isEmpty();
 
         StringBuilder defines = new StringBuilder();
@@ -717,6 +749,9 @@ public class VkGpuDevice implements GpuDevice {
         }
         if (isParticle) {
             defines.append("#define HYBRID_IS_PARTICLE 1\n");
+        }
+        if (isEntity) {
+            defines.append("#define HYBRID_IS_ENTITY 1\n");
         }
         if (forceOpaqueAlpha) {
             defines.append("#define HYBRID_OPAQUE_ALPHA 1\n");
@@ -779,7 +814,23 @@ public class VkGpuDevice implements GpuDevice {
                         }
                     }
 
-                    vec4 _prevClip = PrevUnjitteredVP * vec4(_camRel + HybridCamDelta4.xyz, 1.0);
+                    vec3 _entityDelta = vec3(0.0);
+                #ifdef HYBRID_IS_ENTITY
+                    int _entCnt = int(HybridMovingEntityMeta.x + 0.5);
+                    if (_entCnt > 0) {
+                        int _lim = min(_entCnt, 32);
+                        for (int _ei = 0; _ei < _lim; ++_ei) {
+                            vec3 _emin = HybridMovingEntities[_ei * 3].xyz;
+                            vec3 _emax = HybridMovingEntities[_ei * 3 + 1].xyz;
+                            if (all(greaterThanEqual(_camRel, _emin)) && all(lessThanEqual(_camRel, _emax))) {
+                                _entityDelta = HybridMovingEntities[_ei * 3 + 2].xyz;
+                                break;
+                            }
+                        }
+                    }
+                #endif
+
+                    vec4 _prevClip = PrevUnjitteredVP * vec4(_camRel - _entityDelta + HybridCamDelta4.xyz, 1.0);
                     vec2 _currUV = _uv + HybridRenderSize4.zw;
                     vec2 _motion;
                     if (_prevClip.w > 1e-5) {
@@ -792,6 +843,8 @@ public class VkGpuDevice implements GpuDevice {
                     uint _matId = 1u;
                 #ifdef HYBRID_IS_PARTICLE
                     _matId = 0u;
+                #elif defined(HYBRID_IS_ENTITY)
+                    _matId = 8u;
                 #endif
                     float _skyLight = 1.0;
                     vec3 _emit = vec3(0.0);
@@ -807,11 +860,15 @@ public class VkGpuDevice implements GpuDevice {
                     if (dot(fragColor.rgb, vec3(1.0)) < 0.02 && fragColor.a < 0.05) {
                         discard;
                     }
+                #ifndef HYBRID_IS_ENTITY
                     _matId = 4u;
+                #endif
                     _emit = pow(max(fragColor.rgb, vec3(0.0)), vec3(2.2)) * 2.5;
                     _emitA = 1.0;
                 #elif defined(HYBRID_FULL_EMISSIVE)
+                #ifndef HYBRID_IS_ENTITY
                     _matId = 4u;
+                #endif
                     _emit = pow(max(fragColor.rgb, vec3(0.0)), vec3(2.2)) * 2.2;
                     _emitA = 1.0;
                 #endif
@@ -847,6 +904,12 @@ public class VkGpuDevice implements GpuDevice {
                     info.setupSupplier();
                     camStruct.addUniform(info);
                 }
+                Uniform.Info metaInfo = Uniform.createUniformInfo("vec4", "HybridMovingEntityMeta");
+                metaInfo.setupSupplier();
+                camStruct.addUniform(metaInfo);
+                Uniform.Info entInfo = Uniform.createUniformInfoArray("vec4", "HybridMovingEntities", 4, 96 * 4);
+                entInfo.setupSupplier();
+                camStruct.addUniform(entInfo);
                 ubos.set(i, camStruct.buildUBO("HybridEntityCam", ubo.getBinding(), ubo.getStages()));
                 return;
             }

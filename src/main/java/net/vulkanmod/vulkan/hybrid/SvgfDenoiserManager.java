@@ -31,7 +31,7 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class SvgfDenoiserManager {
 
-    private static final int[] ATROUS_STEPS = {1, 2, 4};
+    private static final int[] ATROUS_STEPS = {1, 2, 5};
     // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111] + vec4 jitterDelta [112..127]
     private static final int PARAMS_BYTES = 128;
 

@@ -42,6 +42,7 @@ uint matClassOf(uint matId) {
     if (matId == 0u) return 0u;                // sky
     if (matId == 2u || matId == 5u) return 1u; // foliage
     if (matId == 3u) return 2u;                // water
+    if (matId == 8u) return 4u;                // moving entities
     return 3u;                                 // solid / emissive
 }
 
@@ -121,7 +122,7 @@ void main() {
         }
         float blurredVar = max(0.0, varSum / max(varWsum, 1e-4));
 
-        float phiLum = 3.0 * sqrt(max(blurredVar, 1e-6)) + 0.04;
+        float phiLum = 4.5 * sqrt(max(blurredVar, 1e-6)) + 0.12;
         float invPhiDist = -1.44269504 / phiDist;
         float16_t invPhiLum = float16_t(-1.44269504 / phiLum);
 
@@ -150,8 +151,7 @@ void main() {
                 float16_t nd4 = nd2 * nd2;
                 float16_t nd8 = nd4 * nd4;
                 float16_t nd16 = nd8 * nd8;
-                float16_t nd32 = nd16 * nd16;
-                float16_t wNorm = nd32 * nd32;
+                float16_t wNorm = nd16 * nd16;
                 float16_t wDist = float16_t(exp2(abs(centerDist - nbDist) * invPhiDist));
                 float16_t wLum = exp2(abs(centerLum - sLum) * invPhiLum);
 
@@ -193,7 +193,7 @@ void main() {
     f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
     float16_t centerLum = luminance16(centerSample.rgb);
 
-    float phiLum = 3.0 * sqrt(max(float(centerSample.a), 1e-6)) + 0.04;
+    float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + 0.07;
     float phiDist = max(0.05 * centerDist, 0.03) * float(stepSize);
     float maxDistDiff = phiDist * 6.0;
     float invPhiDist = -1.44269504 / phiDist;

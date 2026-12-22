@@ -4,6 +4,9 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0) uniform sampler2D inHdrColor;
 layout (binding = 1, r8) uniform writeonly image2D outReactiveMask;
+layout (binding = 2) uniform sampler2D gNormalMat;
+layout (binding = 3) uniform sampler2D prevNormalMat;
+layout (binding = 4) uniform sampler2D gMotion;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -13,9 +16,36 @@ void main() {
     }
 
     ivec2 srcMax = max(textureSize(inHdrColor, 0) - ivec2(1), ivec2(0));
-    float a = texelFetch(inHdrColor, min(px, srcMax), 0).a;
+    ivec2 sPx = min(px, srcMax);
+    float a = texelFetch(inHdrColor, sPx, 0).a;
     if (isnan(a) || isinf(a)) {
         a = 0.0;
     }
+
+    uint currMatId = uint(floor(texelFetch(gNormalMat, sPx, 0).a + 0.001));
+    if (currMatId == 8u) {
+        a = max(a, 0.65);
+    } else {
+        vec2 invSize = 1.0 / max(vec2(srcMax + ivec2(1)), vec2(1.0));
+        vec2 uv = (vec2(sPx) + 0.5) * invSize;
+        vec2 motion = texelFetch(gMotion, sPx, 0).xy;
+        vec2 prevUV = uv - motion;
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+            ivec2 prevPx = clamp(ivec2(prevUV * vec2(srcMax + ivec2(1))), ivec2(0), srcMax);
+            bool prevWasEntity = uint(floor(texelFetch(prevNormalMat, prevPx, 0).a + 0.001)) == 8u;
+            if (!prevWasEntity) {
+                prevWasEntity =
+                    uint(floor(texelFetch(prevNormalMat, clamp(prevPx + ivec2(-1, 0), ivec2(0), srcMax), 0).a + 0.001)) == 8u ||
+                    uint(floor(texelFetch(prevNormalMat, clamp(prevPx + ivec2(1, 0), ivec2(0), srcMax), 0).a + 0.001)) == 8u ||
+                    uint(floor(texelFetch(prevNormalMat, clamp(prevPx + ivec2(0, -1), ivec2(0), srcMax), 0).a + 0.001)) == 8u ||
+                    uint(floor(texelFetch(prevNormalMat, clamp(prevPx + ivec2(0, 1), ivec2(0), srcMax), 0).a + 0.001)) == 8u;
+            }
+            if (prevWasEntity) {
+                // Disoccluded terrain wake left behind a moving mob: force FSR3 history rejection.
+                a = max(a, 0.88);
+            }
+        }
+    }
+
     imageStore(outReactiveMask, px, vec4(clamp(a, 0.0, 1.0), 0.0, 0.0, 1.0));
 }

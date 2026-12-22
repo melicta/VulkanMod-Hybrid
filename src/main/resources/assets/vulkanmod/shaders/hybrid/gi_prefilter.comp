@@ -40,6 +40,7 @@ uint matClassOf(uint matId) {
     if (matId == 0u) return 0u;                // sky
     if (matId == 2u || matId == 5u) return 1u; // foliage
     if (matId == 3u) return 2u;                // water
+    if (matId == 8u) return 4u;                // moving entities
     return 3u;                                 // solid / emissive
 }
 
@@ -101,7 +102,31 @@ void main() {
 
     f16vec3 centerN = sNorm[cIdx];
     uint centerMatClass = matClassOf(sMat[cIdx]);
-    f16vec3 sumRad = sRad[cIdx];
+
+    // Local 3x3 cross reference mean for 1-spp sun-bounce firefly suppression before 5x5 blur
+    // (stops single bright spikes from smearing into 10x10 full-res blotches that fool SVGF variance).
+    vec3 refSum = vec3(sRad[cIdx]);
+    float refCnt = 1.0;
+    const ivec2 REF_OFF[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    float refDepthTol = linCenter * 0.18;
+    for (int i = 0; i < 4; ++i) {
+        int rIdx = (cy + REF_OFF[i].y) * 12 + (cx + REF_OFF[i].x);
+        if (sLinDepth[rIdx] >= 0.0 && matClassOf(sMat[rIdx]) == centerMatClass
+                && abs(sLinDepth[rIdx] - linCenter) <= refDepthTol
+                && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
+            refSum += vec3(sRad[rIdx]);
+            refCnt += 1.0;
+        }
+    }
+    vec3 localRef = refSum / refCnt;
+    float maxTapLum = dot(localRef, vec3(0.2126, 0.7152, 0.0722)) * 3.0 + 0.45;
+    vec3 cRadF = vec3(sRad[cIdx]);
+    float cLum = dot(cRadF, vec3(0.2126, 0.7152, 0.0722));
+    if (cLum > maxTapLum) {
+        cRadF *= (maxTapLum / max(cLum, 1e-4));
+    }
+
+    f16vec3 sumRad = f16vec3(cRadF);
     float16_t sumW = 1.0hf;
     float invDepthScale = -1.44269504 / (linCenter * 0.12);
 
@@ -127,7 +152,12 @@ void main() {
             float16_t wDepth = float16_t(exp2(abs(nbDepth - linCenter) * invDepthScale));
             float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
-            sumRad += sRad[nbIdx] * w;
+            vec3 nRadF = vec3(sRad[nbIdx]);
+            float nLum = dot(nRadF, vec3(0.2126, 0.7152, 0.0722));
+            if (nLum > maxTapLum) {
+                nRadF *= (maxTapLum / max(nLum, 1e-4));
+            }
+            sumRad += f16vec3(nRadF) * w;
             sumW += w;
         }
     }

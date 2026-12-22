@@ -100,7 +100,10 @@ void main() {
 
     ivec2 giSize = params.renderAndGiSize.zw;
     vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
-    f16vec3 nRaw = f16vec3(texelFetch(gNormalMat, px, 0).rgb);
+    vec4 centerNm = texelFetch(gNormalMat, px, 0);
+    f16vec3 nRaw = f16vec3(centerNm.rgb);
+    uint currMatId = uint(floor(centerNm.a + 0.001));
+    bool currIsEntity = (currMatId == 8u);
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 N = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
@@ -149,7 +152,6 @@ void main() {
     vec3 stdIrrad = sqrt(max(vec3(0.0), sumM2 * invCount - meanIrrad * meanIrrad));
     f16vec3 clampLow = f16vec3(max(vec3(0.0), meanIrrad - stdIrrad * 3.2 - vec3(0.05)));
     f16vec3 clampHigh = f16vec3(min(meanIrrad + stdIrrad * 3.2 + vec3(0.05), vec3(65504.0)));
-    float clampHighLum = dot(vec3(clampHigh), vec3(0.2126, 0.7152, 0.0722));
     float meanLum = lumM1 * invCount;
     float spatialLumVar = max(0.0, lumM2 * invCount - meanLum * meanLum);
 
@@ -183,7 +185,7 @@ void main() {
                 vec3 camRelPos = worldH.xyz / worldH.w;
                 expectedPrevDist = length(camRelPos + params.cameraDelta.xyz);
             }
-            float distTol = max(expectedPrevDist, 1.0) * 0.10;
+            float distTol = currIsEntity ? (max(expectedPrevDist, 0.5) * 0.035) : (max(expectedPrevDist, 1.0) * 0.10);
 
             for (int dy = 0; dy <= 1; ++dy) {
                 float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
@@ -196,7 +198,12 @@ void main() {
                     if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
                         continue;
                     }
-                    f16vec3 prevN = f16vec3(texelFetch(prevNormalHistory, pp, 0).rgb);
+                    vec4 prevNm = texelFetch(prevNormalHistory, pp, 0);
+                    uint prevMatId = uint(floor(prevNm.a + 0.001));
+                    if ((prevMatId == 8u) != currIsEntity) {
+                        continue;
+                    }
+                    f16vec3 prevN = f16vec3(prevNm.rgb);
                     if (dot(N, prevN) < 0.85hf) {
                         continue;
                     }
@@ -219,24 +226,45 @@ void main() {
                 float16_t invValid16 = 1.0hf / validWeightSum;
                 float invValid = float(invValid16);
                 vec3 prevIrradF = max(sanitizeVec3(vec3(prevIrradSum * invValid16)), vec3(0.0));
-                f16vec3 prevIrrad = clamp(f16vec3(min(prevIrradF, vec3(65504.0))), clampLow, clampHigh);
-                vec2 prevMoments = prevMomSum * invValid;
-                float maxPrevMom1 = min(max(clampHighLum * 1.5, 0.5), 256.0);
-                float pm1 = clamp(sanitizeFloat(prevMoments.x), 0.0, maxPrevMom1);
-                float pm2 = sanitizeFloat(prevMoments.y);
-                pm2 = clamp(pm2, pm1 * pm1, maxPrevMom1 * maxPrevMom1);
-                prevMoments = vec2(pm1, pm2);
                 float prevLen = prevLenSum * invValid;
+                vec2 prevMoments = prevMomSum * invValid;
+                float pm1 = clamp(sanitizeFloat(prevMoments.x), 0.0, 256.0);
+                float pm2 = clamp(sanitizeFloat(prevMoments.y), pm1 * pm1, 256.0 * 256.0);
+                prevMoments = vec2(pm1, pm2);
+                float prevVar = max(0.0, pm2 - pm1 * pm1);
 
-                historyLen = min(prevLen + 1.0, 64.0);
+                // For freshly disoccluded history (< 4 frames), clamp history with local neighborhood.
+                // For converged stochastic GI (>= 4 frames), preserve accumulated sun-bounce history
+                // instead of crushing it down to a 5-tap single-frame miss, and soft-clamp incoming fireflies.
+                f16vec3 prevIrrad;
+                f16vec3 filteredCurr = currIrrad;
+                float filteredCurrLum = currLum;
+                if (prevLen < 4.0) {
+                    prevIrrad = clamp(f16vec3(min(prevIrradF, vec3(65504.0))), clampLow, clampHigh);
+                } else {
+                    vec3 wideLow = min(vec3(clampLow), prevIrradF * 0.5);
+                    vec3 wideHigh = max(meanIrrad + stdIrrad * 6.0 + vec3(0.35), prevIrradF);
+                    prevIrrad = f16vec3(min(clamp(prevIrradF, wideLow, wideHigh), vec3(65504.0)));
+                    if (prevLen >= 6.0) {
+                        float maxAllowedLum = max(pm1 + 4.5 * sqrt(prevVar) + 0.45, pm1 * 3.5 + 0.35);
+                        if (currLum > maxAllowedLum) {
+                            float s = maxAllowedLum / max(currLum, 1e-4);
+                            filteredCurr = f16vec3(currIrradF * s);
+                            filteredCurrLum = maxAllowedLum;
+                        }
+                    }
+                }
+
+                float maxHist = currIsEntity ? 4.0 : 64.0;
+                historyLen = min(prevLen + 1.0, maxHist);
                 float motionPx = length(motion) * float(max(renderSize.x, renderSize.y));
-                float minAlpha = (motionPx < 0.25 && historyLen >= 8.0) ? 0.04 : 0.06;
+                float minAlpha = currIsEntity ? 0.30 : ((motionPx < 0.25 && historyLen >= 8.0) ? 0.04 : 0.06);
                 float16_t alpha = float16_t(max(1.0 / historyLen, minAlpha));
-                float alphaMom = max(1.0 / historyLen, 0.04);
+                float alphaMom = max(1.0 / historyLen, currIsEntity ? 0.25 : 0.04);
 
-                accumIrrad = mix(prevIrrad, currIrrad, alpha);
-                m1 = mix(prevMoments.x, currLum, alphaMom);
-                m2 = mix(prevMoments.y, currLum * currLum, alphaMom);
+                accumIrrad = mix(prevIrrad, filteredCurr, alpha);
+                m1 = mix(prevMoments.x, filteredCurrLum, alphaMom);
+                m2 = mix(prevMoments.y, filteredCurrLum * filteredCurrLum, alphaMom);
             }
         }
     }

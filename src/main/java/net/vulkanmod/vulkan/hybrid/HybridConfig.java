@@ -194,7 +194,7 @@ public final class HybridConfig {
 	public static final int SHADOW_RESOLUTION = parseShadowResolution(
 		STARTUP_CONFIG
 	);
-	public static final float SHADOW_DISTANCE = 96.0f;
+	public static final float SHADOW_DISTANCE = 64.0f;
 
 	public static final int MAT_SOLID = 1;
 	public static final int MAT_LEAVES = 2;
@@ -203,6 +203,13 @@ public final class HybridConfig {
 	public static final int MAT_FOLIAGE = 5;
 	public static final int MAT_STAINED_GLASS = 6;
 	public static final int MAT_TRANSLUCENT_GEL = 7;
+	public static final int MAT_ENTITY = 8;
+	public static final int MAT_SLIME = 9;
+	public static final int MAT_HONEY = 10;
+	public static final int MAT_EMISSIVE_WARM = 11;
+	public static final int MAT_EMISSIVE_WARM_FOLIAGE = 12;
+	public static final int MAT_EMISSIVE_CYAN = 13;
+	public static final int MAT_EMISSIVE_PURPLE = 14;
 
 	// Step 3: 128^3 toroidal voxel volume (+-64 blocks) and 64x32x64 2m-cell LightGrid
 	public static final int VOXEL_SECTION_SIZE = 16;

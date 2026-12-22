@@ -68,6 +68,9 @@ public class UpscalerManager {
     private ComputePipeline extractReactivePipeline;
     private ImageDescriptor erInHdrDesc;
     private ImageDescriptor erOutReactiveDesc;
+    private ImageDescriptor erNormalDesc;
+    private ImageDescriptor erPrevNormalDesc;
+    private ImageDescriptor erMotionDesc;
 
     private ComputePipeline exposurePipeline;
     private StorageBufferDescriptor eParamsDesc;
@@ -220,10 +223,16 @@ public class UpscalerManager {
 
         this.erInHdrDesc = new ImageDescriptor(0, "sampler2D", "inHdrColor", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.erOutReactiveDesc = new ImageDescriptor(1, "image2D", "outReactiveMask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.erNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.erPrevNormalDesc = new ImageDescriptor(3, "sampler2D", "prevNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.erMotionDesc = new ImageDescriptor(4, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.extractReactivePipeline = ComputePipeline.builder("extract_reactive")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/extract_reactive.comp")
                 .addImageDescriptor(this.erInHdrDesc)
                 .addImageDescriptor(this.erOutReactiveDesc)
+                .addImageDescriptor(this.erNormalDesc)
+                .addImageDescriptor(this.erPrevNormalDesc)
+                .addImageDescriptor(this.erMotionDesc)
                 .build();
 
         this.eParamsDesc = new StorageBufferDescriptor(0, "ExposureParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -468,8 +477,13 @@ public class UpscalerManager {
                                 VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                                 VK_IMAGE_LAYOUT_GENERAL
                         );
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         this.erInHdrDesc.setImage(hdrColor);
                         this.erOutReactiveDesc.setImage(this.reactiveMask);
+                        this.erNormalDesc.setImage(gbuffer.getNormalMat());
+                        this.erPrevNormalDesc.setImage(gbuffer.getPrevNormalMat());
+                        this.erMotionDesc.setImage(gbuffer.getMotion());
                         int rx = (this.renderWidth + 7) / 8;
                         int ry = (this.renderHeight + 7) / 8;
                         this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
