@@ -2,7 +2,7 @@
 
 > **Purpose of this document:** an exhaustive architecture and low-level reference for the hybrid path tracer built on a `VulkanMod` fork (Minecraft `1.21.11`, branch `hybrid-path-tracer`). It is written so that an agent with zero prior context can immediately understand every pass, buffer format, bit packing, workaround for Mojang/Vulkan/NGX limitations, pitfalls, and verification commands.
 >
-> **Current status (pre-release, `HEAD = 8e74490`):** Implemented on Minecraft `1.21.11` with `Options -> Path Tracing` UI backed by `Config`/`vulkanmod_settings.json`, pure-FOSS FSR 3.1.4 core upscaler (`libvulkanmod_upscaler.so`) with optional external DLSS `dlopen` plugin (`libvulkanmod_dlss_plugin.so`), 2-cascade amortized `D16_UNORM` CSM (`4096²` near + `2048²` far), overlapped compute Windows A/B, single-pass dual-source translucent blending + `R8_UNORM` FSR reactive mask (with moving-entity disocclusion wake), `PostProcessManager` (5-pass Bloom + `exposure_adapt` + `tonemap_present.fsh`), `2×2×2` partial octant voxel mask (`vtype = 8`), canonical GLSL parameter headers (`shaders/include/hybrid/`), disk-backed `PIPELINE_CACHE`, and Overworld/Nether/End dimension support. For a concise agent guardrail checklist and development rules, see [AGENTS.md](AGENTS.md).
+> **Current status (pre-release):** Implemented on Minecraft `1.21.11` with `Options -> Path Tracing` UI backed by `Config`/`vulkanmod_settings.json` (enabled by default, live ON/OFF runtime toggle via `Renderer.scheduleHybridToggle`), cross-platform pure-FOSS FSR 3.1.4 core upscaler (`libvulkanmod_upscaler.so` / `vulkanmod_upscaler.dll`) with optional external DLSS dynamic plugin (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`, auto-discovered from `config/vulkanmod/dlss/`), 2-cascade amortized `D16_UNORM` CSM (`4096²` near + `2048²` far), overlapped compute Windows A/B, single-pass dual-source translucent blending + `R8_UNORM` FSR reactive mask (with moving-entity disocclusion wake), `PostProcessManager` (5-pass Bloom + `exposure_adapt` + `tonemap_present.fsh`), `2×2×2` partial octant voxel mask (`vtype = 8`), canonical GLSL parameter headers (`shaders/include/hybrid/`), disk-backed `PIPELINE_CACHE`, and Overworld/Nether/End dimension support. For a concise agent guardrail checklist and development rules, see [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -16,7 +16,7 @@
 - **Working repository:** this `VulkanMod` fork.
   - Upstream: `origin -> https://github.com/xCollateral/VulkanMod.git` (branch `dev`, base commit `087ef24`).
   - Hybrid development: branch `hybrid-path-tracer` (`75c7c07` → `8e74490`, 93 commits).
-  - `.gitignore` excludes `native/upscaler/build*/`, `hybrid_ngx_cache/`, and `cache/`. When `native/upscaler/build/libvulkanmod_upscaler.so` exists, `build.gradle` conditionally bundles it under `natives/linux-x64/` inside the mod JAR (never `libvulkanmod_dlss_plugin.so`).
+  - `.gitignore` excludes `native/upscaler/build*/`, `hybrid_ngx_cache/`, and `cache/`. When `native/upscaler/build/libvulkanmod_upscaler.so` or `native/upscaler/build-win64/vulkanmod_upscaler.dll` exist, `build.gradle` conditionally bundles them under `natives/linux-x64/` and `natives/windows-x64/` inside the mod JAR (never the proprietary DLSS plugin).
   - `native/upscaler/third_party/vulkan-headers` is pinned as a gitlink (`160000`) to `KhronosGroup/Vulkan-Headers` (see `.gitmodules`).
 - **DO NOT MODIFY:** the sibling `Radiante/` checkout — it is **read-only** and used by `native/upscaler/CMakeLists.txt` as the source of external SDKs (`FidelityFX-SDK`, `volk`, `DLSS`).
 
@@ -29,15 +29,15 @@
 ### Complete list of CLI flags (`HybridConfig`, `Vulkan`)
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `-Dvulkanmod.hybrid=true` | `false` | Enables the hybrid renderer (without the flag you get stock VulkanMod) |
+| `-Dvulkanmod.hybrid=<bool>` | `true` | Enables the hybrid renderer (`Config.hybridEnabled = true`, live-toggleable via `Options -> Path Tracing`) |
 | `-Dvulkanmod.validation=true` | `false` | Enables Vulkan Validation Layers (`Vulkan.ENABLE_VALIDATION_LAYERS`) |
 | `-Dvulkanmod.hybrid.scale=<f>` | `0.5` | Render scale `[0.25, 1.0]` (`0.5` = `1720×720` at `3440×1440`) |
 | `-Dvulkanmod.hybrid.shadowResolution=<n>` | `4096` | Near shadow map resolution clamped to `[1024, 8192]` |
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss` (`dlss3`), `none` (`off`/`bilinear`) |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
-| `-Dvulkanmod.hybrid.dlssLibDir=<path>` | `""` | Extra search path for `libnvidia-ngx-dlss.so*` |
-| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | `""` | Path to optional externally built `libvulkanmod_dlss_plugin.so` (`-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`) |
-| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | `""` | Explicit path to the pure-FOSS `libvulkanmod_upscaler.so` |
+| `-Dvulkanmod.hybrid.dlssLibDir=<path>` | `""` (auto) | Extra search path for `libnvidia-ngx-dlss.so*` / `nvngx_dlss.dll` (falls back to `vulkanmod_settings.json`, `VULKANMOD_DLSS_LIB_DIR`, plugin parent dir, and `config/vulkanmod/dlss/`) |
+| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | `""` (auto) | Path to optional externally built `libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll` (falls back to `vulkanmod_settings.json`, `VULKANMOD_DLSS_PLUGIN_PATH`, and `config/vulkanmod/dlss/`, `config/vulkanmod/`, `mods/`, `natives/`) |
+| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | `""` | Explicit path to the pure-FOSS `libvulkanmod_upscaler.so` / `vulkanmod_upscaler.dll` |
 | `-Dvulkanmod.hybrid.ngxDebugLogging=true` | `false` | Enables verbose NVIDIA NGX debug logging in the optional DLSS plugin |
 | `-Dvulkanmod.hybrid.sharpness=<f>` | `0.2` | Upscaler sharpness `[0.0, 1.0]` |
 | `-Dvulkanmod.hybrid.jitter=<bool>` | `upscaler != none` | Halton(2,3) subpixel projection jitter |
@@ -62,7 +62,9 @@ Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers 
 
 ### Extensions and features (`Vulkan.java`, `DeviceManager.java`, `SwapChain.java`)
 - **Required device extensions:** `VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_KHR_swapchain`.
-- **Conditional extensions and features when `HybridConfig.ENABLED`:**
+- **Conditional extensions and features when `DeviceManager.hybridSupported`:**
+  - `DeviceManager.supportsHybrid(Device)` checks `shaderStorageImageExtendedFormats` and `shaderFloat16`. GPUs lacking these features are not rejected at startup; instead `HybridConfig.ENABLED` falls back to `false` and the UI toggle is disabled.
+  - On hybrid-capable GPUs, all hybrid Vulkan features and upscaler extensions are enabled at device creation regardless of whether `HybridConfig.ENABLED` starts `true` or `false`, enabling live runtime toggling (`Renderer.scheduleHybridToggle` → `applyPendingHybridToggle()` at the frame boundary in `Renderer.beginFrame()`).
   - `VkPhysicalDeviceSynchronization2FeaturesKHR.synchronization2 = true` (`pNext` chain).
   - `independentBlend = true` — **critical** for the MRT G-Buffer (different blend state and `colorWriteMask` for `location 0` and `1..3`).
   - `shaderStorageImageWriteWithoutFormat`, `shaderStorageImageExtendedFormats`, `shaderInt16`, `shaderFloat16` (checked in `DeviceManager`).
@@ -241,14 +243,16 @@ Vanilla MC 1.21.11 shaders declare a single `out vec4 fragColor;` and have no MR
 
 ---
 
-## 6. Native upscaler `native/upscaler/` (pure-FOSS FSR 3.1.4 core + optional DLSS `dlopen` plugin)
+## 6. Native upscaler `native/upscaler/` (pure-FOSS FSR 3.1.4 core + optional DLSS dynamic plugin)
 
 Files: `native/upscaler/CMakeLists.txt`, `cmake/ffx_sc_wrapper.py`, `src/{upscaler_jni,fsr3_backend,dlss_backend,dlss_plugin,ffx_provider_minimal}.{cpp,hpp}`, `src/dlss_plugin_api.h`, `src/upscaler_types.hpp`, `src/volk_loader_util.hpp`, `NativeUpscaler.java`, `UpscalerManager.java`.
 
-- **Core library (`libvulkanmod_upscaler.so`):** Pure FOSS (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT). Conditionally bundled into the mod JAR when present in `native/upscaler/build/`; override via `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
-- **Optional DLSS plugin (`libvulkanmod_dlss_plugin.so`):** Built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON` and **never** bundled in the JAR. Loaded via `dlopen` when `-Dvulkanmod.hybrid.upscaler=dlss` and `-Dvulkanmod.hybrid.dlssPluginPath=<path>` are set. Plugin ABI version: `VKMOD_DLSS_PLUGIN_ABI_VERSION = 2u` with `struct_size` validation.
+- **Core library (`libvulkanmod_upscaler.so` on Linux x64 / `vulkanmod_upscaler.dll` on Windows x64):** Pure FOSS (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT). Conditionally bundled into the mod JAR under `natives/linux-x64/` and `natives/windows-x64/` when built; extracted with SHA-256 content caching to `<gameDir>/cache/vulkanmod/natives/<platform>/` to avoid Windows DLL file-locking issues. Override via `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
+- **Optional DLSS plugin (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`):** Built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON` and **never** bundled in the JAR. Loaded via `dlopen` (Linux) or `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` (Windows) when `upscaler=dlss`. Plugin path & runtime library directory (`libnvidia-ngx-dlss.so*` / `nvngx_dlss.dll`) are resolved in order: CLI `-D` → `vulkanmod_settings.json` → env vars (`VULKANMOD_DLSS_PLUGIN_PATH` / `VULKANMOD_DLSS_LIB_DIR`) → auto-discovery in `config/vulkanmod/dlss/`, `config/vulkanmod/`, `mods/`, `natives/`. Plugin ABI version: `VKMOD_DLSS_PLUGIN_ABI_VERSION = 2u` with `struct_size` validation.
 
-### Command to rebuild the `.so`
+### Commands to build the native libraries
+
+**Linux x86_64:**
 ```bash
 # Pure-FOSS FSR 3.1.4 core
 cmake -S native/upscaler -B native/upscaler/build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -260,10 +264,25 @@ cmake -S native/upscaler -B native/upscaler/build -G Ninja \
 cmake --build native/upscaler/build
 ```
 
+**Windows x86_64 (MSVC, from `x64 Native Tools Command Prompt for VS 2022`):**
+```bat
+REM Pure-FOSS FSR 3.1.4 core (auto-fetches volk + FidelityFX-SDK v1.1.4)
+cmake -S native/upscaler -B native/upscaler/build-win64 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DVULKANMOD_FETCH_DEPS=ON
+cmake --build native/upscaler/build-win64
+
+REM Optional external DLSS plugin (links nvsdk_ngx_s.lib with matching /MT runtime)
+cmake -S native/upscaler -B native/upscaler/build-win64 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DVULKANMOD_FETCH_DEPS=ON ^
+  -DVULKANMOD_BUILD_DLSS_PLUGIN=ON -DVULKANMOD_DLSS_DIR=C:\path\to\DLSS
+cmake --build native/upscaler/build-win64
+```
+On Windows, copy both `vulkanmod_dlss_plugin.dll` and `nvngx_dlss.dll` (from `DLSS\lib\Windows_x86_64\rel\`) into `.minecraft\config\vulkanmod\dlss\`.
+
 ### Key notes and pitfalls
-1. **4 MiB `pthread` stack workaround for DLSS (`dlss_backend.cpp`, `runOnLargeStack`):** NGX calls overflow the default 1 MiB thread stack; a dedicated 4 MiB `pthread` runs init/create calls.
-2. **DLSS presets (`v310.9.16`):** `Preset C = 3` is hardcoded for `"auto"` when `libnvidia-ngx-dlss.so.3.*` is found (else `E`), with fallback to `Default`.
-3. **CMake wrapper (`ffx_sc_wrapper.py`):** groups repeated `-DKEY=VAL` defines as `-DKEY={v1,v2,...}` for `FidelityFX_SC`.
+1. **4 MiB large-stack worker for DLSS (`dlss_backend.cpp`, `runOnLargeStack`):** NGX calls overflow the default 1 MiB thread stack; a dedicated 4 MiB worker thread (`pthread_create` on Linux, `CreateThread` with `STACK_SIZE_PARAM_IS_A_RESERVATION` on Windows) runs init/create/resize/destroy calls.
+2. **DLSS presets (`v310.9.16`):** `Preset C = 3` is selected for `"auto"` when `libnvidia-ngx-dlss.so.3.*` (Linux) or `nvngx_dlss.dll` with file version `3.x` where `x < 10` (Windows `GetFileVersionInfoW`) is found (else `E`), with fallback to `Default`.
+3. **CMake shader compiler (`FidelityFX_SC`):** On Linux, `ffx_sc_wrapper.py` groups repeated `-DKEY=VAL` defines as `-DKEY={v1,v2,...}` for `FidelityFX_SC`. On Windows, `CMakeLists.txt` invokes `FidelityFX_SC.exe` directly.
 4. **Vulkan format and layout contracts:**
    - **FSR 3** reads `depthR32f` (`R32_SFLOAT`, written directly by `volumetric_composite.comp`) and `reactiveMask` (`R8_UNORM`, written by `extract_reactive.comp`) in `SHADER_READ_ONLY_OPTIMAL`.
    - **DLSS** requires `hdrColor`, `gDepth`, `gMotion`, and `output` in `VK_IMAGE_LAYOUT_GENERAL`; `UpscalerManager` manually syncs `setCurrentLayout(GENERAL)` after dispatch.

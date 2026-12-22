@@ -20,9 +20,9 @@ The renderer rasterizes the world into a half-resolution G-buffer, then does the
 - **SVGF denoiser** — temporal accumulation and three à-trous passes (`step = 1, 2, 5`) at render resolution.
 - **Volumetrics & block fog** — half-res NUBIS-like clouds, `128×64×64` froxel fog, and a world-anchored `128×64×128` near-field block-fog volume (`B10G11R11`) with underwater absorption, caustics, and god-rays.
 - **Translucent pass** — single-pass dual-source blended water refraction, stained glass tinting, ice/slime/honey volumetric absorption, and Nether portal glow on top of the opaque HDR buffer.
-- **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default, optional separate DLSS 3 `dlopen` plugin, bilinear fallback, and an `R8_UNORM` reactive mask (including moving-entity disocclusion wake rejection).
+- **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default (Linux & Windows x64), optional separate DLSS 3 dynamic plugin (with automatic discovery in `config/vulkanmod/dlss/`), bilinear fallback, and an `R8_UNORM` reactive mask (including moving-entity disocclusion wake rejection).
 - **Post-processing** — 5-pass bloom (`bloom_downsample` / `bloom_upsample`), GPU-owned adaptive exposure (`exposure_adapt.comp`), and AgX tonemapping via `tonemap_present.fsh`, with the HUD drawn at native resolution.
-- **In-game UI** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json` and overridable with `-Dvulkanmod.hybrid.*` flags.
+- **In-game UI** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json`, supporting live ON/OFF toggling at runtime and overridable with `-Dvulkanmod.hybrid.*` flags.
 - **Dimensions** — Overworld, Nether, and End lighting/fog/exposure support.
 - **Debug views** — albedo, normals, motion, emissive, shadow, voxel occupancy, GI and sun.
 
@@ -35,14 +35,14 @@ The renderer rasterizes the world into a half-resolution G-buffer, then does the
 | Fabric API | `0.140.0+1.21.11` |
 | Java | 21 |
 | GPU | Vulkan 1.2+ capable. RT cores are **not** required |
-| OS | Linux x86_64 for the bundled native upscaler. Other platforms need the native library rebuilt |
-| DLSS | NVIDIA RTX GPU with a recent driver (optional) |
+| OS | Linux x86_64 and Windows x86_64 supported for the native upscaler |
+| DLSS | NVIDIA RTX GPU with a recent driver + optional external DLSS plugin (`vulkanmod_dlss_plugin.dll` / `libvulkanmod_dlss_plugin.so`) |
 
 ## Quick start
 
 ### Build the mod
 
-Gradle needs a JDK 21 or newer. Point `JAVA_HOME` at it if your default JDK is older:
+Gradle requires **JDK 21** (newer JDKs such as JDK 27 are not supported by Gradle 9.2.1's Groovy compiler). Point `JAVA_HOME` at JDK 21 if your default JDK is different:
 
 ```bash
 JAVA_HOME=/path/to/jdk-21 ./gradlew build
@@ -52,14 +52,13 @@ The jar ends up in `build/libs/`. Drop it into `.minecraft/mods` together with F
 
 ### Run from source
 
+Hybrid Path Tracing is **enabled by default** (`hybridEnabled = true` in `vulkanmod_settings.json`) and can be toggled on/off live in-game under **`Options -> Path Tracing`**:
+
 ```bash
-./gradlew runClient \
-  -Dvulkanmod.hybrid=true \
-  -Dvulkanmod.hybrid.scale=0.5 \
-  -Dvulkanmod.hybrid.upscaler=fsr3
+JAVA_HOME=/path/to/jdk-21 ./gradlew runClient
 ```
 
-Without `-Dvulkanmod.hybrid=true` you get stock VulkanMod. All `-Dvulkanmod.*` properties are forwarded to every `JavaExec` task by `build.gradle`, so the same flags work for `runClient` and for a packaged jar.
+To force stock VulkanMod at startup, pass `-Dvulkanmod.hybrid=false` (or disable **Hybrid Path Tracing** in `Options -> Path Tracing`). All `-Dvulkanmod.*` properties are forwarded to every `JavaExec` task by `build.gradle`, so the same flags work for `runClient` and for a packaged jar.
 
 ## Configuration
 
@@ -67,13 +66,14 @@ Most path-tracing settings can be changed in-game under **`Options -> Path Traci
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-Dvulkanmod.hybrid=true` | `false` | Enables the hybrid renderer |
+| `-Dvulkanmod.hybrid=<bool>` | `true` | Enables the hybrid renderer (live-toggleable in `Options -> Path Tracing`; auto-disabled if GPU lacks required Vulkan 1.2 features) |
 | `-Dvulkanmod.hybrid.scale=<f>` | `0.5` | Render scale in `[0.25, 1.0]` |
 | `-Dvulkanmod.hybrid.shadowResolution=<n>` | `4096` | Near shadow map resolution in `[1024, 8192]` |
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss`/`dlss3`, `none`/`off`/`bilinear` |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
-| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | none | Path to optional externally built `libvulkanmod_dlss_plugin.so` |
-| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | none | Explicit path to `libvulkanmod_upscaler.so` |
+| `-Dvulkanmod.hybrid.dlssPluginPath=<path>` | auto | Optional override path to `libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll` (also auto-discovered in `config/vulkanmod/dlss/`, `config/vulkanmod/`, `mods/`, `natives/`) |
+| `-Dvulkanmod.hybrid.dlssLibDir=<path>` | auto | Optional override directory for `libnvidia-ngx-dlss.so*` / `nvngx_dlss.dll` (auto-discovered alongside the plugin and in `config/vulkanmod/dlss/`) |
+| `-Dvulkanmod.hybrid.nativeLibPath=<path>` | none | Explicit path to `libvulkanmod_upscaler.so` / `vulkanmod_upscaler.dll` |
 | `-Dvulkanmod.hybrid.ngxDebugLogging=true` | `false` | Enables verbose NVIDIA NGX debug logging in the optional DLSS plugin |
 | `-Dvulkanmod.hybrid.sharpness=<f>` | `0.2` | Upscaler sharpness in `[0.0, 1.0]` |
 | `-Dvulkanmod.hybrid.blockFog=<bool>` | `true` | Enables the world-anchored near-field block-light volumetric field |
@@ -86,7 +86,7 @@ Most path-tracing settings can be changed in-game under **`Options -> Path Traci
 | `-Dvulkanmod.hybrid.autoQuit=true` | `false` | Quits after the last screenshot and benchmark printout |
 | `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings (`14` profiler passes), average FPS and 1% low |
 
-The complete list — including camera overrides and screenshot bursts — is in the architecture document linked below. Optional DLSS support requires building the separate `libvulkanmod_dlss_plugin.so` plugin (see below) and providing your own NVIDIA NGX runtime via `-Dvulkanmod.hybrid.dlssLibDir=` or the `VULKANMOD_DLSS_LIB_DIR` environment variable, plus `-Dvulkanmod.hybrid.dlssPluginPath=` to point at the plugin `.so`.
+The complete list — including camera overrides and screenshot bursts — is in the architecture document linked below. For optional DLSS support without CLI flags, place the separately built plugin (`vulkanmod_dlss_plugin.dll` on Windows or `libvulkanmod_dlss_plugin.so` on Linux) — plus `nvngx_dlss.dll` on Windows — into `.minecraft/config/vulkanmod/dlss/` and select **DLSS 3** in `Options -> Path Tracing`.
 
 ## How it works
 
@@ -123,35 +123,70 @@ Add `-Dvulkanmod.hybrid.testDayTime=1000` (or `6000`, `11400`, `12000`, `18000`)
 
 ## Building the native upscaler
 
-The core native library (`libvulkanmod_upscaler.so`) is **pure FOSS** (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT) and contains **no proprietary NVIDIA DLSS SDK code**. When `native/upscaler/build/libvulkanmod_upscaler.so` exists at build time, Gradle bundles it into the mod JAR under `natives/linux-x64/`. You can also override its path at runtime with `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
+The core native library (`libvulkanmod_upscaler.so` on Linux / `vulkanmod_upscaler.dll` on Windows) is **pure FOSS** (AMD FidelityFX FSR 3.1.4 + `volk`, LGPL-3.0 + MIT) and contains **no proprietary NVIDIA DLSS SDK code**. When present at build time, Gradle bundles them into the mod JAR under `natives/linux-x64/` and `natives/windows-x64/`. You can also override the path at runtime with `-Dvulkanmod.hybrid.nativeLibPath=<path>`.
 
-Prerequisites for the pure-FOSS core library:
+The optional NVIDIA DLSS backend is isolated in a **separate dynamic plugin** (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`) that is **never** bundled in the mod JAR.
 
-- CMake 3.21+ and Ninja
-- JDK 21 (JNI headers)
-- FidelityFX SDK and `volk` in a single directory tree
-- Python 3 (used by the FidelityFX shader compiler wrapper)
+### Linux x86_64
 
-The CMake script looks for those SDKs in `RADIANTE_EXTERN_DIR`, which defaults to `../../../Radiante/native/extern` relative to `native/upscaler`. Override it if your SDKs live elsewhere:
+Prerequisites: CMake 3.21+, Ninja, GCC/Clang, JDK 21 (JNI headers), Python 3, and either local `FidelityFX-SDK` + `volk` checkouts (or `-DVULKANMOD_FETCH_DEPS=ON`).
 
 ```bash
+# Pure-FOSS core (FSR 3.1.4 + volk)
 cmake -S native/upscaler -B native/upscaler/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DRADIANTE_EXTERN_DIR=/path/to/extern
+  -DRADIANTE_EXTERN_DIR=/path/to/extern   # or -DVULKANMOD_FETCH_DEPS=ON
 cmake --build native/upscaler/build
-```
 
-The optional NVIDIA DLSS backend is isolated in a **separate `dlopen` plugin** (`libvulkanmod_dlss_plugin.so`) that is **never** bundled in the mod JAR. To build it yourself (requires your own copy of the proprietary NVIDIA DLSS SDK under `RADIANTE_EXTERN_DIR`):
-
-```bash
+# With optional external DLSS plugin (requires your own NVIDIA DLSS SDK)
 cmake -S native/upscaler -B native/upscaler/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DVULKANMOD_BUILD_DLSS_PLUGIN=ON \
-  -DRADIANTE_EXTERN_DIR=/path/to/extern
+  -DVULKANMOD_DLSS_DIR=/path/to/DLSS      # or -DRADIANTE_EXTERN_DIR=/path/to/extern
 cmake --build native/upscaler/build
 ```
 
-Load it at runtime with `-Dvulkanmod.hybrid.upscaler=dlss -Dvulkanmod.hybrid.dlssPluginPath=/path/to/libvulkanmod_dlss_plugin.so` (and `-Dvulkanmod.hybrid.dlssLibDir=/path/to/ngx` if the NGX runtime is not on the default driver search path).
+Place `native/upscaler/build/libvulkanmod_dlss_plugin.so` into `.minecraft/config/vulkanmod/dlss/` (or pass `-Dvulkanmod.hybrid.dlssPluginPath=<path>` / `VULKANMOD_DLSS_PLUGIN_PATH`).
+
+### Windows x86_64 (MSVC)
+
+Native Windows builds require **MSVC** (MinGW cross-compilation is not supported for NVIDIA's MSVC-built `nvsdk_ngx_*.lib` static libraries).
+
+Prerequisites:
+- **Visual Studio 2022 Build Tools** (Desktop development with C++ + Ninja)
+- **LunarG Vulkan SDK** (sets `VULKAN_SDK`)
+- **JDK 21** (`JAVA_HOME` pointing to JDK 21)
+- **CMake 3.21+**
+- *(Optional, for DLSS)* Official **[NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)** cloned locally (contains `include/nvsdk_ngx*.h`, `lib/Windows_x86_64/x64/nvsdk_ngx_s.lib`, and `lib/Windows_x86_64/rel/nvngx_dlss.dll`)
+
+Open **`x64 Native Tools Command Prompt for VS 2022`** in the repository root:
+
+```bat
+REM 1. Pure-FOSS core (FSR 3.1.4 + volk -> native\upscaler\build-win64\vulkanmod_upscaler.dll)
+cmake -S native/upscaler -B native/upscaler/build-win64 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DVULKANMOD_FETCH_DEPS=ON
+cmake --build native/upscaler/build-win64
+
+REM 2. Optional: also build the external DLSS plugin (vulkanmod_dlss_plugin.dll)
+cmake -S native/upscaler -B native/upscaler/build-win64 -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DVULKANMOD_FETCH_DEPS=ON ^
+  -DVULKANMOD_BUILD_DLSS_PLUGIN=ON ^
+  -DVULKANMOD_DLSS_DIR=C:\path\to\DLSS
+cmake --build native/upscaler/build-win64
+
+REM 3. Build the mod JAR (automatically bundles build-win64\vulkanmod_upscaler.dll, never the DLSS plugin)
+set JAVA_HOME=C:\path\to\jdk-21
+gradlew.bat build
+```
+
+**Enabling DLSS on Windows without CLI flags:**
+1. Copy `build\libs\VulkanMod-*.jar` into `.minecraft\mods\` (together with Fabric Loader + Fabric API).
+2. Copy **both** of the following files into `.minecraft\config\vulkanmod\dlss\` (also searched in `config\vulkanmod\`, `mods\`, `natives\`):
+   - `native\upscaler\build-win64\vulkanmod_dlss_plugin.dll`
+   - `C:\path\to\DLSS\lib\Windows_x86_64\rel\nvngx_dlss.dll`
+3. Launch Minecraft, open **`Options -> Video Settings -> Path Tracing`**, set **Upscaler** to **DLSS 3**, click **Apply**, and restart once.
 
 ## Tests
 
@@ -165,8 +200,8 @@ JAVA_HOME=/path/to/jdk-21 ./gradlew test build
 
 - The entity/block-entity MRT wrapper derives normals from `dFdx`/`dFdy`, so models get flat per-triangle normals and no normal maps. Reactive mask wake rejection mitigates ghosting on moving mobs.
 - That wrapper patches vanilla shader source with string replacements. A Minecraft update that changes the shader sources will break it until the patterns are updated.
-- The native upscaler build targets Linux x86_64. `-Dvulkanmod.hybrid.upscaler=none` avoids loading it, but other platforms are untested.
-- Rebuilding the pure-FOSS core library requires external FidelityFX and `volk` checkouts. Building the optional `libvulkanmod_dlss_plugin.so` plugin additionally requires the proprietary NVIDIA DLSS SDK.
+- Native upscaler binaries target Linux x86_64 and Windows x86_64. Other platforms (macOS/ARM) fall back to bilinear (`-Dvulkanmod.hybrid.upscaler=none`).
+- Rebuilding the pure-FOSS core library requires `FidelityFX-SDK` and `volk` (auto-fetched with `-DVULKANMOD_FETCH_DEPS=ON`). Building the optional DLSS plugin additionally requires the proprietary NVIDIA DLSS SDK.
 - There is no hardware ray tracing, so reflections and off-screen lighting are approximations.
 
 ## License

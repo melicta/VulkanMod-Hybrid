@@ -5,9 +5,9 @@
 
 ## 1. Repo Scope & Hard Rules
 
-- **Project:** VulkanMod fork for **Minecraft `1.21.11`**, branch `hybrid-path-tracer` (synced at `8e74490`, 93 commits over `75c7c07`).
+- **Project:** VulkanMod fork for **Minecraft `1.21.11`**, branch `hybrid-path-tracer` (hybrid enabled by default, live-toggleable at runtime).
 - **Performance target:** `70+ FPS @ 3440×1440` on RTX 2070 Super (`RENDER_SCALE = 0.5` → `1720×720` internal).
-- **Upscalers:** Pure-FOSS AMD FSR 3.1.4 core (`libvulkanmod_upscaler.so`, default). Optional external `dlopen` DLSS plugin (`libvulkanmod_dlss_plugin.so`, built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`, **never** bundled in the JAR).
+- **Upscalers:** Pure-FOSS AMD FSR 3.1.4 core (`libvulkanmod_upscaler.so` on Linux x64, `vulkanmod_upscaler.dll` on Windows x64; default). Optional external dynamic DLSS plugin (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`, built only with `-DVULKANMOD_BUILD_DLSS_PLUGIN=ON`, **never** bundled in the JAR; auto-discovered from `config/vulkanmod/dlss/`, `config/vulkanmod/`, `mods/`, `natives/`).
 - **Hard constraints:**
   - **NEVER** edit the sibling `Radiante/` checkout (read-only external SDK source).
   - **NEVER** delete `native/upscaler/build/`.
@@ -131,7 +131,8 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
   - `maxFragmentDualSrcAttachments == 1`: translucent pass binds only 1 color attachment (`hdrColor`) in a single pass.
   - Blended MRT passes force `writeExtraMrt = false` and `depthWriteEnable(false)` (`GraphicsPipeline.java`).
   - Particles emit `_matId = 0u`; `dFdx/dFdy` in `VkGpuDevice.buildMrtFragmentShader` **MUST** execute before `discard`.
-  - Required device features checked in `DeviceManager`: `shaderStorageImageExtendedFormats`, `shaderFloat16` (plus `dualSrcBlend` for translucent pass).
+  - Required device features checked in `DeviceManager.supportsHybrid(...)` (`DeviceManager.hybridSupported`): `shaderStorageImageExtendedFormats`, `shaderFloat16` (plus optional `dualSrcBlend` for translucent pass). GPUs lacking hybrid features are no longer rejected at startup — `HybridConfig.ENABLED` gracefully falls back to `false`.
+  - Live runtime ON/OFF toggling (`HybridConfig.setEnabled(...)` → `Renderer.scheduleHybridToggle(...)` → `applyPendingHybridToggle()` in `Renderer.beginFrame()`): executes only at frame boundary (`recursion <= 1`) after `submitUploads()`, `waitFences()`, `Vulkan.waitIdle()`, and `usedPipelines` reset, then cleans up or lazily initializes `HybridWorldRenderer` + `PipelineManager.ensureHybridPipelines()`, updates `TerrainRenderType`, and calls `mc.levelRenderer.allChanged()`. Keep `PipelineManager` terrain format, `VkGpuDevice.shouldWrapMrt()`, and `PipelineState.useFormatKey` keyed on `DeviceManager.hybridSupported` (never mutate mid-session).
   - `DescriptorSets`: immutable per-slot cache for compute pipelines with `buffers.isEmpty()` (**0 `vkUpdateDescriptorSets`/frame in steady state**). Never apply hidden `image.readOnlyLayout()` onto `ImageUploadHelper` during active dynamic rendering.
   - `SpirvCompiler`: JAR-safe classpath `getResourceAsStream` `#include` loader (no exceptions unwinding across native C callbacks).
   - Re-entrant `runTick(false)` (`setScreenAndShow` on death/portal) closes the active `VkCommandBuffer` (`!Renderer.isRecording()`); guarded in `MinecraftMixin.beginRender()` and `HybridWorldRenderer.beginShadowAndGbuffer()`.
@@ -197,7 +198,7 @@ done
 
 4. **Vulkan Sync, Descriptors & Lifecycle**
    - Use `VulkanImage` Sync2 batch helpers; never copy-paste ad-hoc `VkImageMemoryBarrier2` builders.
-   - Never call `Vulkan.waitIdle()` or `onResize()` inside UI callbacks or active render passes — schedule resizes via `scheduleRenderScaleResize()`.
+   - Never call `Vulkan.waitIdle()` or `onResize()` inside UI callbacks or active render passes — schedule resizes via `scheduleRenderScaleResize()` and live PT toggles via `Renderer.scheduleHybridToggle()`.
    - Never CPU-write single-buffered GPU SSBOs while frames are in flight (e.g., use `pendingExposureReset` for `exposureStateBuffer`).
    - Preserve Window A/B overlap and `readInFragment = true` on the post-Window B barrier; keep compute `DescriptorSets` steady-state churn at `0`.
    - Always pair renderer state changes and `GpuPassProfiler` begin/end brackets with `try/finally`.
