@@ -111,10 +111,6 @@ public class VolumetricManager {
     private ImageDescriptor mBlockFogDesc;
     private ImageDescriptor mOutHdrDesc;
 
-    private final VulkanImage[] cloudFroxelReadBatch = new VulkanImage[2];
-    private final VulkanImage[] cloudFroxelWriteBatch = new VulkanImage[2];
-    private final VulkanImage[] raymarchReadBatch = new VulkanImage[1];
-    private final VulkanImage[] raymarchWriteBatch = new VulkanImage[1];
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
     private final VulkanImage[] finalReadBatch = new VulkanImage[2];
     private final VulkanImage[] singleImageBatch = new VulkanImage[1];
@@ -532,76 +528,6 @@ public class VolumetricManager {
         this.prevFogMode = this.pendingFogMode;
         this.prevCloudsEnabled = this.pendingCloudsEnabled;
         this.frameCounter++;
-    }
-
-    public void render(
-            VkCommandBuffer cmd,
-            int frameIndex,
-            MrtGbuffer gbuffer,
-            ShadowMap shadowMap,
-            VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid,
-            DirectLightManager directLight,
-            GiManager giManager,
-            SvgfDenoiserManager svgf,
-            VulkanImage depthR32f,
-            Matrix4f invCurrMVP,
-            Matrix4f prevUnjitteredVP,
-            Vector3f cameraDelta,
-            double camX, double camY, double camZ,
-            float timeSec,
-            boolean cameraCut,
-            float eyeSkyLight
-    ) {
-        if (!prepareParams(cmd, frameIndex, shadowMap, voxelWorld, lightGrid,
-                invCurrMVP, prevUnjitteredVP, cameraDelta, camX, camY, camZ, timeSec, cameraCut, 1.0f)) {
-            return;
-        }
-
-        int prevPing = 1 - this.ping;
-        VulkanImage inCloud = this.cloudHistory[prevPing];
-        VulkanImage outCloud = this.cloudHistory[this.ping];
-        VulkanImage inFroxel = this.froxelRaw[prevPing];
-        VulkanImage outFroxel = this.froxelRaw[this.ping];
-
-        try (MemoryStack stack = stackPush()) {
-            this.cloudFroxelReadBatch[0] = inCloud;
-            this.cloudFroxelReadBatch[1] = inFroxel;
-            this.cloudFroxelWriteBatch[0] = outCloud;
-            this.cloudFroxelWriteBatch[1] = outFroxel;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.cloudFroxelReadBatch, this.cloudFroxelWriteBatch);
-
-            dispatchCloudHalfres(cmd, frameIndex, gbuffer);
-            dispatchFroxelInject(cmd, frameIndex, shadowMap, voxelWorld);
-
-            this.raymarchReadBatch[0] = outFroxel;
-            this.raymarchWriteBatch[0] = this.froxelAccum;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.raymarchReadBatch, this.raymarchWriteBatch);
-
-            dispatchFroxelRaymarch(cmd, frameIndex);
-
-            this.singleImageBatch[0] = this.froxelAccum;
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
-
-            if (this.blockFog != null && this.blockFog.isVolumeActive()) {
-                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
-                Renderer.pushDebugSection("Hybrid_BlockFog");
-                VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.blockFog.getVolume(), this.blockFog.getMeta());
-                dispatchBlockFogVolumeUpdate(cmd, frameIndex, voxelWorld, lightGrid);
-                VulkanImage[] bfRead = { this.blockFog.getVolume() };
-                VulkanImage[] bfWrite = { this.blockFog.getHalfFog() };
-                VulkanImage.batchTransitionToCompute(stack, cmd, bfRead, bfWrite);
-                dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer, shadowMap, voxelWorld);
-                VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.blockFog.getHalfFog());
-                Renderer.popDebugSection();
-                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.BLOCK_FOG);
-            }
-
-            this.singleImageBatch[0] = outCloud;
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
-        }
-
-        dispatchComposite(cmd, frameIndex, gbuffer, directLight, svgf, depthR32f);
     }
 
     private void writeParams(

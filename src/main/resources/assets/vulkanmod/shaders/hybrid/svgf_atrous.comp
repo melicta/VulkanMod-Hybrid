@@ -1,5 +1,8 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "hybrid/common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -22,10 +25,6 @@ shared float sDist[100];       // FP32 camera distance (sky sentinel 1e9)
 
 float16_t luminance16(f16vec3 c) {
     return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
-}
-
-float sanitizeFloat(float v) {
-    return (isnan(v) || isinf(v)) ? 0.0 : v;
 }
 
 f16vec4 sanitizeAtrous(vec4 v) {
@@ -66,7 +65,7 @@ void main() {
             } else {
                 vec4 nm = texelFetch(gNormalMat, sp, 0);
                 sVal[idx] = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
-                sNormMat[idx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(uint(floor(nm.a + 0.001)))));
+                sNormMat[idx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(unpackMatId(nm.a))));
             }
         }
         barrier();
@@ -187,7 +186,7 @@ void main() {
 
     f16vec4 centerSample = sanitizeAtrous(texelFetch(inAtrous, px, 0));
     vec4 centerNm = texelFetch(gNormalMat, px, 0);
-    uint centerMatClass = matClassOf(uint(floor(centerNm.a + 0.001)));
+    uint centerMatClass = matClassOf(unpackMatId(centerNm.a));
     f16vec3 nRaw = f16vec3(centerNm.rgb);
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
@@ -221,7 +220,7 @@ void main() {
             }
 
             vec4 sNm = texelFetch(gNormalMat, sp, 0);
-            if (matClassOf(uint(floor(sNm.a + 0.001))) != centerMatClass) {
+            if (matClassOf(unpackMatId(sNm.a)) != centerMatClass) {
                 continue;
             }
             f16vec3 sN = f16vec3(sNm.rgb);

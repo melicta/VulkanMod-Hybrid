@@ -80,8 +80,6 @@ public class GiManager {
     private ImageDescriptor pInGiDesc;
     private ImageDescriptor pOutGiPrefDesc;
 
-    private final VulkanImage[] diffuseReadBatch = new VulkanImage[1];
-    private final VulkanImage[] diffuseWriteBatch = new VulkanImage[1];
     private final VulkanImage[] prefilterReadBatch = new VulkanImage[1];
     private final VulkanImage[] prefilterWriteBatch = new VulkanImage[1];
 
@@ -386,46 +384,6 @@ public class GiManager {
         this.prevDimensionMode = this.pendingDimensionMode;
         this.hasIrcHistory = true;
         this.frameCounter++;
-    }
-
-    public void render(
-            VkCommandBuffer cmd,
-            int frameIndex,
-            MrtGbuffer gbuffer,
-            ShadowMap shadowMap,
-            VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid,
-            VulkanImage directIrradiance,
-            VulkanImage blockIrradiance,
-            Matrix4f invCurrMVP,
-            Matrix4f currJitteredVP,
-            double camX, double camY, double camZ,
-            float timeSec
-    ) {
-        if (!prepareParams(frameIndex, shadowMap, voxelWorld, lightGrid,
-                invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec)) {
-            return;
-        }
-
-        try (MemoryStack stack = stackPush()) {
-            // 1. In-place toroidal 128^3 3D Irradiance Cache update (compact 1/4 dispatch in steady state)
-            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
-            Renderer.pushDebugSection("Hybrid_IrcUpdate");
-
-            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.ircVolume);
-            dispatchIrcUpdate(cmd, frameIndex, shadowMap, voxelWorld, lightGrid);
-
-            Renderer.popDebugSection();
-            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.IRC_UPDATE);
-
-            // Keep fragment visibility on ircVolume (TranslucentPassManager samples it in fragment).
-            this.diffuseReadBatch[0] = this.ircVolume;
-            this.diffuseWriteBatch[0] = this.giDiffuseHalf;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.diffuseReadBatch, this.diffuseWriteBatch, true);
-        }
-
-        // 2. Half-res Diffuse GI + Bilateral Prefilter
-        dispatchDiffuseAndPrefilter(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, directIrradiance, blockIrradiance);
     }
 
     private void writeParams(

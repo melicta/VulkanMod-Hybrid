@@ -1,4 +1,10 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
+#include "hybrid/light_common.glsl"
+#include "hybrid/params.glsl"
 
 // World-anchored near-field block-light light field.
 //
@@ -34,24 +40,7 @@ struct EmissiveLight {
 };
 
 layout (binding = 0, std430) readonly buffer VolumetricParams {
-    mat4 invCurrMVP;
-    mat4 prevUnjitteredVP;
-    mat4 shadowVP;
-    vec4 sunDirAndElev;
-    vec4 sunColorAndIntensity;
-    vec4 camWorldPosAndTime;
-    vec4 lightGridCamOffset;
-    vec4 cameraDeltaAndNear;
-    vec4 fogParams;
-    ivec4 lightGridOriginCell;
-    ivec4 renderAndGiSize;
-    ivec4 froxelSize;
-    vec4 voxelCamOffset;
-    ivec4 voxelOriginMod;
-    ivec4 blockFogCamCell;
-    vec4 blockFogAnchor;
-    vec4 blockFogFrac;
-    vec4 blockFogParams;
+    HYBRID_VOLUMETRIC_PARAMS_FIELDS
 } params;
 
 layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
@@ -92,15 +81,6 @@ const int MAX_HISTORY_AGE = 26;
 // 1/phi, 1/phi^2, 1/phi^3. Used to place each update's sub-cell sample inside the cell.
 const vec3 R3_ALPHA = vec3(0.81917251339616444, 0.67104360670378900, 0.54970047790197010);
 
-uint hashUint(uint x) {
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
 // Stable hash of an absolute world cell (0.5-block units). The bias keeps the
 // unsigned mix well defined for negative coordinates without losing low bits.
 uint cellHash(ivec3 cell) {
@@ -121,104 +101,6 @@ float scatterWindow(float distSq, float radius) {
     }
     float w = 1.0 - r2;
     return w * w;
-}
-
-bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
-    vec3 bmin = vec3(vCoord) + vec3(
-        float(occ & 0xFu),
-        float((occ >> 4u) & 0xFu),
-        float((occ >> 8u) & 0xFu)
-    ) * (1.0 / 16.0);
-    vec3 bmax = vec3(vCoord) + vec3(
-        float(((occ >> 12u) & 0xFu) + 1u),
-        float(((occ >> 16u) & 0xFu) + 1u),
-        float(((occ >> 20u) & 0xFu) + 1u)
-    ) * (1.0 / 16.0);
-
-    vec3 t0 = (bmin - p) * invDir;
-    vec3 t1 = (bmax - p) * invDir;
-    vec3 tSmall = min(t0, t1);
-    vec3 tBig = max(t0, t1);
-    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
-    float tExit = min(tBig.x, min(tBig.y, tBig.z));
-    if (tExit < max(tEnter, 0.0)) {
-        return false;
-    }
-    hitT = max(tEnter, 0.0);
-    return true;
-}
-
-bool intersectSubVoxelOctants(vec3 p, vec3 rayDir, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
-    uint mask = occ & 0xFFu;
-    if (mask == 0u) {
-        return false;
-    }
-    vec3 bmin = vec3(vCoord);
-    vec3 bmax = bmin + vec3(1.0);
-    vec3 t0 = (bmin - p) * invDir;
-    vec3 t1 = (bmax - p) * invDir;
-    vec3 tSmall = min(t0, t1);
-    vec3 tBig = max(t0, t1);
-    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
-    float tExit = min(tBig.x, min(tBig.y, tBig.z));
-    if (tExit < max(tEnter, 0.0)) {
-        return false;
-    }
-
-    float tCurr = max(tEnter, 0.0);
-    vec3 entryPos = p + rayDir * tCurr;
-    vec3 localPos = clamp(entryPos - bmin, vec3(0.0), vec3(0.99999)) * 2.0;
-    ivec3 cell = ivec3(floor(localPos));
-    ivec3 stepDir = ivec3(
-        rayDir.x >= 0.0 ? 1 : -1,
-        rayDir.y >= 0.0 ? 1 : -1,
-        rayDir.z >= 0.0 ? 1 : -1
-    );
-
-    vec3 nextBoundary = bmin + vec3(
-        rayDir.x >= 0.0 ? float(cell.x + 1) : float(cell.x),
-        rayDir.y >= 0.0 ? float(cell.y + 1) : float(cell.y),
-        rayDir.z >= 0.0 ? float(cell.z + 1) : float(cell.z)
-    ) * 0.5;
-    vec3 tMax = vec3(
-        abs(rayDir.x) < 1e-5 ? 1e30 : (nextBoundary.x - p.x) * invDir.x,
-        abs(rayDir.y) < 1e-5 ? 1e30 : (nextBoundary.y - p.y) * invDir.y,
-        abs(rayDir.z) < 1e-5 ? 1e30 : (nextBoundary.z - p.z) * invDir.z
-    );
-    vec3 tDelta = abs(invDir) * 0.5;
-
-    for (int i = 0; i < 4; ++i) {
-        uint bit = uint(cell.x | (cell.y << 1) | (cell.z << 2));
-        if (((mask >> bit) & 1u) != 0u) {
-            hitT = tCurr;
-            return true;
-        }
-        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
-            tCurr = max(tMax.x, tCurr);
-            tMax.x += tDelta.x;
-            cell.x += stepDir.x;
-            if (cell.x < 0 || cell.x > 1) break;
-        } else if (tMax.y <= tMax.z) {
-            tCurr = max(tMax.y, tCurr);
-            tMax.y += tDelta.y;
-            cell.y += stepDir.y;
-            if (cell.y < 0 || cell.y > 1) break;
-        } else {
-            tCurr = max(tMax.z, tCurr);
-            tMax.z += tDelta.z;
-            cell.z += stepDir.z;
-            if (cell.z < 0 || cell.z > 1) break;
-        }
-    }
-    return false;
-}
-
-vec3 safeInvDir(vec3 d) {
-    return 1.0 / vec3(
-        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
-        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
-        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
-    );
 }
 
 // Voxel DDA from a fog cell to the emitter, identical in spirit to the surface
@@ -370,12 +252,7 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         }
         float invD = inversesqrt(max(distSq, 1e-4));
         vec3 lightToCell = -toL * invD;
-        vec3 lf = fract(l.posAndRadius.xyz);
-        float dirW = 1.0;
-        if (lf.x < 0.08) dirW = smoothstep(-0.02, 0.28, -lightToCell.x);
-        else if (lf.x > 0.92) dirW = smoothstep(-0.02, 0.28, lightToCell.x);
-        else if (lf.z < 0.08) dirW = smoothstep(-0.02, 0.28, -lightToCell.z);
-        else if (lf.z > 0.92) dirW = smoothstep(-0.02, 0.28, lightToCell.z);
+        float dirW = evalDirectionalEmitterWeight(l.posAndRadius.xyz, lightToCell);
         if (dirW <= 0.001) {
             continue;
         }
@@ -486,11 +363,7 @@ void main() {
         outValue = mix(imageLoad(blockFogVolume, texel).rgb, value, EMA_ALPHA);
     }
 
-    outValue = vec3(
-        isnan(outValue.r) || isinf(outValue.r) ? 0.0 : max(outValue.r, 0.0),
-        isnan(outValue.g) || isinf(outValue.g) ? 0.0 : max(outValue.g, 0.0),
-        isnan(outValue.b) || isinf(outValue.b) ? 0.0 : max(outValue.b, 0.0)
-    );
+    outValue = sanitizeRgb(outValue, 65000.0);
 
     imageStore(blockFogVolume, texel, vec4(outValue, 1.0));
     imageStore(blockFogMeta, texel, uvec4((idHash << 8u) | stamp));

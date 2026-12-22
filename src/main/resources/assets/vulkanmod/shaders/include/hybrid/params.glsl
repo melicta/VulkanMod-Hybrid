@@ -1,0 +1,76 @@
+#ifndef HYBRID_PARAMS_GLSL
+#define HYBRID_PARAMS_GLSL
+
+// Canonical std430 SSBO parameter block field definitions.
+// Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
+
+// DirectLightManager.PARAMS_BYTES = 352
+#define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
+    mat4 invCurrMVP; \
+    mat4 shadowVP; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 cameraDeltaAndLightCnt; \
+    vec4 voxelCamOffset; \
+    vec4 lightGridCamOffset; \
+    ivec4 voxelOriginMod; \
+    ivec4 lightGridOriginCell; \
+    ivec4 renderSize; \
+    ivec4 prevLightGridOriginDelta; \
+    mat4 shadowVP_far; \
+    vec4 farShadowCamOffset;
+
+// GiManager.PARAMS_BYTES = 336
+#define HYBRID_GI_PARAMS_FIELDS \
+    mat4 invCurrMVP; \
+    mat4 currJitteredVP; \
+    mat4 shadowVP; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 voxelCamOffset; \
+    vec4 lightGridCamOffset; \
+    vec4 worldPhase; \
+    ivec4 voxelOriginMod; \
+    ivec4 lightGridOriginCell; \
+    ivec4 renderAndGiSize; \
+    ivec4 originSecDelta;
+
+// VolumetricManager.PARAMS_BYTES = 528
+#define HYBRID_VOLUMETRIC_PARAMS_FIELDS \
+    mat4 invCurrMVP; \
+    mat4 prevUnjitteredVP; \
+    mat4 shadowVP; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 camWorldPosAndTime; \
+    vec4 lightGridCamOffset; \
+    vec4 cameraDeltaAndNear; \
+    vec4 fogParams; \
+    ivec4 lightGridOriginCell; \
+    ivec4 renderAndGiSize; \
+    ivec4 froxelSize; \
+    vec4 voxelCamOffset; \
+    ivec4 voxelOriginMod; \
+    ivec4 blockFogCamCell; \
+    vec4 blockFogAnchor; \
+    vec4 blockFogFrac; \
+    vec4 blockFogParams; \
+    vec4 envFogColorAndStrength; \
+    mat4 shadowVP_far; \
+    vec4 farShadowCamOffset;
+
+// SvgfDenoiserManager.PARAMS_BYTES = 128
+#define HYBRID_SVGF_PARAMS_FIELDS \
+    ivec4 renderAndGiSize; \
+    ivec4 flags; \
+    vec4 cameraDelta; \
+    mat4 invCurrMVP; \
+    vec4 jitterDelta;
+
+// UpscalerManager.PARAMS_BYTES = 48
+#define HYBRID_UPSCALER_PARAMS_FIELDS \
+    ivec4 displayAndRenderSize; \
+    vec4 exposureParams; \
+    ivec4 swapchainFlags;
+
+#endif

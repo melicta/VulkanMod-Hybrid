@@ -1,20 +1,12 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer VolumetricParams {
-    mat4 invCurrMVP;
-    mat4 prevUnjitteredVP;
-    mat4 shadowVP;
-    vec4 sunDirAndElev;
-    vec4 sunColorAndIntensity;
-    vec4 camWorldPosAndTime;
-    vec4 lightGridCamOffset;
-    vec4 cameraDeltaAndNear;
-    vec4 fogParams;
-    ivec4 lightGridOriginCell;
-    ivec4 renderAndGiSize;
-    ivec4 froxelSize;
+    HYBRID_VOLUMETRIC_PARAMS_FIELDS
 } params;
 
 layout (binding = 1) uniform sampler3D inFroxelRaw;

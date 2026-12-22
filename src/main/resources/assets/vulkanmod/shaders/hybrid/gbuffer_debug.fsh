@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
 
 layout (binding = 0) uniform UB0 {
     int HybridDebugView;
@@ -28,7 +31,7 @@ layout (binding = 11) uniform sampler2D GDenoisedLight;
 layout (binding = 13) uniform sampler2D GGiHalf;
 layout (binding = 14) uniform sampler2D GSunLight;
 layout (binding = 15) uniform sampler2D GHdrColor;
-layout (binding = 16) uniform sampler2D GLdrDisplay;
+layout (binding = 16) uniform sampler2D GUpscaledHdr;
 
 layout (location = 0) in vec2 inUV;
 layout (location = 0) out vec4 fragColor;
@@ -73,9 +76,7 @@ uint sampleLightGridCount(vec3 posVolumeLocal) {
 
 vec3 raymarchVoxelVolume(vec2 uv) {
     // Use z=0.0 and z=0.5 (never z=1.0) because VulkanMod uses an infinite far plane where w=0 at z=1.
-    vec4 nearWorld = InvCurrUnjitteredVP * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    vec4 midWorld = InvCurrUnjitteredVP * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
-    vec3 rayDir = normalize((midWorld.xyz / midWorld.w) - (nearWorld.xyz / nearWorld.w));
+    vec3 rayDir = reconstructSkyRay(InvCurrUnjitteredVP, uv);
     vec3 invDir = 1.0 / vec3(
         abs(rayDir.x) < 1e-6 ? (rayDir.x < 0.0 ? -1e-6 : 1e-6) : rayDir.x,
         abs(rayDir.y) < 1e-6 ? (rayDir.y < 0.0 ? -1e-6 : 1e-6) : rayDir.y,
@@ -100,7 +101,7 @@ vec3 raymarchVoxelVolume(vec2 uv) {
         ivec3 brickTex = (bCoord + brickOriginMod) & 31;
         uint brickMask = texelFetch(VoxelSupermask, brickTex, 0).r;
 
-        if ((brickMask & 0xFFu) == 0u) {
+        if ((brickMask & 0x1FFu) == 0u) {
             vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
             vec3 tMax = (nextBrick - p) * invDir;
             float dt = min(tMax.x, min(tMax.y, tMax.z));
@@ -150,7 +151,8 @@ vec3 raymarchVoxelVolume(vec2 uv) {
 }
 
 vec3 shadeLitPreview(vec2 uv) {
-    return texture(GLdrDisplay, uv).rgb;
+    vec3 hdr = sanitizeRgb(texture(GUpscaledHdr, uv).rgb, 60000.0);
+    return agxTonemap(hdr);
 }
 
 vec3 visualizeGiSplit(vec2 uv) {
@@ -172,7 +174,7 @@ vec3 shadeSunOnly(vec2 uv) {
         return albedoSample.rgb;
     }
     vec4 normalMat = texture(GNormalMat, uv);
-    uint matId = uint(floor(normalMat.a + 0.001));
+    uint matId = unpackMatId(normalMat.a);
     if (matId == 0u) {
         return albedoSample.rgb;
     }

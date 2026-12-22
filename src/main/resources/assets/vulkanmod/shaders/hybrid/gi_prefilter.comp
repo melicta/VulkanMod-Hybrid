@@ -1,5 +1,8 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "hybrid/common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -31,10 +34,6 @@ shared f16vec3 sNorm[144];
 shared float sLinDepth[144]; // FP32 linDepth (negative for sky/OOB)
 shared f16vec3 sRad[144];
 shared uint sMat[144];       // packed material ID from gNormalMat.a
-
-float sanitizeFloat(float v) {
-    return (isnan(v) || isinf(v)) ? 0.0 : v;
-}
 
 uint matClassOf(uint matId) {
     if (matId == 0u) return 0u;                // sky
@@ -73,14 +72,9 @@ void main() {
                 float16_t nLen2 = dot(nRaw, nRaw);
                 sNorm[idx] = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
                 sLinDepth[idx] = max(1.0 - d, 1e-5);
-                sMat[idx] = uint(floor(nm.a + 0.001));
+                sMat[idx] = unpackMatId(nm.a);
                 vec3 radRaw = texelFetch(inGiDiffuseHalf, p, 0).rgb;
-                vec3 radClean = vec3(
-                    max(sanitizeFloat(radRaw.x), 0.0),
-                    max(sanitizeFloat(radRaw.y), 0.0),
-                    max(sanitizeFloat(radRaw.z), 0.0)
-                );
-                sRad[idx] = f16vec3(min(radClean, vec3(65504.0)));
+                sRad[idx] = f16vec3(sanitizeRgb(radRaw, 65504.0));
             }
         }
     }

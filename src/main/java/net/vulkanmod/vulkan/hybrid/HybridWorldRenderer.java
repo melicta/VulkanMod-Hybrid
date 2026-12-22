@@ -280,7 +280,7 @@ public class HybridWorldRenderer {
                 .addImageDescriptor(13, "sampler2D", "GGiHalf", 10)
                 .addImageDescriptor(14, "sampler2D", "GSunLight", 11)
                 .addImageDescriptor(15, "sampler2D", "GHdrColor", 12)
-                .addImageDescriptor(16, "sampler2D", "GLdrDisplay", 13)
+                .addImageDescriptor(16, "sampler2D", "GUpscaledHdr", 13)
                 .build();
 
         this.debugLightGridDesc = new StorageBufferDescriptor(9, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -295,8 +295,8 @@ public class HybridWorldRenderer {
                 this.debugLightGridDesc
         );
 
-        // Lean 4-binding SwapChain tonemap pass for normal LIT mode: eliminates ldrDisplay (-18.9 MiB)
-        // and full-res write+readback bandwidth (-37.8 MiB/frame @ 3440x1440).
+        // Lean 4-binding SwapChain tonemap pass for normal LIT mode: eliminates separate LDR intermediate
+        // target and full-res write+readback bandwidth (-37.8 MiB/frame @ 3440x1440).
         PipelineConfig presentConfig = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "gbuffer_debug")
                 .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "tonemap_present")
@@ -1112,7 +1112,7 @@ public class HybridWorldRenderer {
             VTextureSelector.bindTexture(10, this.giManager.getGiPrefilteredHalf());
             VTextureSelector.bindTexture(11, this.directLightManager.getSunIrradiance());
             VTextureSelector.bindTexture(12, this.volumetricManager.getHdrColor());
-            VTextureSelector.bindTexture(13, this.upscalerManager.getLdrDisplay());
+            VTextureSelector.bindTexture(13, this.upscalerManager.getUpscaledHdr());
             this.debugLightGridDesc.setBuffer(this.lightGridManager.getLightGridBuffer());
 
             renderer.uploadAndBindUBOs(this.debugCompositePipeline);

@@ -50,7 +50,6 @@ public class UpscalerManager {
     private VulkanImage depthR32f;
     private VulkanImage reactiveMask;
     private VulkanImage upscaledHdr;
-    private VulkanImage ldrDisplay;
     private VulkanImage bloomMip0;
     private VulkanImage bloomMip1;
     private VulkanImage bloomMip2;
@@ -86,13 +85,6 @@ public class UpscalerManager {
     private ImageDescriptor buLowDesc;
     private ImageDescriptor buHighDesc;
     private ImageDescriptor buOutDesc;
-
-    private ComputePipeline tonemapPipeline;
-    private StorageBufferDescriptor tParamsDesc;
-    private ImageDescriptor tInHdrDesc;
-    private ImageDescriptor tOutLdrDesc;
-    private StorageBufferDescriptor tExposureDesc;
-    private ImageDescriptor tInBloomDesc;
 
     private final VulkanImage[] bloomReadBatch = new VulkanImage[1];
     private final VulkanImage[] bloomWriteBatch = new VulkanImage[1];
@@ -146,15 +138,6 @@ public class UpscalerManager {
                         | VK_IMAGE_USAGE_STORAGE_BIT
                         | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                         | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
-
-        // Always allocate the 1x1 dummy so toggling DEBUG_VIEW away from LIT at runtime never binds null.
-        this.ldrDisplay = VulkanImage.builder(1, 1)
-                .setName("Hybrid LdrDisplayDummy")
-                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
                 .createVulkanImage();
@@ -267,21 +250,6 @@ public class UpscalerManager {
                 .addImageDescriptor(this.buLowDesc)
                 .addImageDescriptor(this.buHighDesc)
                 .addImageDescriptor(this.buOutDesc)
-                .build();
-
-        this.tParamsDesc = new StorageBufferDescriptor(0, "TonemapParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tInHdrDesc = new ImageDescriptor(1, "sampler2D", "inUpscaledHdr", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tOutLdrDesc = new ImageDescriptor(2, "image2D", "outLdrDisplay", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.tExposureDesc = new StorageBufferDescriptor(3, "ExposureState", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tInBloomDesc = new ImageDescriptor(4, "sampler2D", "inBloom", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-
-        this.tonemapPipeline = ComputePipeline.builder("tonemap")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/tonemap.comp")
-                .addStorageBuffer(this.tParamsDesc)
-                .addImageDescriptor(this.tInHdrDesc)
-                .addImageDescriptor(this.tOutLdrDesc)
-                .addStorageBuffer(this.tExposureDesc)
-                .addImageDescriptor(this.tInBloomDesc)
                 .build();
     }
 
@@ -593,10 +561,6 @@ public class UpscalerManager {
     }
 
     public void tonemap(VkCommandBuffer cmd, int frameIndex, VulkanImage hdrColor, float sunElevation, boolean cameraCut) {
-        tonemap(cmd, frameIndex, hdrColor, sunElevation, cameraCut, this.ldrDisplay != null);
-    }
-
-    public void tonemap(VkCommandBuffer cmd, int frameIndex, VulkanImage hdrColor, float sunElevation, boolean cameraCut, boolean writeLdrDisplay) {
         if (this.paramsBuffers == null || frameIndex < 0 || frameIndex >= this.paramsBuffers.length
                 || this.exposureStateBuffer == null || hdrColor == null) {
             return;
@@ -752,39 +716,6 @@ public class UpscalerManager {
 
                 vkCmdPipelineBarrier2KHR(cmd, depInfo);
             }
-
-            if (this.ldrDisplay != null && this.ldrDisplay.width <= 1) {
-                if (this.ldrDisplay.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED) {
-                    transitionToLayout(
-                            stack, cmd, this.ldrDisplay,
-                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR, 0L,
-                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    );
-                }
-            } else if (writeLdrDisplay && this.ldrDisplay != null && this.ldrDisplay.width > 1) {
-                transitionToLayout(
-                        stack, cmd, this.ldrDisplay,
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                        VK_IMAGE_LAYOUT_GENERAL
-                );
-                this.tParamsDesc.setBuffer(paramsBuf);
-                this.tInHdrDesc.setImage(this.upscaledHdr);
-                this.tOutLdrDesc.setImage(this.ldrDisplay);
-                this.tExposureDesc.setBuffer(this.exposureStateBuffer);
-                this.tInBloomDesc.setImage(this.bloomUp0);
-                int gx = (this.displayWidth + 7) / 8;
-                int gy = (this.displayHeight + 7) / 8;
-                this.tonemapPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
-
-                transitionToLayout(
-                        stack, cmd, this.ldrDisplay,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                );
-            }
         }
     }
 
@@ -918,10 +849,6 @@ public class UpscalerManager {
         return this.exposureStateBuffer;
     }
 
-    public VulkanImage getLdrDisplay() {
-        return this.ldrDisplay;
-    }
-
     public String getActiveInfo() {
         return this.activeInfo;
     }
@@ -938,10 +865,6 @@ public class UpscalerManager {
         if (this.upscaledHdr != null) {
             this.upscaledHdr.free();
             this.upscaledHdr = null;
-        }
-        if (this.ldrDisplay != null) {
-            this.ldrDisplay.free();
-            this.ldrDisplay = null;
         }
         if (this.bloomMip0 != null) {
             this.bloomMip0.free();
@@ -1001,10 +924,6 @@ public class UpscalerManager {
         if (this.bloomUpPipeline != null) {
             this.bloomUpPipeline.cleanUp();
             this.bloomUpPipeline = null;
-        }
-        if (this.tonemapPipeline != null) {
-            this.tonemapPipeline.cleanUp();
-            this.tonemapPipeline = null;
         }
         freeTargets();
         freeParamsBuffers();

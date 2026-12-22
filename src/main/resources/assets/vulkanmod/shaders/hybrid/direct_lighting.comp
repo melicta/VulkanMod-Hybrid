@@ -1,21 +1,15 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
+#include "hybrid/light_common.glsl"
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer DirectLightParams {
-    mat4 invCurrMVP;
-    mat4 shadowVP;
-    vec4 sunDirAndElev;
-    vec4 sunColorAndIntensity;
-    vec4 cameraDeltaAndLightCnt;
-    vec4 voxelCamOffset;
-    vec4 lightGridCamOffset;
-    ivec4 voxelOriginMod;
-    ivec4 lightGridOriginCell;
-    ivec4 renderSize;
-    ivec4 prevLightGridOriginDelta;
-    mat4 shadowVP_far;
-    vec4 farShadowCamOffset; // xyz = currCam - farCam, w = hasFarCascade
+    HYBRID_DIRECT_LIGHT_PARAMS_FIELDS
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -35,81 +29,10 @@ layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
 layout (binding = 16) uniform sampler2D shadowMapFar;
 
-bool sameMatClass(uint a, uint b) {
-    if (a == 0u || b == 0u) {
-        return false;
-    }
-    if ((a == 8u) != (b == 8u)) {
-        return false;
-    }
-    bool aFol = (a == 2u || a == 5u);
-    bool bFol = (b == 2u || b == 5u);
-    return aFol == bFol;
-}
-
-uvec4 packResState(vec3 lightPosCamRel, float power) {
-    if (power <= 0.0) {
-        return uvec4(0u);
-    }
-    vec3 gridPos = lightPosCamRel + params.lightGridCamOffset.xyz + vec3(64.0);
-    uvec3 q = uvec3(clamp(round(gridPos * 256.0), 0.0, 65535.0));
-    uint p = uint(clamp(round(power * 256.0), 1.0, 65535.0));
-    return uvec4(q, p);
-}
-
-bool unpackResState(uvec4 raw, ivec3 originDeltaBlocks, out vec3 lightPosCamRel, out float power) {
-    if (raw.w == 0u) {
-        lightPosCamRel = vec3(0.0);
-        power = 0.0;
-        return false;
-    }
-    ivec3 q = ivec3(raw.xyz) - originDeltaBlocks * 256;
-    if (any(lessThan(q, ivec3(0))) || any(greaterThan(q, ivec3(65535)))) {
-        lightPosCamRel = vec3(0.0);
-        power = 0.0;
-        return false;
-    }
-    lightPosCamRel = vec3(q) * (1.0 / 256.0) - vec3(64.0) - params.lightGridCamOffset.xyz;
-    power = float(raw.w) * (1.0 / 256.0);
-    return true;
-}
-
 const ivec2 SPATIAL_OFFSETS[2] = ivec2[](
     ivec2(-5,  3),
     ivec2( 4, -6)
 );
-
-uint hashUint(uint x) {
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
-float nextRand(inout uint rng) {
-    rng = hashUint(rng);
-    return float(rng & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-vec3 reconstructCamRelPos(vec2 uv, float depth) {
-    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    vec4 worldH = params.invCurrMVP * clip;
-    float invW = (abs(worldH.w) > 1e-6) ? (1.0 / worldH.w) : 0.0;
-    return worldH.xyz * invW;
-}
-
-float evalDirectionalEmitterWeight(vec3 lightPosGrid, vec3 lightToSurfDir) {
-    vec3 f = fract(lightPosGrid);
-    vec3 emitDir = vec3(0.0);
-    if (f.x < 0.08) emitDir.x = -1.0;
-    else if (f.x > 0.92) emitDir.x = 1.0;
-    else if (f.z < 0.08) emitDir.z = -1.0;
-    else if (f.z > 0.92) emitDir.z = 1.0;
-    else return 1.0;
-    return smoothstep(-0.02, 0.28, dot(lightToSurfDir, emitDir));
-}
 
 vec4 evalLightContribAndPdf(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 lightColor, float power, float radius) {
     vec3 toLight = lightPosCamRel - surfPos;
@@ -289,104 +212,6 @@ float sampleShadowTent4x4(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     return mix(vis, borderTarget, borderBlend);
 }
 
-bool intersectSubVoxelAabb(vec3 p, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
-    vec3 bmin = vec3(vCoord) + vec3(
-        float(occ & 0xFu),
-        float((occ >> 4u) & 0xFu),
-        float((occ >> 8u) & 0xFu)
-    ) * (1.0 / 16.0);
-    vec3 bmax = vec3(vCoord) + vec3(
-        float(((occ >> 12u) & 0xFu) + 1u),
-        float(((occ >> 16u) & 0xFu) + 1u),
-        float(((occ >> 20u) & 0xFu) + 1u)
-    ) * (1.0 / 16.0);
-
-    vec3 t0 = (bmin - p) * invDir;
-    vec3 t1 = (bmax - p) * invDir;
-    vec3 tSmall = min(t0, t1);
-    vec3 tBig = max(t0, t1);
-    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
-    float tExit = min(tBig.x, min(tBig.y, tBig.z));
-    if (tExit < max(tEnter, 0.0)) {
-        return false;
-    }
-    hitT = max(tEnter, 0.0);
-    return true;
-}
-
-bool intersectSubVoxelOctants(vec3 p, vec3 rayDir, vec3 invDir, ivec3 vCoord, uint occ, out float hitT) {
-    uint mask = occ & 0xFFu;
-    if (mask == 0u) {
-        return false;
-    }
-    vec3 bmin = vec3(vCoord);
-    vec3 bmax = bmin + vec3(1.0);
-    vec3 t0 = (bmin - p) * invDir;
-    vec3 t1 = (bmax - p) * invDir;
-    vec3 tSmall = min(t0, t1);
-    vec3 tBig = max(t0, t1);
-    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
-    float tExit = min(tBig.x, min(tBig.y, tBig.z));
-    if (tExit < max(tEnter, 0.0)) {
-        return false;
-    }
-
-    float tCurr = max(tEnter, 0.0);
-    vec3 entryPos = p + rayDir * tCurr;
-    vec3 localPos = clamp(entryPos - bmin, vec3(0.0), vec3(0.99999)) * 2.0;
-    ivec3 cell = ivec3(floor(localPos));
-    ivec3 stepDir = ivec3(
-        rayDir.x >= 0.0 ? 1 : -1,
-        rayDir.y >= 0.0 ? 1 : -1,
-        rayDir.z >= 0.0 ? 1 : -1
-    );
-
-    vec3 nextBoundary = bmin + vec3(
-        rayDir.x >= 0.0 ? float(cell.x + 1) : float(cell.x),
-        rayDir.y >= 0.0 ? float(cell.y + 1) : float(cell.y),
-        rayDir.z >= 0.0 ? float(cell.z + 1) : float(cell.z)
-    ) * 0.5;
-    vec3 tMax = vec3(
-        abs(rayDir.x) < 1e-5 ? 1e30 : (nextBoundary.x - p.x) * invDir.x,
-        abs(rayDir.y) < 1e-5 ? 1e30 : (nextBoundary.y - p.y) * invDir.y,
-        abs(rayDir.z) < 1e-5 ? 1e30 : (nextBoundary.z - p.z) * invDir.z
-    );
-    vec3 tDelta = abs(invDir) * 0.5;
-
-    for (int i = 0; i < 4; ++i) {
-        uint bit = uint(cell.x | (cell.y << 1) | (cell.z << 2));
-        if (((mask >> bit) & 1u) != 0u) {
-            hitT = tCurr;
-            return true;
-        }
-        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
-            tCurr = max(tMax.x, tCurr);
-            tMax.x += tDelta.x;
-            cell.x += stepDir.x;
-            if (cell.x < 0 || cell.x > 1) break;
-        } else if (tMax.y <= tMax.z) {
-            tCurr = max(tMax.y, tCurr);
-            tMax.y += tDelta.y;
-            cell.y += stepDir.y;
-            if (cell.y < 0 || cell.y > 1) break;
-        } else {
-            tCurr = max(tMax.z, tCurr);
-            tMax.z += tDelta.z;
-            cell.z += stepDir.z;
-            if (cell.z < 0 || cell.z > 1) break;
-        }
-    }
-    return false;
-}
-
-vec3 safeInvDir(vec3 d) {
-    return 1.0 / vec3(
-        abs(d.x) < 1e-6 ? (d.x < 0.0 ? -1e-6 : 1e-6) : d.x,
-        abs(d.y) < 1e-6 ? (d.y < 0.0 ? -1e-6 : 1e-6) : d.y,
-        abs(d.z) < 1e-6 ? (d.z < 0.0 ? -1e-6 : 1e-6) : d.z
-    );
-}
-
 vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
@@ -560,9 +385,9 @@ void main() {
     }
 
     vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
-    uint matId = uint(floor(nm.a + 0.001));
-    float skyLight = fract(nm.a) * (16.0 / 15.0);
-    vec3 camRelPos = reconstructCamRelPos(uv, depth);
+    uint matId = unpackMatId(nm.a);
+    float skyLight = unpackSkyLight(nm.a);
+    vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
     float camDist = length(camRelPos);
 
     // 1. Spatial ReSTIR DI reuse (2 neighbors from temporal output)
@@ -572,7 +397,7 @@ void main() {
 
     vec3 selPosCamRel;
     float selPower;
-    bool cValid = unpackResState(cState, ivec3(0), selPosCamRel, selPower);
+    bool cValid = unpackResState(cState, ivec3(0), params.lightGridCamOffset.xyz, selPosCamRel, selPower);
     float M = cColorM.w * 255.0;
     vec3 selColor = cColorM.rgb;
     float cW = uintBitsToFloat(cStats.y);
@@ -602,11 +427,11 @@ void main() {
         }
         vec4 nbNm = texelFetch(gNormalMat, nbPx, 0);
         vec3 nbN = length(nbNm.rgb) > 0.001 ? normalize(nbNm.rgb) : vec3(0.0);
-        uint nbMatId = uint(floor(nbNm.a + 0.001));
+        uint nbMatId = unpackMatId(nbNm.a);
         if (dot(N, nbN) < 0.85 || !sameMatClass(matId, nbMatId)) {
             continue;
         }
-        vec3 nbPos = reconstructCamRelPos((vec2(nbPx) + 0.5) / vec2(size), nbDepth);
+        vec3 nbPos = reconstructCamRelPos(params.invCurrMVP, (vec2(nbPx) + 0.5) / vec2(size), nbDepth);
         if (abs(length(nbPos) - camDist) / max(camDist, 1.0) > 0.10) {
             continue;
         }
@@ -619,7 +444,7 @@ void main() {
         float nbM = min(nColorM.w * 255.0, 8.0);
         float nbW = uintBitsToFloat(nStats.y);
 
-        if (nbM > 0.0 && unpackResState(nState, ivec3(0), nbPosCamRel, nbPower) && nbPower > 0.0) {
+        if (nbM > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
             float nbRad = min(min(48.0, 10.0 + nbPower * 2.5), maxLightRange);
             float pHatNb = evalLightContribAndPdf(camRelPos, N, matId, nbPosCamRel, nColorM.rgb, nbPower, nbRad).w;
             float wNb = pHatNb * nbW * nbM;
@@ -655,7 +480,7 @@ void main() {
     }
 
     uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
-    imageStore(outResStateCurr, px, selOccluded ? uvec4(0u) : packResState(selPosCamRel, selPower));
+    imageStore(outResStateCurr, px, selOccluded ? uvec4(0u) : packResState(selPosCamRel, selPower, params.lightGridCamOffset.xyz));
     imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, floatBitsToUint(finalW), 0u, 0u));
 
     // 3. Directional Sun/Moon ShadowMap deterministic 5x5 Tent PCF + LEAVES/FOLIAGE translucency
@@ -683,16 +508,8 @@ void main() {
         sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
     }
 
-    blockIrradiance = vec3(
-        isnan(blockIrradiance.r) || isinf(blockIrradiance.r) ? 0.0 : clamp(blockIrradiance.r, 0.0, 65000.0),
-        isnan(blockIrradiance.g) || isinf(blockIrradiance.g) ? 0.0 : clamp(blockIrradiance.g, 0.0, 65000.0),
-        isnan(blockIrradiance.b) || isinf(blockIrradiance.b) ? 0.0 : clamp(blockIrradiance.b, 0.0, 65000.0)
-    );
-    sunIrradiance = vec3(
-        isnan(sunIrradiance.r) || isinf(sunIrradiance.r) ? 0.0 : clamp(sunIrradiance.r, 0.0, 65000.0),
-        isnan(sunIrradiance.g) || isinf(sunIrradiance.g) ? 0.0 : clamp(sunIrradiance.g, 0.0, 65000.0),
-        isnan(sunIrradiance.b) || isinf(sunIrradiance.b) ? 0.0 : clamp(sunIrradiance.b, 0.0, 65000.0)
-    );
+    blockIrradiance = sanitizeRgb(blockIrradiance, 65000.0);
+    sunIrradiance = sanitizeRgb(sunIrradiance, 65000.0);
 
     imageStore(outBlockIrradiance, px, vec4(blockIrradiance, blockVis));
     imageStore(outSunIrradiance, px, vec4(sunIrradiance, sunVis));

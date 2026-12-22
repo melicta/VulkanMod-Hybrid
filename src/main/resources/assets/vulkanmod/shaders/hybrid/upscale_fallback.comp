@@ -1,10 +1,13 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer UpscaleParams {
-    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
-    vec4 exposureParams;
+    HYBRID_UPSCALER_PARAMS_FIELDS
 } params;
 
 layout (binding = 1) uniform sampler2D inHdrColor;
@@ -18,6 +21,6 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(dispSize);
-    vec3 hdr = texture(inHdrColor, uv).rgb;
-    imageStore(outUpscaledHdr, px, vec4(max(hdr, vec3(0.0)), 1.0));
+    vec3 hdr = sanitizeRgb(texture(inHdrColor, uv).rgb, 65000.0);
+    imageStore(outUpscaledHdr, px, vec4(hdr, 1.0));
 }

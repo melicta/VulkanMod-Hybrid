@@ -84,9 +84,6 @@ public class BlockFogManager {
     private ImageDescriptor mShadowDesc;
     private ImageDescriptor mVoxelOccDesc;
 
-    private final VulkanImage[] marchReadBatch = new VulkanImage[1];
-    private final VulkanImage[] marchWriteBatch = new VulkanImage[1];
-
     private boolean pendingClear = true;
     private boolean halfFogInitialized = false;
     private boolean wasBlockFogEnabled = false;
@@ -360,44 +357,6 @@ public class BlockFogManager {
         int gy = (this.giHeight + 7) / 8;
         this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
         this.halfFogInitialized = true;
-    }
-
-    /**
-     * Records the 1/16 volume refresh and the half-res march. Must be called after the shared
-     * {@code VolumetricParams} buffer has been written for this frame.
-     */
-    public void render(
-            VkCommandBuffer cmd,
-            int frameIndex,
-            StorageBuffer paramsBuf,
-            MrtGbuffer gbuffer,
-            ShadowMap shadowMap,
-            VulkanImage fallbackVolume3D,
-            VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid,
-            int camCellX, int camCellY, int camCellZ
-    ) {
-        if (this.halfFog == null || paramsBuf == null) {
-            return;
-        }
-
-        prepareClearIfNeeded(cmd, camCellX, camCellY, camCellZ);
-        if (!isVolumeActive() || voxelWorld == null || lightGrid == null || gbuffer == null) {
-            return;
-        }
-
-        try (MemoryStack stack = stackPush()) {
-            VulkanImage.batchTransitionToComputeReadWrite(stack, cmd, this.volume, this.meta);
-            dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid);
-
-            this.marchReadBatch[0] = this.volume;
-            this.marchWriteBatch[0] = this.halfFog;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.marchReadBatch, this.marchWriteBatch);
-
-            dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld);
-
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.halfFog);
-        }
     }
 
     private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, float value) {

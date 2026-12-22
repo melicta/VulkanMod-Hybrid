@@ -1,27 +1,14 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/atmosphere.glsl"
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer VolumetricParams {
-    mat4 invCurrMVP;
-    mat4 prevUnjitteredVP;
-    mat4 shadowVP;
-    vec4 sunDirAndElev;
-    vec4 sunColorAndIntensity;
-    vec4 camWorldPosAndTime;
-    vec4 lightGridCamOffset;
-    vec4 cameraDeltaAndNear;
-    vec4 fogParams;
-    ivec4 lightGridOriginCell;
-    ivec4 renderAndGiSize;
-    ivec4 froxelSize;
-    vec4 voxelCamOffset;
-    ivec4 voxelOriginMod;
-    ivec4 blockFogCamCell;
-    vec4 blockFogAnchor;
-    vec4 blockFogFrac;
-    vec4 blockFogParams;
-    vec4 envFogColorAndStrength;
+    HYBRID_VOLUMETRIC_PARAMS_FIELDS
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -40,37 +27,6 @@ layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
 // Must match MARCH_RANGE in block_fog_march.comp: half-res alpha stores
 // min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
 const float BLOCK_FOG_MARCH_RANGE = 32.0;
-const mat2 CAUSTIC_ROT = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
-
-vec2 causticHash22(ivec2 p) {
-    uvec2 q = uvec2(p) * uvec2(1597334673u, 3812015801u);
-    q = (q.x ^ q.y) * uvec2(1597334673u, 3812015801u);
-    return vec2(q & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-float voronoiCaustic(vec2 p, float t) {
-    ivec2 n = ivec2(floor(p));
-    vec2 f = p - vec2(n);
-    float md = 1.0;
-    for (int j = -1; j <= 1; ++j) {
-        for (int i = -1; i <= 1; ++i) {
-            ivec2 g = ivec2(i, j);
-            vec2 h = causticHash22(n + g);
-            vec2 o = 0.5 + 0.42 * sin(t * 1.15 + 6.2831853 * h);
-            vec2 r = vec2(g) + o - f;
-            md = min(md, dot(r, r));
-        }
-    }
-    return sqrt(md);
-}
-
-float evalSurfaceCaustics(vec2 p, float t) {
-    float d1 = voronoiCaustic(p * 0.42 + vec2(t * 0.12, -t * 0.08), t);
-    float d2 = voronoiCaustic(CAUSTIC_ROT * p * 0.58 + vec2(-t * 0.09, t * 0.14), t * 1.15 + 3.1);
-    float w1 = pow(clamp(d1 * 1.35, 0.0, 1.0), 3.6);
-    float w2 = pow(clamp(d2 * 1.35, 0.0, 1.0), 3.6);
-    return clamp((w1 + w2) * 0.72, 0.0, 1.8);
-}
 
 // Depth-aware 2x2 upsample of the half-res block-fog layer. The half-res texels store
 // their marched distance in A, so taps that belong to a different depth layer (e.g. the
@@ -123,12 +79,6 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
     return mix(scaled, matched, matchConf);
 }
 
-vec3 reconstructCamRelPos(vec2 uv, float depth) {
-    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    vec4 worldH = params.invCurrMVP * clip;
-    return abs(worldH.w) > 1e-6 ? (worldH.xyz / worldH.w) : vec3(0.0);
-}
-
 // Bilinear upsample of cloudHalf that ignores opaque-sentinel texels (alpha < 0).
 vec4 sampleCloudSafe(vec2 uv) {
     vec2 giSize = vec2(params.renderAndGiSize.zw);
@@ -155,26 +105,7 @@ vec4 sampleCloudSafe(vec2 uv) {
 vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
     float rawElev = params.sunDirAndElev.w;
-    float dayFactor = clamp((rawElev + 0.08) * 2.5, 0.0, 1.0);
-
-    vec3 horizon = mix(vec3(0.03, 0.045, 0.11), vec3(0.55, 0.72, 0.94), dayFactor);
-    vec3 zenith = mix(vec3(0.012, 0.02, 0.065), vec3(0.18, 0.42, 0.88), dayFactor);
-    float upMask = clamp(rayDir.y, 0.0, 1.0);
-    vec3 procSky = mix(horizon, zenith, pow(upMask, 0.58));
-
-    // Blend subtle sunset warm horizon band when sun is near horizon
-    float twilight = clamp(1.0 - abs(rawElev) * 4.0, 0.0, 1.0);
-    float sunAlign = max(dot(rayDir, sunDir), 0.0);
-    procSky += vec3(0.85, 0.38, 0.14) * (twilight * pow(sunAlign, 4.0) * pow(1.0 - upMask, 2.5) * 0.65);
-
-    // Sun Mie glow & solar disc (or subtle procedural moon disc at night)
-    if (rawElev > -0.05) {
-        float sunGlow = pow(sunAlign, 48.0) * 0.45 + pow(sunAlign, 512.0) * 14.0;
-        procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunGlow * 0.35);
-    } else if (rawElev < -0.02) {
-        float moonDisc = smoothstep(0.9991, 0.9996, sunAlign) * 1.35 + pow(sunAlign, 96.0) * 0.14;
-        procSky += params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * moonDisc);
-    }
+    vec3 procSky = evalOverworldSkyColor(rayDir, sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
 
     // Preserve vanilla stars only at night; never blend daytime vanilla sky-disc / clearColor
     // (prevents 8-triangle disc seams and sky flashes under infinite far plane).
@@ -223,24 +154,10 @@ void main() {
     vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
 
-    vec3 dimBackdrop;
-    if (dimMode == 1) {
-        dimBackdrop = max(envFogLin * 1.15, vec3(0.085, 0.018, 0.012));
-    } else if (dimMode == 2) {
-        dimBackdrop = max(envFogLin * 0.85, vec3(0.018, 0.012, 0.032));
-    } else {
-        dimBackdrop = vec3(0.0);
-    }
+    vec3 dimBackdrop = getDimBackdrop(dimMode, envFogLin);
 
     if (isSky) {
-        vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
-        vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-        vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
-        vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
-        vec3 rawRay = midP - nearP;
-        float rawRayLen = length(rawRay);
-        rayDir = (rawRayLen > 1e-6) ? (rawRay / rawRayLen) : vec3(0.0, 1.0, 0.0);
+        rayDir = reconstructSkyRay(params.invCurrMVP, uv);
         if (fogMode == 2) {
             hdr = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
         } else if (fogMode == 3) {
@@ -283,7 +200,7 @@ void main() {
         fogSliceW = maxFroxelW;
     } else {
         vec4 nm = texelFetch(gNormalMat, px, 0);
-        matId = uint(floor(nm.a + 0.001));
+        matId = unpackMatId(nm.a);
         vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
 
         if (matId == 0u) {
@@ -307,7 +224,7 @@ void main() {
             }
         }
 
-        vec3 camRelPos = reconstructCamRelPos(uv, depth);
+        vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
         worldDist = length(camRelPos);
         cylDist = max(length(camRelPos.xz), abs(camRelPos.y));
         rayDir = camRelPos / max(worldDist, 1e-4);
@@ -412,11 +329,7 @@ void main() {
         hdr += sampleBlockFogUpsampled(px, worldDist, isSky);
     }
 
-    hdr = vec3(
-        (isnan(hdr.r) || isinf(hdr.r)) ? 0.0 : clamp(hdr.r, 0.0, 60000.0),
-        (isnan(hdr.g) || isinf(hdr.g)) ? 0.0 : clamp(hdr.g, 0.0, 60000.0),
-        (isnan(hdr.b) || isinf(hdr.b)) ? 0.0 : clamp(hdr.b, 0.0, 60000.0)
-    );
+    hdr = sanitizeRgb(hdr, 60000.0);
 
     // Alpha stores FSR3 reactive mask (0.0 for static opaque; entities get reactive weight; translucent blends on top).
     float reactive = (!isSky && matId == 8u) ? 0.55 : 0.0;

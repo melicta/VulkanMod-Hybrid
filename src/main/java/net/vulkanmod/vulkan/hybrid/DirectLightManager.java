@@ -1,7 +1,5 @@
 package net.vulkanmod.vulkan.hybrid;
 
-import net.vulkanmod.vulkan.GpuPassProfiler;
-import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
@@ -11,14 +9,11 @@ import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
-import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.nio.FloatBuffer;
 
-import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -76,11 +71,6 @@ public class DirectLightManager {
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
     private ImageDescriptor dShadowFarDesc;
-
-    private final VulkanImage[] temporalReadBatch = new VulkanImage[3];
-    private final VulkanImage[] temporalWriteBatch = new VulkanImage[2];
-    private final VulkanImage[] directReadBatch = new VulkanImage[2];
-    private final VulkanImage[] directWriteBatch = new VulkanImage[5];
 
     private int currPing = 0;
     private int lastPrevPing = 1;
@@ -322,64 +312,6 @@ public class DirectLightManager {
             this.prevGridOriginBlockZ = lightGrid.getGridOriginBlockZ();
         }
         this.frameCounter++;
-    }
-
-    public void render(
-            VkCommandBuffer cmd,
-            int frameIndex,
-            MrtGbuffer gbuffer,
-            ShadowMap shadowMap,
-            VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid,
-            Matrix4f invCurrMVP,
-            Vector3f cameraDelta,
-            double camX, double camY, double camZ,
-            float jitterDeltaX, float jitterDeltaY
-    ) {
-        if (gbuffer == null || !prepareParams(frameIndex, shadowMap, voxelWorld, lightGrid,
-                invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY)) {
-            return;
-        }
-
-        int prevPing = 1 - this.currPing;
-        VulkanImage prevDist = this.distHistory[prevPing];
-        VulkanImage currDist = this.distHistory[this.currPing];
-        VulkanImage resStatePrev = this.resState[prevPing];
-        VulkanImage resStatsPrev = this.resStats[prevPing];
-        VulkanImage resStateCurr = this.resState[this.currPing];
-        VulkanImage resStatsCurr = this.resStats[this.currPing];
-
-        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
-        Renderer.pushDebugSection("Hybrid_DirectLight");
-
-        try (MemoryStack stack = stackPush()) {
-            this.temporalReadBatch[0] = prevDist;
-            this.temporalReadBatch[1] = resStatePrev;
-            this.temporalReadBatch[2] = resStatsPrev;
-            this.temporalWriteBatch[0] = this.resStateTmp;
-            this.temporalWriteBatch[1] = this.resStatsTmp;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
-
-            dispatchTemporal(cmd, frameIndex, gbuffer, voxelWorld, lightGrid);
-
-            this.directReadBatch[0] = this.resStateTmp;
-            this.directReadBatch[1] = this.resStatsTmp;
-            this.directWriteBatch[0] = this.blockIrradiance;
-            this.directWriteBatch[1] = this.sunIrradiance;
-            this.directWriteBatch[2] = resStateCurr;
-            this.directWriteBatch[3] = resStatsCurr;
-            this.directWriteBatch[4] = currDist;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.directReadBatch, this.directWriteBatch);
-
-            dispatchDirectLighting(cmd, frameIndex, gbuffer, shadowMap, voxelWorld);
-
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.directWriteBatch);
-        }
-
-        Renderer.popDebugSection();
-        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
-
-        commitFrame(lightGrid);
     }
 
     private void writeParams(

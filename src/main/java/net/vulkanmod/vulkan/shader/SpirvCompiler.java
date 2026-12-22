@@ -10,6 +10,7 @@ import org.lwjgl.util.shaderc.ShadercIncludeResultReleaseI;
 import org.lwjgl.vulkan.VK12;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -17,6 +18,8 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
+import java.util.Deque;
 
 import static org.lwjgl.system.MemoryUtil.*;
 import static org.lwjgl.util.shaderc.Shaderc.*;
@@ -35,6 +38,7 @@ public class SpirvCompiler {
     private static final long pUserData = 0;
 
     private static ObjectArrayList<String> includePaths;
+    private static ObjectArrayList<String> uriIncludePaths;
 
     static {
         init();
@@ -51,7 +55,8 @@ public class SpirvCompiler {
         optimizedOptions = createOptions(DEBUG, true);
 
         includePaths = new ObjectArrayList<>();
-        addIncludePath("/assets/vulkanmod/shaders/include/");
+        uriIncludePaths = new ObjectArrayList<>();
+        addIncludePath("/assets/vulkanmod/shaders/include");
     }
 
     private static long createOptions(boolean generateDebugInfo, boolean optimize) {
@@ -76,10 +81,26 @@ public class SpirvCompiler {
     }
 
     public static void addIncludePath(String path) {
-        URL url = SpirvCompiler.class.getResource(path);
-
-        if (url != null)
-            includePaths.add(url.toExternalForm());
+        if (path == null || path.isEmpty()) {
+            return;
+        }
+        if (path.contains("://") || path.startsWith("file:") || path.startsWith("jar:")) {
+            String normalizedUri = path.endsWith("/") ? path : path + "/";
+            if (!uriIncludePaths.contains(normalizedUri)) {
+                uriIncludePaths.add(normalizedUri);
+            }
+            return;
+        }
+        String normalized = path.replace('\\', '/');
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
+        }
+        if (!normalized.endsWith("/")) {
+            normalized = normalized + "/";
+        }
+        if (!includePaths.contains(normalized)) {
+            includePaths.add(normalized);
+        }
     }
 
     public static SPIRV compileShader(String filename, String source, ShaderKind shaderKind) {
@@ -99,7 +120,7 @@ public class SpirvCompiler {
         long result = shaderc_compile_into_spv(compiler, source, shaderKind.kind, filename, "main", opts);
 
         if (result == NULL) {
-            throw new RuntimeException("Failed to compile shader %s into SPRI-V".formatted(filename ));
+            throw new RuntimeException("Failed to compile shader %s into SPIR-V".formatted(filename));
         }
 
         if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
@@ -126,36 +147,135 @@ public class SpirvCompiler {
 
     private static class ShaderIncluder implements ShadercIncludeResolveI {
 
-        private static final int MAX_PATH_LENGTH = 4096; //Maximum Linux/Unix Path Length
+        private static String normalizeRelativePath(String baseDir, String rawPath) {
+            if (rawPath == null || rawPath.isEmpty() || rawPath.indexOf('\0') >= 0) {
+                return null;
+            }
+            String cleaned = rawPath.replace('\\', '/');
+            if (cleaned.startsWith("/")) {
+                return null;
+            }
+            String combined = (baseDir != null && !baseDir.isEmpty()) ? (baseDir + cleaned) : cleaned;
+            Deque<String> segments = new ArrayDeque<>();
+            for (String seg : combined.split("/")) {
+                if (seg.isEmpty() || ".".equals(seg)) {
+                    continue;
+                }
+                if ("..".equals(seg)) {
+                    if (segments.isEmpty()) {
+                        return null;
+                    }
+                    segments.removeLast();
+                } else {
+                    segments.addLast(seg);
+                }
+            }
+            if (segments.isEmpty()) {
+                return null;
+            }
+            return String.join("/", segments);
+        }
+
+        private static String extractDirPrefix(String path) {
+            if (path == null || path.isEmpty()) {
+                return "";
+            }
+            String normalized = path.replace('\\', '/');
+            int slash = normalized.lastIndexOf('/');
+            return (slash >= 0) ? normalized.substring(0, slash + 1) : "";
+        }
+
+        private static long createSuccessResult(long user_data, String sourceName, byte[] bytes) {
+            ByteBuffer sourceNameBuf = memUTF8(sourceName, false);
+            ByteBuffer contentBuf = memAlloc(bytes.length);
+            contentBuf.put(bytes).flip();
+            return ShadercIncludeResult.malloc()
+                    .source_name(sourceNameBuf)
+                    .content(contentBuf)
+                    .user_data(user_data)
+                    .address();
+        }
+
+        private static long createErrorResult(long user_data, String message) {
+            // Per libshaderc C API: empty source_name signals an include resolution error with message in content.
+            ByteBuffer sourceNameBuf = memAlloc(1);
+            sourceNameBuf.limit(0);
+            ByteBuffer contentBuf = memUTF8(message, false);
+            return ShadercIncludeResult.malloc()
+                    .source_name(sourceNameBuf)
+                    .content(contentBuf)
+                    .user_data(user_data)
+                    .address();
+        }
+
+        private static byte[] readClasspathResource(String resourcePath) throws IOException {
+            try (InputStream in = SpirvCompiler.class.getResourceAsStream(resourcePath)) {
+                return (in != null) ? in.readAllBytes() : null;
+            }
+        }
+
+        private static byte[] tryLoadFromIncludePaths(String candidate) throws IOException, URISyntaxException {
+            for (String includePath : includePaths) {
+                byte[] bytes = readClasspathResource(includePath + candidate);
+                if (bytes != null) {
+                    return bytes;
+                }
+            }
+            for (String uriPrefix : uriIncludePaths) {
+                URI uri = new URI(uriPrefix + candidate);
+                if ("file".equalsIgnoreCase(uri.getScheme())) {
+                    Path path = Paths.get(uri);
+                    if (Files.isRegularFile(path)) {
+                        return Files.readAllBytes(path);
+                    }
+                } else {
+                    URL url = uri.toURL();
+                    try (InputStream in = url.openStream()) {
+                        return in.readAllBytes();
+                    } catch (IOException ignored) {
+                        // Try next include path.
+                    }
+                }
+            }
+            return null;
+        }
 
         @Override
         public long invoke(long user_data, long requested_source, int type, long requesting_source, long include_depth) {
-            var requesting = memASCII(requesting_source);
-            var requested = memASCII(requested_source);
+            String requesting = (requesting_source != NULL) ? memUTF8(requesting_source) : "";
+            String requested = (requested_source != NULL) ? memUTF8(requested_source) : "";
 
             try {
-                Path path;
+                if (requested.isEmpty() || requested.indexOf('\0') >= 0) {
+                    return createErrorResult(user_data, requesting + ": Invalid include path '" + requested + "'");
+                }
 
-                for (String includePath : includePaths) {
-                    path = Paths.get(new URI(String.format("%s%s", includePath, requested)));
+                String normalizedRequested = normalizeRelativePath("", requested);
+                if (normalizedRequested == null) {
+                    return createErrorResult(user_data, requesting + ": Blocked invalid/traversal include '" + requested + "'");
+                }
 
-                    if (Files.exists(path)) {
-                        byte[] bytes = Files.readAllBytes(path);
-                        ByteBuffer sourceNameBuf = memASCII(requested, true);
-                        ByteBuffer contentBuf = memAlloc(bytes.length);
-                        contentBuf.put(bytes).flip();
-
-                        return ShadercIncludeResult.malloc()
-                                                   .source_name(sourceNameBuf)
-                                                   .content(contentBuf)
-                                                   .user_data(user_data).address();
+                if (type == shaderc_include_type_relative) {
+                    String requestingDir = extractDirPrefix(requesting);
+                    String relativeCandidate = normalizeRelativePath(requestingDir, requested);
+                    if (relativeCandidate != null && !relativeCandidate.equals(normalizedRequested)) {
+                        byte[] relBytes = tryLoadFromIncludePaths(relativeCandidate);
+                        if (relBytes != null) {
+                            return createSuccessResult(user_data, relativeCandidate, relBytes);
+                        }
                     }
                 }
-            } catch (IOException | URISyntaxException e) {
-                throw new RuntimeException(e);
-            }
 
-            throw new RuntimeException(String.format("%s: Unable to find %s in include paths", requesting, requested));
+                byte[] bytes = tryLoadFromIncludePaths(normalizedRequested);
+                if (bytes != null) {
+                    return createSuccessResult(user_data, normalizedRequested, bytes);
+                }
+
+                return createErrorResult(user_data, requesting + ": Unable to find '" + requested + "' in include paths");
+            } catch (Throwable t) {
+                String detail = (t.getMessage() != null && !t.getMessage().isEmpty()) ? t.getMessage() : t.getClass().getSimpleName();
+                return createErrorResult(user_data, requesting + ": Failed to load include '" + requested + "': " + detail);
+            }
         }
     }
 
