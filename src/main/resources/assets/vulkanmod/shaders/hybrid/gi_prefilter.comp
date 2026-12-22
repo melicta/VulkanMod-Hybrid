@@ -33,7 +33,7 @@ const float16_t SPATIAL_W[9] = float16_t[9](
 shared f16vec3 sNorm[144];
 shared float sLinDepth[144]; // FP32 linDepth (negative for sky/OOB)
 shared f16vec3 sRad[144];
-shared uint sMat[144];       // packed material ID from gNormalMat.a
+shared uint sMat[144];       // precomputed material class (matClassOf)
 
 uint matClassOf(uint matId) {
     if (matId == 0u) return 0u;                // sky
@@ -72,7 +72,7 @@ void main() {
                 float16_t nLen2 = dot(nRaw, nRaw);
                 sNorm[idx] = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
                 sLinDepth[idx] = max(1.0 - d, 1e-5);
-                sMat[idx] = unpackMatId(nm.a);
+                sMat[idx] = matClassOf(unpackMatId(nm.a));
                 vec3 radRaw = texelFetch(inGiDiffuseHalf, p, 0).rgb;
                 sRad[idx] = f16vec3(sanitizeRgb(radRaw, 65504.0));
             }
@@ -95,7 +95,7 @@ void main() {
     }
 
     f16vec3 centerN = sNorm[cIdx];
-    uint centerMatClass = matClassOf(sMat[cIdx]);
+    uint centerMatClass = sMat[cIdx];
 
     // Local 3x3 cross reference mean for 1-spp sun-bounce firefly suppression before 5x5 blur
     // (stops single bright spikes from smearing into 10x10 full-res blotches that fool SVGF variance).
@@ -105,22 +105,23 @@ void main() {
     float refDepthTol = linCenter * 0.18;
     for (int i = 0; i < 4; ++i) {
         int rIdx = (cy + REF_OFF[i].y) * 12 + (cx + REF_OFF[i].x);
-        if (sLinDepth[rIdx] >= 0.0 && matClassOf(sMat[rIdx]) == centerMatClass
+        if (sLinDepth[rIdx] >= 0.0 && sMat[rIdx] == centerMatClass
                 && abs(sLinDepth[rIdx] - linCenter) <= refDepthTol
                 && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
             refSum += vec3(sRad[rIdx]);
             refCnt += 1.0;
         }
     }
+    const f16vec3 LUMA_W_H = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
     vec3 localRef = refSum / refCnt;
-    float maxTapLum = dot(localRef, vec3(0.2126, 0.7152, 0.0722)) * 3.0 + 0.45;
-    vec3 cRadF = vec3(sRad[cIdx]);
-    float cLum = dot(cRadF, vec3(0.2126, 0.7152, 0.0722));
-    if (cLum > maxTapLum) {
-        cRadF *= (maxTapLum / max(cLum, 1e-4));
+    float16_t maxTapLumH = float16_t(min(dot(localRef, vec3(0.2126, 0.7152, 0.0722)) * 3.0 + 0.45, 65504.0));
+    f16vec3 cRadH = sRad[cIdx];
+    float16_t cLumH = dot(cRadH, LUMA_W_H);
+    if (cLumH > maxTapLumH) {
+        cRadH *= (maxTapLumH / max(cLumH, 1e-4hf));
     }
 
-    f16vec3 sumRad = f16vec3(cRadF);
+    f16vec3 sumRad = cRadH;
     float16_t sumW = 1.0hf;
     float invDepthScale = -1.44269504 / (linCenter * 0.12);
 
@@ -134,7 +135,7 @@ void main() {
             }
             int nbIdx = rowBase + dx;
             float nbDepth = sLinDepth[nbIdx];
-            if (nbDepth < 0.0 || matClassOf(sMat[nbIdx]) != centerMatClass) {
+            if (nbDepth < 0.0 || sMat[nbIdx] != centerMatClass) {
                 continue;
             }
 
@@ -146,12 +147,12 @@ void main() {
             float16_t wDepth = float16_t(exp2(abs(nbDepth - linCenter) * invDepthScale));
             float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
-            vec3 nRadF = vec3(sRad[nbIdx]);
-            float nLum = dot(nRadF, vec3(0.2126, 0.7152, 0.0722));
-            if (nLum > maxTapLum) {
-                nRadF *= (maxTapLum / max(nLum, 1e-4));
+            f16vec3 nRadH = sRad[nbIdx];
+            float16_t nLumH = dot(nRadH, LUMA_W_H);
+            if (nLumH > maxTapLumH) {
+                nRadH *= (maxTapLumH / max(nLumH, 1e-4hf));
             }
-            sumRad += f16vec3(nRadF) * w;
+            sumRad += nRadH * w;
             sumW += w;
         }
     }

@@ -76,11 +76,8 @@ void main() {
 
     ivec2 renderSize = params.renderAndGiSize.xy;
     ivec2 fp = giPx * 2;
-    float d00 = texelFetch(gDepth, clamp(fp + ivec2(0, 0), ivec2(0), renderSize - 1), 0).r;
-    float d10 = texelFetch(gDepth, clamp(fp + ivec2(1, 0), ivec2(0), renderSize - 1), 0).r;
-    float d01 = texelFetch(gDepth, clamp(fp + ivec2(0, 1), ivec2(0), renderSize - 1), 0).r;
-    float d11 = texelFetch(gDepth, clamp(fp + ivec2(1, 1), ivec2(0), renderSize - 1), 0).r;
-    float depth = max(max(d00, d10), max(d01, d11));
+    vec4 gD = textureGather(gDepth, (vec2(fp) + 1.0) / vec2(renderSize), 0);
+    float depth = max(max(gD.x, gD.y), max(gD.z, gD.w));
 
     vec2 fullUV = (vec2(giPx) + 0.5) / vec2(giSize);
     vec2 ndcXY = vec2(fullUV.x * 2.0 - 1.0, 1.0 - fullUV.y * 2.0);
@@ -182,7 +179,7 @@ void main() {
                     if (max(abs(ndc.x), abs(ndc.y)) < 1.0 && ndc.z > 0.0 && ndc.z < 1.0) {
                         vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
                         float mapZ = texture(shadowMap, suv).r;
-                        float sunVis = ((ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
+                        float sunVis = (mapZ < 0.99999 && (ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
                         if (sunVis > 0.5) {
                             vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
                             vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;

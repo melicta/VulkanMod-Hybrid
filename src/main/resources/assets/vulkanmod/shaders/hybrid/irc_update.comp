@@ -234,6 +234,11 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
     vec3 hitNormal = -rayDir;
     vec3 rayTint = vec3(1.0);
     bool exitedBox = false;
+    bool didHit = false;
+    vec3 hitP = p;
+    vec3 surfN = hitNormal;
+    ivec3 hitTexCoord = ivec3(0);
+    uint hitVType = 0u;
 
     for (int stepIdx = 0; stepIdx < 24; ++stepIdx) {
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
@@ -272,50 +277,33 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                     vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
                     rayTint *= mix(vec3(1.0), glassCol, 0.82);
                 } else if (vType != 3u) { // Skip water/transparent so light transmits cleanly
-                    vec3 hitP = p;
-                    vec3 surfN = hitNormal;
+                    vec3 candHitP = p;
+                    vec3 candSurfN = hitNormal;
                     bool subHit = true;
                     if (vType == 5u || vType == 6u) {
                         float subT;
                         vec3 subN;
                         subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
                         if (subHit) {
-                            hitP = p + rayDir * subT;
-                            surfN = subN;
+                            candHitP = p + rayDir * subT;
+                            candSurfN = subN;
                         }
                     } else if (vType == 8u) {
                         float subT;
                         vec3 subN;
                         subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
                         if (subHit) {
-                            hitP = p + rayDir * subT;
-                            surfN = subN;
+                            candHitP = p + rayDir * subT;
+                            candSurfN = subN;
                         }
                     }
                     if (subHit) {
-                        vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
-                        vec3 camRelPos = hitP - params.voxelCamOffset.xyz;
-
-                        vec3 directSun = vec3(0.0);
-                        if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
-                            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                            float ndotl = (vType == 2u)
-                                ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
-                                : max(dot(surfN, sunDir), 0.0);
-                            if (ndotl > 0.0) {
-                                float vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, camRelPos, surfN, 0.0, false);
-                                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-                                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
-                            }
-                        }
-
-                        vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, camRelPos, rng);
-
-                        vec3 sampleWin = clamp(hitP + surfN * 0.65, vec3(0.5), vec3(127.5));
-                        vec3 prevBounce = (params.lightGridOriginCell.w != 0) ? (sampleIrcAirOnly(sampleWin, originMod) * 0.78) : vec3(0.0);
-
-                        vec3 emitGlow = ae.rgb * (ae.a * 2.5);
-                        return (bounceReflectance(ae.rgb) * (directSun + blockLight + prevBounce) + emitGlow) * rayTint;
+                        didHit = true;
+                        hitP = candHitP;
+                        surfN = candSurfN;
+                        hitTexCoord = texCoord;
+                        hitVType = vType;
+                        break;
                     }
                 }
             }
@@ -332,6 +320,32 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
             hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
         }
         p += rayDir * (max(dt, 0.001) + 1e-3);
+    }
+
+    if (didHit) {
+        vec4 ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
+        vec3 camRelPos = hitP - params.voxelCamOffset.xyz;
+
+        vec3 directSun = vec3(0.0);
+        if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
+            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+            float ndotl = (hitVType == 2u)
+                ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                : max(dot(surfN, sunDir), 0.0);
+            if (ndotl > 0.0) {
+                float vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, camRelPos, surfN, 0.0, false);
+                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+            }
+        }
+
+        vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, camRelPos, rng);
+
+        vec3 sampleWin = clamp(hitP + surfN * 0.65, vec3(0.5), vec3(127.5));
+        vec3 prevBounce = (params.lightGridOriginCell.w != 0) ? (sampleIrcAirOnly(sampleWin, originMod) * 0.78) : vec3(0.0);
+
+        vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+        return (bounceReflectance(ae.rgb) * (directSun + blockLight + prevBounce) + emitGlow) * rayTint;
     }
 
     // Suppress sky dome bounce in Nether/End; provide subtle dimension-appropriate floor

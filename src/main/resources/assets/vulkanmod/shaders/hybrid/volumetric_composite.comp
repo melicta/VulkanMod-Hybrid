@@ -143,7 +143,6 @@ void main() {
     float fogSliceW;
     float worldDist = 0.0;
     float cylDist = 0.0;
-    float extraDist = 0.0;
     uint matId = 0u;
     bool isSky = (depth >= 0.999999);
     int envFlags = params.voxelOriginMod.w;
@@ -202,11 +201,12 @@ void main() {
         vec4 nm = texelFetch(gNormalMat, px, 0);
         matId = unpackMatId(nm.a);
         vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+        vec3 sun = vec3(0.0);
 
         if (matId == 0u) {
             hdr = albedoLinear;
         } else {
-            vec3 sun = texelFetch(sunIrradiance, px, 0).rgb;
+            sun = texelFetch(sunIrradiance, px, 0).rgb;
             vec3 denoised = texelFetch(denoisedIrradiance, px, 0).rgb;
             vec3 emissive = texelFetch(gEmissive, px, 0).rgb;
             vec3 ambientIrr = vec3(0.005);
@@ -229,13 +229,10 @@ void main() {
         cylDist = max(length(camRelPos.xz), abs(camRelPos.y));
         rayDir = camRelPos / max(worldDist, 1e-4);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
-        extraDist = max(worldDist - farD, 0.0);
 
         if (isUnderwater && dimMode == 0 && matId != 0u) {
-            vec3 sun = texelFetch(sunIrradiance, px, 0).rgb;
             float sunL = dot(sun, vec3(0.2126, 0.7152, 0.0722));
             if (sunL > 0.002) {
-                vec4 nm = texelFetch(gNormalMat, px, 0);
                 vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
                 float upW = smoothstep(0.15, 0.65, N.y);
                 vec3 sunDir = normalize(params.sunDirAndElev.xyz);
@@ -244,7 +241,6 @@ void main() {
                 vec3 wPos = params.camWorldPosAndTime.xyz + camRelPos;
                 vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
                 float caust = evalSurfaceCaustics(cUV, params.camWorldPosAndTime.w);
-                vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
                 hdr += albedoLinear * sun * (max(caust - 0.12, 0.0) * upW * exp(-worldDist * 0.06) * 0.85);
             }
         }
@@ -301,7 +297,10 @@ void main() {
             float fogStart = (dimMode == 1) ? (fogEnd * 0.40) : (fogEnd * 0.55);
             if (cylDist > fogStart) {
                 vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
-                vec3 horizonHaze = dimBackdrop * skyFog.a + skyFog.rgb;
+                vec3 hazeBase = (dimMode == 1)
+                        ? dimBackdrop * mix(1.05, 0.65, clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0))
+                        : dimBackdrop;
+                vec3 horizonHaze = hazeBase * skyFog.a + skyFog.rgb;
                 float t = clamp((cylDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
                 float s = t * t * (3.0 - 2.0 * t);
                 float tailTrans = (1.0 - s) * (1.0 - s * 0.35);

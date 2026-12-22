@@ -8,13 +8,17 @@ layout (binding = 0) uniform TranslucentUB {
     mat4 ShadowVP;
     mat4 InvCurrMVP;
     vec4 SunColorAndElev;
-    vec4 TranslucentSunDir4;
-    vec4 TranslucentCamTime4;
-    vec4 TranslucentRenderSize4;
+    vec4 TranslucentSunDir4;    // xyz = sunDir, w = isUnderwater
+    vec4 TranslucentCamTime4;   // xyz = mod1024 camPos, w = timeSec
+    vec4 TranslucentRenderSize4;// xy = renderSize, z = hasColoredShadow, w = eyeSkyLight
     vec4 VoxelCamOffset;
     vec4 VoxelOriginMod;
     vec4 LightGridCamOffset;
     vec4 LightGridOriginInfo;
+    mat4 ModelViewMat;
+    vec4 TranslucentEnvFog4;    // rgb = envFogColor (sRGB), w = nightVisionScale
+    vec4 TranslucentEnvMeta4;   // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = renderDistBlocks
+    vec4 TranslucentBlockFog4;  // xyz = blockFogAnchor, w = calibration (0 when inactive)
 };
 
 layout (binding = 2) uniform SectionData {
