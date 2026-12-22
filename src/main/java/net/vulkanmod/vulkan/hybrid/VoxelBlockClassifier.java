@@ -444,7 +444,7 @@ public final class VoxelBlockClassifier {
         }
 
         if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && hasFluid && fluidState.is(FluidTags.WATER)) {
-            return new Entry(0, aabb24, emissiveSubBits, fogParams,
+            return new Entry(0, VoxelSectionData.FULL_AABB | 1, emissiveSubBits, fogParams,
                     0x3F76E4, 0, TINT_WATER, false, false, type, emission);
         }
 
@@ -843,6 +843,10 @@ public final class VoxelBlockClassifier {
             }
         }
 
+        if (type == HybridConfig.VOXEL_TYPE_TRANSPARENT && hasFluid && fluidState.is(FluidTags.WATER)
+                && outExtra != null && outExtra.length >= 1) {
+            outExtra[0] = VoxelSectionData.FULL_AABB | 1;
+        }
         int rgb24 = resolveRgb24(state, fluidState, region, pos, type);
         return VoxelSectionData.packVoxel(type, emission, rgb24);
     }

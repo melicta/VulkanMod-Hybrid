@@ -60,7 +60,7 @@ bool isVoxelWater(vec3 camRelPos, bool fallbackUnderwater) {
     }
     ivec3 tc = (ivec3(floor(p)) + params.voxelOriginMod.xyz) & 127;
     uint occ = texelFetch(voxelOccupancy, tc, 0).r;
-    return (occ != 0u) && ((occ >> 28u) == 3u);
+    return ((occ >> 28u) == 3u) && ((occ & 1u) != 0u);
 }
 
 float phaseHG(float cosTheta, float g) {

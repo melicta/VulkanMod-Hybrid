@@ -43,9 +43,14 @@ void main() {
 
     uint vtype = packed >> 28u;
     uint aabb24 = hasAabb ? voxelPayload[baseOffset + 4096 + localIdx] : ((vtype == 8u) ? 0xFFu : 0x00FFF000u);
-    uint occVal = (vtype == 5u || vtype == 6u || vtype == 8u)
-        ? ((packed & 0xFF000000u) | (aabb24 & 0x00FFFFFFu))
-        : packed;
+    uint occVal;
+    if (vtype == 5u || vtype == 6u || vtype == 8u) {
+        occVal = (packed & 0xFF000000u) | (aabb24 & 0x00FFFFFFu);
+    } else if (vtype == 3u) {
+        occVal = (packed & 0xFF000000u) | (aabb24 & 1u);
+    } else {
+        occVal = packed;
+    }
     imageStore(uVoxelOccupancy, dstCoord, uvec4(occVal, 0u, 0u, 0u));
 
     uint emission = (packed >> 24u) & 0xFu;

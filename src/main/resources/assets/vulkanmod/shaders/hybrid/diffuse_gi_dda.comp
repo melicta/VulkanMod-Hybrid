@@ -379,7 +379,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
         if (dist2 > radius * radius) {
             continue;
         }
-        float dist = sqrt(max(dist2, 0.25));
+        float dist = sqrt(max(dist2, 1e-4));
         vec3 L = toL / dist;
         float ndotl = max(dot(hitNormal, L), 0.0);
         if (ndotl <= 0.0) {
@@ -458,7 +458,7 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
 
 vec3 traceDiffuseRay(
         vec3 camRelPos, vec3 N, uint matId, float skyLight,
-        ivec2 fullPx, ivec2 renderSize, int frameCounter,
+        ivec2 fullPx, ivec2 renderSize,
         float u1, float u2, float subPick, inout uint rng
 ) {
     float camDist = length(camRelPos);
@@ -545,68 +545,70 @@ vec3 traceDiffuseRay(
             vec3 tMax = (nextBrick - p) * invDir;
             float dt = min(tMax.x, min(tMax.y, tMax.z));
             if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
-                hitNormal = vec3(-sign(rayDir.x), 0.0, 0.0);
+                hitNormal = vec3(rayDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
             } else if (tMax.y <= tMax.z) {
-                hitNormal = vec3(0.0, -sign(rayDir.y), 0.0);
+                hitNormal = vec3(0.0, rayDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
             } else {
-                hitNormal = vec3(0.0, 0.0, -sign(rayDir.z));
+                hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
             }
             p += rayDir * (max(dt, 0.001) + 1e-3);
             continue;
         }
 
-        ivec3 texCoord = (vCoord + originMod) & 127;
-        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
-        if (occ != 0u && vCoord != startVoxel) {
-            uint vType = (occ >> 28u) & 0xFu;
-            if (vType == 7u) {
-                vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
-                rayTint *= mix(vec3(1.0), glassCol, 0.82);
-            } else if (vType != 3u) {
-                vec3 hitP = p;
-                vec3 surfN = hitNormal;
-                bool subHit = true;
-                if (vType == 5u || vType == 6u) {
-                    float subT;
-                    vec3 subN;
-                    subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
-                    if (subHit) {
-                        hitP = p + rayDir * subT;
-                        surfN = subN;
-                    }
-                } else if (vType == 8u) {
-                    float subT;
-                    vec3 subN;
-                    subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
-                    if (subHit) {
-                        hitP = p + rayDir * subT;
-                        surfN = subN;
-                    }
-                }
-                if (subHit) {
-                    vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
-                    vec3 hitCamRel = hitP - params.voxelCamOffset.xyz;
-
-                    vec3 directSun = vec3(0.0);
-                    if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
-                        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                        float ndotl = (vType == 2u)
-                            ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
-                            : max(dot(surfN, sunDir), 0.0);
-                        if (ndotl > 0.0) {
-                            float vis = evalSunShadowFast(hitCamRel, surfN, min(skyLight, 0.25));
-                            float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-                            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+        if (vCoord != startVoxel) {
+            ivec3 texCoord = (vCoord + originMod) & 127;
+            uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+            if (occ != 0u) {
+                uint vType = (occ >> 28u) & 0xFu;
+                if (vType == 7u) {
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                    rayTint *= mix(vec3(1.0), glassCol, 0.82);
+                } else if (vType != 3u) {
+                    vec3 hitP = p;
+                    vec3 surfN = hitNormal;
+                    bool subHit = true;
+                    if (vType == 5u || vType == 6u) {
+                        float subT;
+                        vec3 subN;
+                        subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
+                        if (subHit) {
+                            hitP = p + rayDir * subT;
+                            surfN = subN;
+                        }
+                    } else if (vType == 8u) {
+                        float subT;
+                        vec3 subN;
+                        subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
+                        if (subHit) {
+                            hitP = p + rayDir * subT;
+                            surfN = subN;
                         }
                     }
+                    if (subHit) {
+                        vec4 ae = texelFetch(voxelAlbedoEmit, texCoord, 0);
+                        vec3 hitCamRel = hitP - params.voxelCamOffset.xyz;
 
-                    vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, hitCamRel, rng);
+                        vec3 directSun = vec3(0.0);
+                        if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
+                            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                            float ndotl = (vType == 2u)
+                                ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                                : max(dot(surfN, sunDir), 0.0);
+                            if (ndotl > 0.0) {
+                                float vis = evalSunShadowFast(hitCamRel, surfN, min(skyLight, 0.25));
+                                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                            }
+                        }
 
-                    vec3 sampleWin = clamp(hitP + surfN * 0.65, vec3(0.5), vec3(127.5));
-                    vec3 ircBounce = sampleIrcAirOnly(sampleWin, originMod) * 0.95;
+                        vec3 blockLight = evalLightGridDirect(hitP + surfN * 0.05, surfN, hitCamRel, rng);
 
-                    vec3 emitGlow = ae.rgb * (ae.a * 2.5);
-                    return (bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow) * rayTint;
+                        vec3 sampleWin = clamp(hitP + surfN * 0.65, vec3(0.5), vec3(127.5));
+                        vec3 ircBounce = sampleIrcAirOnly(sampleWin, originMod) * 0.95;
+
+                        vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+                        return (bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow) * rayTint;
+                    }
                 }
             }
         }
@@ -615,11 +617,11 @@ vec3 traceDiffuseRay(
         vec3 tMax = (nextVoxel - p) * invDir;
         float dt = min(tMax.x, min(tMax.y, tMax.z));
         if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
-            hitNormal = vec3(-sign(rayDir.x), 0.0, 0.0);
+            hitNormal = vec3(rayDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
         } else if (tMax.y <= tMax.z) {
-            hitNormal = vec3(0.0, -sign(rayDir.y), 0.0);
+            hitNormal = vec3(0.0, rayDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
         } else {
-            hitNormal = vec3(0.0, 0.0, -sign(rayDir.z));
+            hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
         }
         p += rayDir * (max(dt, 0.001) + 1e-3);
     }
@@ -663,7 +665,7 @@ void main() {
 
     // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (64-frame R2 + blue-noise,
     // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
-    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, fullPx, renderSize, frameCounter, u1, u2, nextRand(rng), rng);
+    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, fullPx, renderSize, u1, u2, nextRand(rng), rng);
     float nightVision = getNightVisionScale();
     if (nightVision > 0.001) {
         avgRad += vec3(0.06, 0.065, 0.075) * nightVision;

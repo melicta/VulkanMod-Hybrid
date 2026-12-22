@@ -45,6 +45,9 @@ float phaseHG(float cosTheta, float g) {
 }
 
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
+    if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
+        return 0.0;
+    }
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
         if (eyeSkyLight < 0.08 && worldY < 110.0) {
@@ -70,9 +73,6 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool
                 return 0.0;
             }
         }
-    }
-    if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
-        return 0.0;
     }
     return 1.0;
 }
@@ -171,7 +171,11 @@ void main() {
         vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         vec4 nearH = params.invCurrMVP * vec4(ndcXY, 0.0, 1.0);
         vec4 midH = params.invCurrMVP * vec4(ndcXY, 0.5, 1.0);
-        sRayDir[lid.y][lid.x] = normalize((midH.xyz / midH.w) - (nearH.xyz / nearH.w));
+        vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
+        vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
+        vec3 rayDirRaw = midP - nearP;
+        float rayLen = length(rayDirRaw);
+        sRayDir[lid.y][lid.x] = (rayLen > 1e-6) ? (rayDirRaw / rayLen) : vec3(0.0, 1.0, 0.0);
     }
     barrier();
 
@@ -222,10 +226,11 @@ void main() {
             float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
             vec3 vp = camRelPos + params.voxelCamOffset.xyz;
             bool inAirAboveWater = false;
-            if (all(greaterThanEqual(vp, vec3(0.0))) && all(lessThan(vp, vec3(128.0)))) {
-                ivec3 tc = (ivec3(floor(vp)) + params.voxelOriginMod.xyz) & 127;
+            ivec3 vc = ivec3(floor(vp));
+            if (all(greaterThanEqual(vc, ivec3(0))) && all(lessThan(vc, ivec3(128)))) {
+                ivec3 tc = (vc + params.voxelOriginMod.xyz) & 127;
                 uint occ = texelFetch(voxelOccupancy, tc, 0).r;
-                inAirAboveWater = (occ == 0u);
+                inAirAboveWater = (occ == 0u || (occ >> 28u) == 2u);
             }
             sunInscatter = vec3(0.0);
             if (inAirAboveWater) {
@@ -299,10 +304,10 @@ void main() {
     }
 
     currVal = vec4(
-        (isnan(currVal.r) || isinf(currVal.r)) ? 0.0 : max(currVal.r, 0.0),
-        (isnan(currVal.g) || isinf(currVal.g)) ? 0.0 : max(currVal.g, 0.0),
-        (isnan(currVal.b) || isinf(currVal.b)) ? 0.0 : max(currVal.b, 0.0),
-        (isnan(currVal.a) || isinf(currVal.a)) ? 0.0 : max(currVal.a, 0.0)
+        (isnan(currVal.r) || isinf(currVal.r)) ? 0.0 : clamp(currVal.r, 0.0, 65504.0),
+        (isnan(currVal.g) || isinf(currVal.g)) ? 0.0 : clamp(currVal.g, 0.0, 65504.0),
+        (isnan(currVal.b) || isinf(currVal.b)) ? 0.0 : clamp(currVal.b, 0.0, 65504.0),
+        (isnan(currVal.a) || isinf(currVal.a)) ? 0.0 : clamp(currVal.a, 0.0, 65504.0)
     );
     imageStore(outFroxelRaw, fCoord, currVal);
 }

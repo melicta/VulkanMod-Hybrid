@@ -180,7 +180,7 @@ void main() {
     // Horizon distance fade so clouds blend gently into distant sky
     float horizonFade = (1.0 - smoothstep(550.0, 1750.0, tEnter)) * smoothstep(0.004, 0.045, abs(rayDir.y));
     vec4 currCloud = vec4(accumScatter * horizonFade, mix(1.0, transmittance, horizonFade));
-    float midCloudDist = clamp((0.5 * (bottomY + topY) - camY) / max(abs(rayDir.y), 0.05), 80.0, 1200.0);
+    float midCloudDist = clamp(abs(0.5 * (bottomY + topY) - camY) / max(abs(rayDir.y), 0.05), 80.0, 1200.0);
     float tHit = (tHitWeight > 1e-4) ? (tHitAccum / tHitWeight) : midCloudDist;
 
     // Temporal reprojection using weighted cloud hit distance + camera delta
@@ -198,23 +198,9 @@ void main() {
                 vec4 h11 = texelFetch(inCloudHistory, clamp(basePx + ivec2(1, 1), ivec2(0), giSize - 1), 0);
                 // Reject history if any bilinear tap carries the opaque sentinel (alpha < 0)
                 if (min(min(h00.a, h10.a), min(h01.a, h11.a)) >= 0.0) {
-                    vec4 prevCloud = texture(inCloudHistory, prevUV);
-                    if (prevCloud.a >= 0.0) {
-                        vec4 nMin = currCloud;
-                        vec4 nMax = currCloud;
-                        ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(giSize))), ivec2(0), giSize - 1);
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                vec4 s = texelFetch(inCloudHistory, clamp(prevPx + ivec2(dx, dy), ivec2(0), giSize - 1), 0);
-                                if (s.a >= 0.0) {
-                                    nMin = min(nMin, s);
-                                    nMax = max(nMax, s);
-                                }
-                            }
-                        }
-                        prevCloud = clamp(prevCloud, nMin, nMax);
-                        currCloud = mix(prevCloud, currCloud, 0.14);
-                    }
+                    vec2 f = fract(fpPrev);
+                    vec4 prevCloud = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+                    currCloud = mix(prevCloud, currCloud, 0.14);
                 }
             }
         }

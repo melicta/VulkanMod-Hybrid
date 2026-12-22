@@ -224,6 +224,19 @@ vec3 safeInvDir(vec3 d) {
 // Voxel DDA from a fog cell to the emitter, identical in spirit to the surface
 // lighting trace in direct_lighting.comp (brick skipping + sub-voxel AABB tests).
 vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    vec3 p = startCamRel + params.voxelCamOffset.xyz;
+    if (all(greaterThanEqual(p, vec3(0.0))) && all(lessThan(p, vec3(128.0)))) {
+        ivec3 startVoxel = ivec3(floor(p));
+        uint startOcc = texelFetch(voxelOccupancy, (startVoxel + originMod) & 127, 0).r;
+        if (startOcc != 0u) {
+            uint startType = startOcc >> 28u;
+            if (startType == 1u || startType == 4u) {
+                return vec3(0.0);
+            }
+        }
+    }
+
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
     if (totalDist <= 0.2) {
@@ -233,11 +246,9 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
     float targetDist = totalDist - 0.05;
     ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
 
-    vec3 p = startCamRel + params.voxelCamOffset.xyz;
     vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
 
-    ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
     ivec3 lastBrick = ivec3(-9999);
     uint brickMask = 0u;

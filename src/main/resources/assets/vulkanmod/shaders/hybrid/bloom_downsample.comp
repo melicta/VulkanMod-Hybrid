@@ -49,7 +49,7 @@ void main() {
 
         float peak = max(col.r, max(col.g, col.b));
         float soft = clamp(peak - 0.90, 0.0, 0.40);
-        float contrib = (soft * soft) / 0.80 + max(peak - 1.10, 0.0);
+        float contrib = max((soft * soft) / 0.80, peak - 1.10);
         col *= contrib / max(peak, 1e-4);
     } else {
         col = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
