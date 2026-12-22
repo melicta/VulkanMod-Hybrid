@@ -160,13 +160,20 @@ public class BuildTask extends ChunkTask {
                             }
                             voxelNonEmpty = true;
                             int vtype = packedVoxel >>> 28;
-                            if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
+                            if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS
+                                    || blockState.is(Blocks.SLIME_BLOCK)
+                                    || blockState.is(Blocks.HONEY_BLOCK)) {
                                 voxelHasColoredGlass = true;
-                            } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE
+                            } else if ((vtype == HybridConfig.VOXEL_TYPE_EMISSIVE
                                     || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE
-                                    || ((packedVoxel >>> 24) & 0xF) > 0) {
+                                    || ((packedVoxel >>> 24) & 0xF) > 0)
+                                    && !blockState.is(Blocks.SCULK)
+                                    && !blockState.is(Blocks.SCULK_VEIN)) {
                                 boolean occludedEmitter = false;
-                                if (blockState.is(Blocks.LAVA) || blockState.isSolidRender()) {
+                                if (blockState.getBlock() instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) {
+                                    var facing = blockState.getValue(net.minecraft.world.level.block.AbstractFurnaceBlock.FACING);
+                                    occludedEmitter = this.region.getBlockState(neighborPos.setWithOffset(blockPos, facing)).isSolidRender();
+                                } else if (blockState.is(Blocks.LAVA) || blockState.isSolidRender()) {
                                     int bx = blockPos.getX();
                                     int by = blockPos.getY();
                                     int bz = blockPos.getZ();

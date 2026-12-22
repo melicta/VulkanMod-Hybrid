@@ -9,7 +9,11 @@ import net.minecraft.client.renderer.block.model.BlockStateModel;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockAndTintGetter;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.SculkSensorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SculkSensorPhase;
 import net.minecraft.world.level.levelgen.SingleThreadedRandomSource;
 import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.Initializer;
@@ -93,19 +97,52 @@ public class BlockRenderer extends AbstractBlockRenderContext {
 
         TerrainBufferBuilder bb = null;
         int prevAttr = -1;
-        if (emissive) {
+        int overrideAttr = -1;
+        Block block = this.blockState.getBlock();
+        if (block instanceof AbstractFurnaceBlock && this.blockState.getValue(AbstractFurnaceBlock.LIT)) {
+            if (quad.lightFace() == this.blockState.getValue(AbstractFurnaceBlock.FACING)) {
+                overrideAttr = (9 << 4) | HybridConfig.MAT_EMISSIVE_WARM;
+            }
+        } else if (block instanceof SculkSensorBlock) {
+            boolean active = SculkSensorBlock.getPhase(this.blockState) == SculkSensorPhase.ACTIVE;
+            float minY = Math.min(Math.min(quad.getY(0), quad.getY(1)), Math.min(quad.getY(2), quad.getY(3)));
+            float maxY = Math.max(Math.max(quad.getY(0), quad.getY(1)), Math.max(quad.getY(2), quad.getY(3)));
+            if (maxY > 1.01f || !quad.diffuseShade()) {
+                // Calibrated amethyst crystal above the sensor
+                overrideAttr = active ? ((4 << 4) | HybridConfig.MAT_EMISSIVE_PURPLE) : HybridConfig.MAT_SOLID;
+            } else if (minY >= 0.499f && maxY <= 1.001f) {
+                // Tendrils
+                overrideAttr = ((active ? 11 : 2) << 4) | HybridConfig.MAT_EMISSIVE_CYAN;
+            } else if (maxY <= 0.501f) {
+                // Base slab: only tiny cyan speckles pulse softly
+                overrideAttr = ((active ? 3 : 1) << 4) | HybridConfig.MAT_EMISSIVE_CYAN;
+            }
+        } else if (emissive) {
+            overrideAttr = (15 << 4) | HybridConfig.MAT_EMISSIVE;
+        }
+
+        if (overrideAttr != -1 || effectiveRenderType == TerrainRenderType.TRANSLUCENT) {
             bb = terrainBuilder.getBufferBuilder(
                     (effectiveRenderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling)
                             ? QuadFacing.UNDEFINED.ordinal()
                             : quad.getQuadFacing().ordinal()
             );
-            prevAttr = bb.getMaterialAttr();
-            int currentEmission = (prevAttr >>> 4) & 0xF;
-            int quadEmission = 15;
-            if (quadEmission > currentEmission || (prevAttr & 0xF) != HybridConfig.MAT_EMISSIVE) {
-                bb.setMaterialAttr((quadEmission << 4) | HybridConfig.MAT_EMISSIVE);
-            } else {
-                prevAttr = -1;
+            int currentAttr = bb.getMaterialAttr();
+            int baseMat = currentAttr & 0xF;
+            if (overrideAttr == -1 && (baseMat == HybridConfig.MAT_SLIME || baseMat == HybridConfig.MAT_HONEY)) {
+                // Mark inner nested cube quads (cullFace == null) using unused upper nibble bit 0x10.
+                if (quad.cullFace() == null) {
+                    overrideAttr = currentAttr | 0x10;
+                }
+            } else if (emissive && overrideAttr == ((15 << 4) | HybridConfig.MAT_EMISSIVE)) {
+                int currentEmission = (currentAttr >>> 4) & 0xF;
+                if (15 <= currentEmission && baseMat == HybridConfig.MAT_EMISSIVE) {
+                    overrideAttr = -1;
+                }
+            }
+            if (overrideAttr != -1 && overrideAttr != currentAttr) {
+                prevAttr = currentAttr;
+                bb.setMaterialAttr(overrideAttr);
             }
         }
 

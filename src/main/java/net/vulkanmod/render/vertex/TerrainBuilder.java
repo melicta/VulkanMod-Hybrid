@@ -3,8 +3,12 @@ package net.vulkanmod.render.vertex;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SculkCatalystBlock;
+import net.minecraft.world.level.block.SculkSensorBlock;
+import net.minecraft.world.level.block.SculkShriekerBlock;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -268,19 +272,63 @@ public class TerrainBuilder {
     }
 
     private static int computeBlockGeometryAttributes(BlockState blockState) {
+        Block block = blockState.getBlock();
         int lightEmission = Math.min(15, Math.max(0, blockState.getLightEmission()));
 
         int materialId;
-        if (lightEmission > 0) {
-            materialId = HybridConfig.MAT_EMISSIVE;
-        } else if (blockState.getBlock() instanceof StainedGlassBlock
-                || blockState.getBlock() instanceof StainedGlassPaneBlock
+        if (block instanceof AbstractFurnaceBlock) {
+            // Non-front faces stay dark stone; BlockRenderer.endRenderQuad enables warm hearth emission on FACING only.
+            materialId = HybridConfig.MAT_SOLID;
+            lightEmission = 0;
+        } else if (block instanceof SculkSensorBlock) {
+            // Per-quad split (slab vs tendrils vs calibrated amethyst) happens in BlockRenderer.endRenderQuad.
+            materialId = HybridConfig.MAT_SOLID;
+            lightEmission = 0;
+        } else if (block == Blocks.SCULK || block == Blocks.SCULK_VEIN) {
+            materialId = HybridConfig.MAT_EMISSIVE_CYAN;
+            lightEmission = 4;
+        } else if (block == Blocks.SCULK_CATALYST) {
+            materialId = HybridConfig.MAT_EMISSIVE_CYAN;
+            lightEmission = blockState.getValue(SculkCatalystBlock.PULSE) ? 10 : 6;
+        } else if (block == Blocks.SCULK_SHRIEKER) {
+            materialId = HybridConfig.MAT_EMISSIVE_CYAN;
+            boolean shrieking = blockState.getValue(SculkShriekerBlock.SHRIEKING);
+            boolean canSummon = blockState.getValue(SculkShriekerBlock.CAN_SUMMON);
+            lightEmission = shrieking ? 11 : (canSummon ? 6 : 2);
+        } else if ((block == Blocks.CAVE_VINES || block == Blocks.CAVE_VINES_PLANT) && lightEmission > 0) {
+            materialId = HybridConfig.MAT_EMISSIVE_WARM_FOLIAGE;
+            lightEmission = 8;
+        } else if (lightEmission > 0) {
+            if (block == Blocks.SOUL_TORCH || block == Blocks.SOUL_WALL_TORCH
+                    || block == Blocks.SOUL_LANTERN || block == Blocks.SOUL_CAMPFIRE) {
+                materialId = HybridConfig.MAT_EMISSIVE_CYAN;
+            } else if (block == Blocks.CRYING_OBSIDIAN || block == Blocks.RESPAWN_ANCHOR
+                    || block == Blocks.AMETHYST_CLUSTER || block == Blocks.LARGE_AMETHYST_BUD
+                    || block == Blocks.MEDIUM_AMETHYST_BUD || block == Blocks.SMALL_AMETHYST_BUD) {
+                materialId = HybridConfig.MAT_EMISSIVE_PURPLE;
+            } else if (block == Blocks.TORCH || block == Blocks.WALL_TORCH
+                    || block == Blocks.LANTERN || block == Blocks.CAMPFIRE
+                    || block == Blocks.MAGMA_BLOCK || block == Blocks.REDSTONE_ORE
+                    || block == Blocks.DEEPSLATE_REDSTONE_ORE || block == Blocks.REDSTONE_TORCH
+                    || block == Blocks.REDSTONE_WALL_TORCH || block == Blocks.JACK_O_LANTERN
+                    || block == Blocks.COPPER_BULB || block == Blocks.EXPOSED_COPPER_BULB
+                    || block == Blocks.WEATHERED_COPPER_BULB || block == Blocks.OXIDIZED_COPPER_BULB
+                    || block == Blocks.WAXED_COPPER_BULB || block == Blocks.WAXED_EXPOSED_COPPER_BULB
+                    || block == Blocks.WAXED_WEATHERED_COPPER_BULB || block == Blocks.WAXED_OXIDIZED_COPPER_BULB) {
+                materialId = HybridConfig.MAT_EMISSIVE_WARM;
+            } else {
+                materialId = HybridConfig.MAT_EMISSIVE;
+            }
+        } else if (block instanceof StainedGlassBlock
+                || block instanceof StainedGlassPaneBlock
                 || blockState.is(Blocks.TINTED_GLASS)) {
             materialId = HybridConfig.MAT_STAINED_GLASS;
+        } else if (blockState.is(Blocks.SLIME_BLOCK)) {
+            materialId = HybridConfig.MAT_SLIME;
+        } else if (blockState.is(Blocks.HONEY_BLOCK)) {
+            materialId = HybridConfig.MAT_HONEY;
         } else if (blockState.is(Blocks.ICE)
-                || blockState.is(Blocks.FROSTED_ICE)
-                || blockState.is(Blocks.SLIME_BLOCK)
-                || blockState.is(Blocks.HONEY_BLOCK)) {
+                || blockState.is(Blocks.FROSTED_ICE)) {
             materialId = HybridConfig.MAT_TRANSLUCENT_GEL;
         } else if (blockState.is(BlockTags.LEAVES)) {
             materialId = HybridConfig.MAT_LEAVES;

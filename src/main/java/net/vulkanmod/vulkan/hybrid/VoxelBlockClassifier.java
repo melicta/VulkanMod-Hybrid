@@ -7,13 +7,19 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.AbstractCandleBlock;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BeaconBeamBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SculkCatalystBlock;
+import net.minecraft.world.level.block.SculkSensorBlock;
+import net.minecraft.world.level.block.SculkShriekerBlock;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
+import net.minecraft.world.level.block.state.properties.SculkSensorPhase;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
@@ -123,6 +129,7 @@ public final class VoxelBlockClassifier {
         FOG_PROFILES.put(Blocks.REDSTONE_LAMP, new FogProfile(0.20f, 11.0f));
         FOG_PROFILES.put(Blocks.REDSTONE_TORCH, new FogProfile(0.10f, 6.0f));
         FOG_PROFILES.put(Blocks.REDSTONE_WALL_TORCH, new FogProfile(0.10f, 6.0f));
+        FOG_PROFILES.put(Blocks.SCULK_CATALYST, new FogProfile(0.20f, 10.0f));
 
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.LAVA, 0xFF5A10);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.GLOWSTONE, 0xFFD478);
@@ -173,6 +180,14 @@ public final class VoxelBlockClassifier {
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.DEEPSLATE_REDSTONE_ORE, 0xFF2818);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.FIRE, 0xFF8C24);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.SOUL_FIRE, 0x38D8E8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK_CATALYST, 0x18D8E0);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK_SHRIEKER, 0x18D8E0);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK_SENSOR, 0x18E0E8);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CALIBRATED_SCULK_SENSOR, 0x40D8F0);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK, 0x107078);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.SCULK_VEIN, 0x107078);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES, 0xF0B440);
+        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES_PLANT, 0xF0B440);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES, 0xFFD060);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.CAVE_VINES_PLANT, 0xFFD060);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.COPPER_BULB, 0xFFAA44);
@@ -274,7 +289,7 @@ public final class VoxelBlockClassifier {
         }
 
         boolean isLava = hasFluid && fluidState.is(FluidTags.LAVA);
-        int emission = isLava ? 15 : Math.min(15, Math.max(0, state.getLightEmission()));
+        int emission = resolveVoxelEmission(state, isLava);
         boolean hasDynamicBlockShape = state.getBlock().hasDynamicShape();
 
         int type;
@@ -295,6 +310,7 @@ public final class VoxelBlockClassifier {
         } else if (emission > 0) {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
             fogParams = resolveFogParams(state, isLava);
+            emissiveSubBits = resolveSpecialEmissiveSubBits(state);
             if (!isLava) {
                 if (hasDynamicBlockShape) {
                     return DYNAMIC_ENTRY;
@@ -314,7 +330,9 @@ public final class VoxelBlockClassifier {
                     if (computedAabb != VoxelSectionData.FULL_AABB) {
                         type = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
                         aabb24 = computedAabb;
-                        emissiveSubBits = computeEmissiveSubBits(box);
+                        if (emissiveSubBits == 0) {
+                            emissiveSubBits = computeEmissiveSubBits(box);
+                        }
                     }
                 }
             }
@@ -661,6 +679,64 @@ public final class VoxelBlockClassifier {
         return VoxelSectionData.packAabb24(minX, minY, minZ, maxXm1, maxYm1, maxZm1);
     }
 
+    private static int resolveVoxelEmission(BlockState state, boolean isLava) {
+        if (isLava) {
+            return 15;
+        }
+        Block block = state.getBlock();
+        if (block == Blocks.CAVE_VINES || block == Blocks.CAVE_VINES_PLANT) {
+            return state.getLightEmission() > 0 ? 4 : 0;
+        }
+        if (block instanceof AbstractFurnaceBlock) {
+            return state.getValue(AbstractFurnaceBlock.LIT) ? 6 : 0;
+        }
+        if (block == Blocks.SCULK_CATALYST) {
+            return state.getValue(SculkCatalystBlock.PULSE) ? 8 : 6;
+        }
+        if (block == Blocks.SCULK_SHRIEKER) {
+            if (state.getValue(SculkShriekerBlock.SHRIEKING)) {
+                return 5;
+            }
+            return state.getValue(SculkShriekerBlock.CAN_SUMMON) ? 3 : 1;
+        }
+        if (block instanceof SculkSensorBlock) {
+            return SculkSensorBlock.getPhase(state) == SculkSensorPhase.ACTIVE ? 5 : 1;
+        }
+        if (block == Blocks.SCULK) {
+            // Gives soft cyan bounce in voxel GI/IRC; BuildTask excludes SCULK from LightGrid.
+            // SCULK_VEIN stays transparent in voxel grid so thin veins never block rays.
+            return 1;
+        }
+        return Math.min(15, Math.max(0, state.getLightEmission()));
+    }
+
+    private static int resolveSpecialEmissiveSubBits(BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof AbstractFurnaceBlock && state.getValue(AbstractFurnaceBlock.LIT)) {
+            Direction facing = state.getValue(AbstractFurnaceBlock.FACING);
+            int subX = 7;
+            int subZ = 7;
+            int subY = (block == Blocks.BLAST_FURNACE) ? 5 : 3;
+            switch (facing) {
+                case NORTH -> subZ = 0;
+                case SOUTH -> subZ = 15;
+                case WEST -> subX = 0;
+                case EAST -> subX = 15;
+                default -> {}
+            }
+            return (subX << 16) | (subY << 20) | (subZ << 24) | (1 << 28);
+        }
+        if (block instanceof SculkSensorBlock) {
+            // Place light at tendril height above the half-slab (y ~= 0.72)
+            return (7 << 16) | (11 << 20) | (7 << 24) | (1 << 28);
+        }
+        if (block == Blocks.SCULK_SHRIEKER) {
+            // Inner top soul swirl height (y ~= 0.59)
+            return (7 << 16) | (9 << 20) | (7 << 24) | (1 << 28);
+        }
+        return 0;
+    }
+
     private static int computeEmissiveSubBits(AABB box) {
         double fx = clampRange((box.minX + box.maxX) * 0.5, 0.18, 0.82);
         double fy = clampRange(box.minY + (box.maxY - box.minY) * 0.68, 0.18, 0.82);
@@ -690,7 +766,7 @@ public final class VoxelBlockClassifier {
         }
 
         boolean isLava = hasFluid && fluidState.is(FluidTags.LAVA);
-        int emission = isLava ? 15 : Math.min(15, Math.max(0, state.getLightEmission()));
+        int emission = resolveVoxelEmission(state, isLava);
 
         int type;
         if (state.is(Blocks.LIGHT)) {
@@ -704,8 +780,14 @@ public final class VoxelBlockClassifier {
             }
         } else if (emission > 0) {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
-            if (outExtra != null && outExtra.length >= 3) {
-                outExtra[2] = resolveFogParams(state, isLava);
+            int specialSub = resolveSpecialEmissiveSubBits(state);
+            if (outExtra != null) {
+                if (outExtra.length >= 2 && specialSub != 0) {
+                    outExtra[1] = specialSub;
+                }
+                if (outExtra.length >= 3) {
+                    outExtra[2] = resolveFogParams(state, isLava);
+                }
             }
             if (!isLava) {
                 VoxelShape shape = state.getShape(region, pos);
@@ -716,7 +798,9 @@ public final class VoxelBlockClassifier {
                         type = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
                         if (outExtra != null && outExtra.length >= 2) {
                             outExtra[0] = aabb24;
-                            outExtra[1] = computeEmissiveSubBits(box);
+                            if (specialSub == 0) {
+                                outExtra[1] = computeEmissiveSubBits(box);
+                            }
                         }
                     }
                 }

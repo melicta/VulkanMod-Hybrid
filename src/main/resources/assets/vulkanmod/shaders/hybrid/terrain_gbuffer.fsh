@@ -41,7 +41,30 @@ layout (location = 1) out vec4 gNormalMat;
 layout (location = 2) out vec2 gMotion;
 layout (location = 3) out vec4 gEmissive;
 
+const uint MAT_SOLID = 1u;
 const uint MAT_EMISSIVE = 4u;
+const uint MAT_FOLIAGE = 5u;
+const uint MAT_EMISSIVE_WARM = 11u;
+const uint MAT_EMISSIVE_WARM_FOLIAGE = 12u;
+const uint MAT_EMISSIVE_CYAN = 13u;
+const uint MAT_EMISSIVE_PURPLE = 14u;
+
+float evalEmissionMask(uint matId, vec3 texRgb) {
+    if (matId == MAT_EMISSIVE_WARM || matId == MAT_EMISSIVE_WARM_FOLIAGE) {
+        return smoothstep(0.18, 0.40, texRgb.r - texRgb.b)
+             * smoothstep(0.50, 0.80, texRgb.r)
+             * smoothstep(-0.04, 0.04, texRgb.r - texRgb.g);
+    }
+    if (matId == MAT_EMISSIVE_CYAN) {
+        return smoothstep(0.14, 0.35, min(texRgb.g, texRgb.b) - texRgb.r)
+             * smoothstep(0.32, 0.62, max(texRgb.g, texRgb.b));
+    }
+    if (matId == MAT_EMISSIVE_PURPLE) {
+        return smoothstep(0.10, 0.30, min(texRgb.r, texRgb.b) - texRgb.g)
+             * smoothstep(0.35, 0.65, max(texRgb.r, texRgb.b));
+    }
+    return 1.0;
+}
 
 vec2 sampleNearestUV(vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {
     vec2 safePixelSize = max(pixelSize, vec2(1e-6));
@@ -54,16 +77,17 @@ vec2 sampleNearestUV(vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreen
     return (texelCenter + texelOffset) * safePixelSize;
 }
 
-vec4 sampleTerrainAlbedo(vec2 uv) {
+vec4 sampleTerrainRaw(vec2 uv) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
     vec2 texelScreenSize = sqrt(du * du + dv * dv);
     vec2 snappedUV = sampleNearestUV(uv, TexelSize, du, dv, texelScreenSize);
-    return textureGrad(Sampler0, snappedUV, du, dv) * vertexColor;
+    return textureGrad(Sampler0, snappedUV, du, dv);
 }
 
 void main() {
-    vec4 albedo = sampleTerrainAlbedo(texCoord0);
+    vec4 texSample = sampleTerrainRaw(texCoord0);
+    vec4 albedo = texSample * vertexColor;
     if (albedo.a < AlphaCutout) {
         discard;
     }
@@ -90,21 +114,32 @@ void main() {
         motion = vec2(2.0, 2.0); // off-screen sentinel for behind-camera vertices
     }
 
-    float packedMatSky = float(materialId) + clamp(skyLightNorm, 0.0, 1.0) * (15.0 / 16.0);
-
     float emissionStrength = float(emissionLevel) / 15.0;
     if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
         emissionStrength = 1.0;
     }
+    float effEmission = 0.0;
     vec3 emissiveColor = vec3(0.0);
     if (emissionStrength > 0.0) {
-        vec3 albedoLin = pow(max(albedo.rgb, vec3(0.0)), vec3(2.2));
-        float albedoLuma = dot(albedoLin, vec3(0.2126, 0.7152, 0.0722));
-        emissiveColor = albedoLin * (emissionStrength * (0.70 + 1.15 * albedoLuma) * 1.90);
+        float mask = evalEmissionMask(materialId, texSample.rgb);
+        effEmission = emissionStrength * mask;
+        if (effEmission > 0.001) {
+            vec3 texLin = pow(max(texSample.rgb, vec3(0.0)), vec3(2.2));
+            float texLuma = dot(texLin, vec3(0.2126, 0.7152, 0.0722));
+            emissiveColor = texLin * (effEmission * (0.85 + 1.15 * texLuma) * 1.90);
+        }
     }
+
+    uint outMatId = materialId;
+    if (materialId == MAT_EMISSIVE_WARM_FOLIAGE) {
+        outMatId = MAT_FOLIAGE;
+    } else if (materialId == MAT_EMISSIVE_WARM || materialId == MAT_EMISSIVE_CYAN || materialId == MAT_EMISSIVE_PURPLE) {
+        outMatId = (effEmission > 0.05) ? MAT_EMISSIVE : MAT_SOLID;
+    }
+    float packedMatSky = float(outMatId) + clamp(skyLightNorm, 0.0, 1.0) * (15.0 / 16.0);
 
     gAlbedo = vec4(albedo.rgb, albedo.a * fadeFactor);
     gNormalMat = vec4(normal, packedMatSky);
     gMotion = motion;
-    gEmissive = vec4(emissiveColor, emissionStrength);
+    gEmissive = vec4(emissiveColor, effEmission);
 }

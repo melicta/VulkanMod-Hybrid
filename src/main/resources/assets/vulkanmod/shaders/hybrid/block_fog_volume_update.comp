@@ -357,8 +357,19 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (distSq >= radius * radius) {
             continue;
         }
+        float invD = inversesqrt(max(distSq, 1e-4));
+        vec3 lightToCell = -toL * invD;
+        vec3 lf = fract(l.posAndRadius.xyz);
+        float dirW = 1.0;
+        if (lf.x < 0.08) dirW = smoothstep(-0.02, 0.28, -lightToCell.x);
+        else if (lf.x > 0.92) dirW = smoothstep(-0.02, 0.28, lightToCell.x);
+        else if (lf.z < 0.08) dirW = smoothstep(-0.02, 0.28, -lightToCell.z);
+        else if (lf.z > 0.92) dirW = smoothstep(-0.02, 0.28, lightToCell.z);
+        if (dirW <= 0.001) {
+            continue;
+        }
         float window = scatterWindow(distSq, radius);
-        float score = (l.colorAndPower.w * strength / (distSq + 0.65)) * window;
+        float score = (l.colorAndPower.w * strength / (distSq + 0.65)) * window * dirW;
         if (score <= bestScore[3]) {
             continue;
         }
