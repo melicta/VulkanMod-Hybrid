@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import net.fabricmc.loader.api.FabricLoader;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.config.Platform;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
@@ -157,6 +158,23 @@ public class UpscalerManager {
         String dlssPluginPath = requested == NativeUpscaler.MODE_DLSS
                 ? NativeUpscaler.resolveDlssPluginPath()
                 : "";
+        if (requested == NativeUpscaler.MODE_DLSS && dlssPluginPath.isEmpty()) {
+            String pluginName = NativeUpscaler.getExpectedDlssPluginFileName();
+            String runtimeHint = Platform.isWindows() ? " and nvngx_dlss.dll" : "";
+            Path dlssDir = FabricLoader.getInstance()
+                    .getGameDir()
+                    .resolve("config")
+                    .resolve("vulkanmod")
+                    .resolve("dlss")
+                    .toAbsolutePath()
+                    .normalize();
+            Initializer.LOGGER.warn(
+                    "[UpscalerManager] DLSS requested, but {} was not found. Place {}{} into {} (or config/vulkanmod/, mods/, natives/), or set -Dvulkanmod.hybrid.dlssPluginPath.",
+                    pluginName, pluginName, runtimeHint, dlssDir);
+        }
+        String dlssLibDir = requested == NativeUpscaler.MODE_DLSS
+                ? NativeUpscaler.resolveDlssLibDir(dlssPluginPath)
+                : "";
         String appDir = (requested == NativeUpscaler.MODE_DLSS && !dlssPluginPath.isEmpty())
                 ? prepareNgxCacheDir()
                 : "";
@@ -173,7 +191,7 @@ public class UpscalerManager {
                 this.displayWidth,
                 this.displayHeight,
                 appDir,
-                HybridConfig.DLSS_LIB_DIR,
+                dlssLibDir,
                 HybridConfig.DLSS_PRESET,
                 dlssPluginPath,
                 HybridConfig.NGX_DEBUG_LOGGING

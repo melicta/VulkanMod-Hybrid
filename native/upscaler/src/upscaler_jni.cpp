@@ -3,7 +3,18 @@
 #include "upscaler_types.hpp"
 #include "volk_loader_util.hpp"
 
-#include <dlfcn.h>
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <filesystem>
+#else
+#  include <dlfcn.h>
+#endif
 #include <jni.h>
 #include <volk.h>
 
@@ -97,14 +108,92 @@ void *g_dlssSoHandle = nullptr;
 const VkmodDlssPluginApi *g_dlssApi = nullptr;
 std::unordered_set<std::string> g_failedPluginPaths;
 
+#ifdef _WIN32
+std::wstring toWideString(const std::string &utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int len = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    const int written = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+    if (written <= 0) {
+        return {};
+    }
+    return wide;
+}
+
+std::string formatWin32Error(DWORD err) {
+    if (err == 0) {
+        return "unknown error";
+    }
+    LPWSTR msgBuf = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD chars = FormatMessageW(
+            flags, nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+            reinterpret_cast<LPWSTR>(&msgBuf), 0, nullptr);
+    std::string out;
+    if (chars > 0 && msgBuf != nullptr) {
+        const int utf8Len = WideCharToMultiByte(
+                CP_UTF8, 0, msgBuf, static_cast<int>(chars), nullptr, 0, nullptr, nullptr);
+        if (utf8Len > 0) {
+            out.resize(static_cast<size_t>(utf8Len));
+            WideCharToMultiByte(
+                    CP_UTF8, 0, msgBuf, static_cast<int>(chars), out.data(), utf8Len, nullptr, nullptr);
+            while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) {
+                out.pop_back();
+            }
+        }
+    }
+    if (msgBuf != nullptr) {
+        LocalFree(msgBuf);
+    }
+    if (out.empty()) {
+        out = "Win32 error " + std::to_string(err);
+    }
+    return out;
+}
+#endif
+
+bool isValidDlssPluginApi(const VkmodDlssPluginApi *api, const std::string &pluginPath) {
+    if (api != nullptr &&
+        api->abi_version == VKMOD_DLSS_PLUGIN_ABI_VERSION &&
+        api->struct_size >= sizeof(VkmodDlssPluginApi) &&
+        api->get_required_instance_exts != nullptr &&
+        api->get_required_device_exts != nullptr &&
+        api->create != nullptr &&
+        api->resize != nullptr &&
+        api->dispatch != nullptr &&
+        api->destroy != nullptr &&
+        api->get_info != nullptr) {
+        return true;
+    }
+    std::cerr << "[NativeUpscaler] DLSS plugin '" << pluginPath
+              << "' failed ABI validation (expected version=" << VKMOD_DLSS_PLUGIN_ABI_VERSION
+              << ", min struct_size=" << sizeof(VkmodDlssPluginApi) << ")" << std::endl;
+    return false;
+}
+
 const VkmodDlssPluginApi *loadDlssPlugin(const std::string &pluginPath) {
     if (pluginPath.empty()) {
         return nullptr;
     }
+#ifdef _WIN32
+    const std::wstring widePath = toWideString(pluginPath);
+    if (widePath.empty() || !std::filesystem::path(widePath).is_absolute()) {
+        std::cerr << "[NativeUpscaler] Refusing non-absolute DLSS plugin path: " << pluginPath << std::endl;
+        return nullptr;
+    }
+#else
     if (pluginPath[0] != '/') {
         std::cerr << "[NativeUpscaler] Refusing non-absolute DLSS plugin path: " << pluginPath << std::endl;
         return nullptr;
     }
+#endif
 
     std::lock_guard<std::mutex> lock(g_pluginMutex);
     if (g_dlssApi != nullptr) {
@@ -114,6 +203,41 @@ const VkmodDlssPluginApi *loadDlssPlugin(const std::string &pluginPath) {
         return nullptr;
     }
 
+#ifdef _WIN32
+    HMODULE handle = LoadLibraryExW(widePath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (handle == nullptr) {
+        const DWORD firstErr = GetLastError();
+        handle = LoadLibraryW(widePath.c_str());
+        if (handle == nullptr) {
+            const DWORD err = GetLastError();
+            std::cerr << "[NativeUpscaler] LoadLibraryExW/LoadLibraryW failed for DLSS plugin '" << pluginPath
+                      << "': " << formatWin32Error(err != 0 ? err : firstErr) << std::endl;
+            g_failedPluginPaths.insert(pluginPath);
+            return nullptr;
+        }
+    }
+
+    FARPROC sym = GetProcAddress(handle, "vkmod_dlss_get_api");
+    if (sym == nullptr) {
+        const DWORD err = GetLastError();
+        std::cerr << "[NativeUpscaler] Missing vkmod_dlss_get_api in DLSS plugin '" << pluginPath
+                  << "': " << formatWin32Error(err) << std::endl;
+        FreeLibrary(handle);
+        g_failedPluginPaths.insert(pluginPath);
+        return nullptr;
+    }
+
+    auto getApi = reinterpret_cast<VkmodDlssGetApiFn>(reinterpret_cast<void (*)(void)>(sym));
+    const VkmodDlssPluginApi *api = getApi(VKMOD_DLSS_PLUGIN_ABI_VERSION);
+    if (!isValidDlssPluginApi(api, pluginPath)) {
+        FreeLibrary(handle);
+        g_failedPluginPaths.insert(pluginPath);
+        return nullptr;
+    }
+
+    // Intentionally keep the plugin handle open for process lifetime (never FreeLibrary while NGX may exist).
+    g_dlssSoHandle = reinterpret_cast<void *>(handle);
+#else
     void *handle = dlopen(pluginPath.c_str(), RTLD_LOCAL | RTLD_NOW);
     if (handle == nullptr) {
         const char *err = dlerror();
@@ -136,19 +260,7 @@ const VkmodDlssPluginApi *loadDlssPlugin(const std::string &pluginPath) {
 
     auto getApi = reinterpret_cast<VkmodDlssGetApiFn>(sym);
     const VkmodDlssPluginApi *api = getApi(VKMOD_DLSS_PLUGIN_ABI_VERSION);
-    if (api == nullptr ||
-        api->abi_version != VKMOD_DLSS_PLUGIN_ABI_VERSION ||
-        api->struct_size < sizeof(VkmodDlssPluginApi) ||
-        api->get_required_instance_exts == nullptr ||
-        api->get_required_device_exts == nullptr ||
-        api->create == nullptr ||
-        api->resize == nullptr ||
-        api->dispatch == nullptr ||
-        api->destroy == nullptr ||
-        api->get_info == nullptr) {
-        std::cerr << "[NativeUpscaler] DLSS plugin '" << pluginPath
-                  << "' failed ABI validation (expected version=" << VKMOD_DLSS_PLUGIN_ABI_VERSION
-                  << ", min struct_size=" << sizeof(VkmodDlssPluginApi) << ")" << std::endl;
+    if (!isValidDlssPluginApi(api, pluginPath)) {
         dlclose(handle);
         g_failedPluginPaths.insert(pluginPath);
         return nullptr;
@@ -156,6 +268,7 @@ const VkmodDlssPluginApi *loadDlssPlugin(const std::string &pluginPath) {
 
     // Intentionally keep the plugin handle open for process lifetime (never dlclose while NGX may exist).
     g_dlssSoHandle = handle;
+#endif
     g_dlssApi = api;
     std::cout << "[NativeUpscaler] Loaded DLSS plugin from " << pluginPath << std::endl;
     return g_dlssApi;

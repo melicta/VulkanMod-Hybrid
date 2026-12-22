@@ -1,16 +1,29 @@
 #include "dlss_backend.hpp"
 
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <winver.h>
+#  include <cwchar>
+#else
+#  include <pthread.h>
+#endif
+
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_helpers.h>
 #include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_vk.h>
 
-#include <pthread.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -19,6 +32,7 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <vector>
 
 namespace vkmod::upscaler {
 namespace {
@@ -38,6 +52,37 @@ auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
         std::exception_ptr exception;
     } state{&fn, {}, nullptr};
 
+#ifdef _WIN32
+    struct Runner {
+        static DWORD WINAPI entry(LPVOID arg) {
+            auto *s = static_cast<State *>(arg);
+            try {
+                s->result = (*s->func)();
+            } catch (...) {
+                s->exception = std::current_exception();
+            }
+            return 0;
+        }
+    };
+
+    HANDLE thread = CreateThread(
+        nullptr,
+        4u * 1024u * 1024u,
+        &Runner::entry,
+        &state,
+        STACK_SIZE_PARAM_IS_A_RESERVATION,
+        nullptr);
+    if (thread != nullptr) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    } else {
+        try {
+            state.result = fn();
+        } catch (...) {
+            state.exception = std::current_exception();
+        }
+    }
+#else
     pthread_t thread{};
     pthread_attr_t attr{};
     pthread_attr_init(&attr);
@@ -63,6 +108,7 @@ auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
         }
     }
     pthread_attr_destroy(&attr);
+#endif
     if (state.exception) {
         std::rethrow_exception(state.exception);
     }
@@ -143,6 +189,45 @@ std::wstring toWidePath(const std::string &path) {
     return out;
 }
 
+std::filesystem::path makeFsPath(const std::string &utf8) {
+#ifdef _WIN32
+    return std::filesystem::path(toWidePath(utf8));
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+#ifdef _WIN32
+std::string wideToUtf8(const wchar_t *ws) {
+    if (ws == nullptr || *ws == L'\0') {
+        return {};
+    }
+    const int wlen = static_cast<int>(std::wcslen(ws));
+    const int len = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(len), '\0');
+    const int written = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, out.data(), len, nullptr, nullptr);
+    if (written <= 0) {
+        return {};
+    }
+    return out;
+}
+
+bool equalsAsciiIgnoreCase(const std::wstring &a, const wchar_t *b) {
+    size_t i = 0;
+    for (; i < a.size() && b[i] != L'\0'; ++i) {
+        const wchar_t ca = (a[i] >= L'A' && a[i] <= L'Z') ? static_cast<wchar_t>(a[i] + (L'a' - L'A')) : a[i];
+        const wchar_t cb = (b[i] >= L'A' && b[i] <= L'Z') ? static_cast<wchar_t>(b[i] + (L'a' - L'A')) : b[i];
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return i == a.size() && b[i] == L'\0';
+}
+#endif
+
 std::string toNarrow(const wchar_t *ws) {
     if (ws == nullptr) {
         return {};
@@ -174,14 +259,43 @@ NVSDK_NGX_PerfQuality_Value qualityForScale(uint32_t renderW, uint32_t displayW)
 bool containsDlss37Library(const std::vector<std::string> &dirs) {
     std::error_code ec;
     for (const auto &dir : dirs) {
-        if (dir.empty() || !std::filesystem::exists(dir, ec)) {
+        if (dir.empty()) {
             continue;
         }
-        for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::filesystem::path dirPath = makeFsPath(dir);
+        if (!std::filesystem::exists(dirPath, ec)) {
+            continue;
+        }
+        for (const auto &entry : std::filesystem::directory_iterator(dirPath, ec)) {
+#ifdef _WIN32
+            const std::wstring fname = entry.path().filename().wstring();
+            if (!equalsAsciiIgnoreCase(fname, L"nvngx_dlss.dll")) {
+                continue;
+            }
+            const std::wstring fullPath = entry.path().wstring();
+            DWORD dummy = 0;
+            const DWORD infoSize = GetFileVersionInfoSizeW(fullPath.c_str(), &dummy);
+            if (infoSize > 0) {
+                std::vector<uint8_t> buf(infoSize);
+                if (GetFileVersionInfoW(fullPath.c_str(), 0, infoSize, buf.data())) {
+                    VS_FIXEDFILEINFO *fi = nullptr;
+                    UINT fiLen = 0;
+                    if (VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID *>(&fi), &fiLen) &&
+                        fi != nullptr && fiLen >= sizeof(VS_FIXEDFILEINFO)) {
+                        const WORD major = HIWORD(fi->dwFileVersionMS);
+                        const WORD minor = LOWORD(fi->dwFileVersionMS);
+                        if (major == 3 && minor < 10) {
+                            return true;
+                        }
+                    }
+                }
+            }
+#else
             const std::string name = entry.path().filename().string();
             if (name.find("libnvidia-ngx-dlss.so.3.") != std::string::npos) {
                 return true;
             }
+#endif
         }
     }
     return false;
@@ -333,7 +447,7 @@ bool DlssBackend::init(const DlssInitConfig &config) {
         }
         std::error_code ec;
         const std::string &appDir = config.appDataDir;
-        std::filesystem::create_directories(appDir, ec);
+        std::filesystem::create_directories(makeFsPath(appDir), ec);
         if (ec) {
             std::cerr << "[DLSS] Failed to create appDataDir '" << appDir << "': " << ec.message() << std::endl;
             return false;
@@ -344,7 +458,7 @@ bool DlssBackend::init(const DlssInitConfig &config) {
             if (dir.empty()) {
                 return;
             }
-            const std::filesystem::path p(dir);
+            const std::filesystem::path p = makeFsPath(dir);
             std::error_code dirEc;
             if (!p.is_absolute() || !std::filesystem::is_directory(p, dirEc) || dirEc) {
                 std::cerr << "[DLSS] Ignoring invalid DLSS lib dir (must be an existing absolute directory): "
@@ -354,11 +468,18 @@ bool DlssBackend::init(const DlssInitConfig &config) {
             searchDirs.push_back(dir);
         };
         addValidSearchDir(config.dlssLibDir);
-        // Optional extra search directory for libnvidia-ngx-dlss.so*.
+        // Optional extra search directory for libnvidia-ngx-dlss.so* / nvngx_dlss.dll.
+#ifdef _WIN32
+        if (const wchar_t *envDirW = _wgetenv(L"VULKANMOD_DLSS_LIB_DIR");
+            envDirW != nullptr && envDirW[0] != L'\0') {
+            addValidSearchDir(wideToUtf8(envDirW));
+        }
+#else
         if (const char *envDir = std::getenv("VULKANMOD_DLSS_LIB_DIR");
             envDir != nullptr && envDir[0] != '\0') {
             addValidSearchDir(envDir);
         }
+#endif
 
         std::vector<std::wstring> wideDirs;
         wideDirs.reserve(searchDirs.size());

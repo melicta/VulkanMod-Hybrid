@@ -81,11 +81,24 @@ processResources {
 		expand "version": project.version
 	}
 
-	// Bundle only the pure-FOSS core upscaler (FSR 3.1.4 + volk); NEVER bundle libvulkanmod_dlss_plugin.so.
+	// Bundle only the pure-FOSS core upscaler (FSR 3.1.4 + volk); NEVER bundle libvulkanmod_dlss_plugin.so or vulkanmod_dlss_plugin.dll.
 	def upscalerLib = file("native/upscaler/build/libvulkanmod_upscaler.so")
 	if (upscalerLib.exists()) {
 		from(upscalerLib) {
 			into "natives/linux-x64"
+			duplicatesStrategy = DuplicatesStrategy.INCLUDE
+		}
+	}
+	def winUpscalerLib = [
+		file("native/upscaler/build-win64/vulkanmod_upscaler.dll"),
+		file("native/upscaler/build-win64/Release/vulkanmod_upscaler.dll"),
+		file("native/upscaler/build/vulkanmod_upscaler.dll"),
+		file("native/upscaler/build/Release/vulkanmod_upscaler.dll")
+	].find { it.exists() }
+	if (winUpscalerLib != null) {
+		from(winUpscalerLib) {
+			into "natives/windows-x64"
+			rename { "vulkanmod_upscaler.dll" }
 			duplicatesStrategy = DuplicatesStrategy.INCLUDE
 		}
 	}

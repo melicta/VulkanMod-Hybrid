@@ -8,7 +8,7 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-option(VULKANMOD_BUILD_DLSS_PLUGIN "Build optional proprietary DLSS plugin .so" OFF)
+option(VULKANMOD_BUILD_DLSS_PLUGIN "Build optional proprietary DLSS plugin (.so / .dll)" OFF)
 option(VULKANMOD_FETCH_DEPS "Fetch volk & FidelityFX-SDK via FetchContent when local dirs are absent" OFF)
 
 set(VULKANMOD_FFX_DIR "" CACHE PATH "Path to FidelityFX-SDK root directory")
@@ -97,20 +97,43 @@ endif()
 set(FFX_API_DIR "${FFX_ROOT}/ffx-api")
 
 if(NOT TARGET FidelityFX_SC)
-    set(FFX_SC_BIN "${FFX_ROOT}/sdk/tools/ffx_shader_compiler/bin/FidelityFX_SC")
-    if(EXISTS "${FFX_SC_BIN}")
-        set(FFX_SC_WRAPPER "${CMAKE_CURRENT_BINARY_DIR}/ffx_sc_launch.sh")
-        file(WRITE "${FFX_SC_WRAPPER}" "#!/bin/sh\nexec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffx_sc_wrapper.py\" \"${FFX_SC_BIN}\" \"$@\"\n")
-        file(CHMOD "${FFX_SC_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-        add_executable(FidelityFX_SC IMPORTED GLOBAL)
-        set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_WRAPPER}")
-    else()
-        find_program(FFX_SC_SYSTEM_BIN FidelityFX_SC)
-        if(FFX_SC_SYSTEM_BIN)
-            add_executable(FidelityFX_SC IMPORTED GLOBAL)
-            set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_SYSTEM_BIN}")
+    if(WIN32)
+        if(EXISTS "${FFX_ROOT}/sdk/tools/ffx_shader_compiler/bin/FidelityFX_SC.exe")
+            set(FFX_SC_BIN "${FFX_ROOT}/sdk/tools/ffx_shader_compiler/bin/FidelityFX_SC.exe")
+        elseif(EXISTS "${FFX_ROOT}/sdk/tools/binary_store/FidelityFX_SC.exe")
+            set(FFX_SC_BIN "${FFX_ROOT}/sdk/tools/binary_store/FidelityFX_SC.exe")
         else()
-            message(FATAL_ERROR "Prebuilt FidelityFX_SC not found at ${FFX_SC_BIN} or in PATH")
+            set(FFX_SC_BIN "")
+        endif()
+
+        if(FFX_SC_BIN)
+            add_executable(FidelityFX_SC IMPORTED GLOBAL)
+            set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_BIN}")
+        else()
+            find_program(FFX_SC_SYSTEM_BIN FidelityFX_SC)
+            if(FFX_SC_SYSTEM_BIN)
+                add_executable(FidelityFX_SC IMPORTED GLOBAL)
+                set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_SYSTEM_BIN}")
+            else()
+                message(FATAL_ERROR "Prebuilt FidelityFX_SC.exe not found under ${FFX_ROOT}/sdk/tools or in PATH")
+            endif()
+        endif()
+    else()
+        set(FFX_SC_BIN "${FFX_ROOT}/sdk/tools/ffx_shader_compiler/bin/FidelityFX_SC")
+        if(EXISTS "${FFX_SC_BIN}")
+            set(FFX_SC_WRAPPER "${CMAKE_CURRENT_BINARY_DIR}/ffx_sc_launch.sh")
+            file(WRITE "${FFX_SC_WRAPPER}" "#!/bin/sh\nexec python3 \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffx_sc_wrapper.py\" \"${FFX_SC_BIN}\" \"$@\"\n")
+            file(CHMOD "${FFX_SC_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+            add_executable(FidelityFX_SC IMPORTED GLOBAL)
+            set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_WRAPPER}")
+        else()
+            find_program(FFX_SC_SYSTEM_BIN FidelityFX_SC)
+            if(FFX_SC_SYSTEM_BIN)
+                add_executable(FidelityFX_SC IMPORTED GLOBAL)
+                set_target_properties(FidelityFX_SC PROPERTIES IMPORTED_LOCATION "${FFX_SC_SYSTEM_BIN}")
+            else()
+                message(FATAL_ERROR "Prebuilt FidelityFX_SC not found at ${FFX_SC_BIN} or in PATH")
+            endif()
         endif()
     endif()
 endif()
@@ -188,35 +211,73 @@ add_library(vulkanmod_upscaler SHARED
     "${VOLK_DIR}/volk.c"
 )
 
-set_target_properties(vulkanmod_upscaler PROPERTIES
-    PREFIX "lib"
-    OUTPUT_NAME "vulkanmod_upscaler"
-    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
-)
+if(WIN32)
+    set_target_properties(vulkanmod_upscaler PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "vulkanmod_upscaler"
+    )
+else()
+    set_target_properties(vulkanmod_upscaler PROPERTIES
+        PREFIX "lib"
+        OUTPUT_NAME "vulkanmod_upscaler"
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
+    )
+endif()
 
 target_compile_definitions(vulkanmod_upscaler PRIVATE
     VK_NO_PROTOTYPES
 )
+if(WIN32)
+    target_compile_definitions(vulkanmod_upscaler PRIVATE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+    )
+endif()
 
-target_compile_options(vulkanmod_upscaler PRIVATE
-    -Wall
-    -Wextra
-    -ffunction-sections
-    -fdata-sections
-    -fvisibility=hidden
-    $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
-    "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
-)
+if(MSVC)
+    target_compile_options(vulkanmod_upscaler PRIVATE
+        /W4
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        /utf-8
+    )
+elseif(WIN32)
+    target_compile_options(vulkanmod_upscaler PRIVATE
+        -Wall
+        -Wextra
+        -ffunction-sections
+        -fdata-sections
+        -fvisibility=hidden
+        $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+    )
+    target_link_options(vulkanmod_upscaler PRIVATE
+        -static-libstdc++
+        -static-libgcc
+        -Wl,--gc-sections
+        $<$<CONFIG:Release>:-Wl,-s>
+    )
+else()
+    target_compile_options(vulkanmod_upscaler PRIVATE
+        -Wall
+        -Wextra
+        -ffunction-sections
+        -fdata-sections
+        -fvisibility=hidden
+        $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+        "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+    )
 
-target_link_options(vulkanmod_upscaler PRIVATE
-    -static-libstdc++
-    -static-libgcc
-    -Wl,--as-needed
-    -Wl,--gc-sections
-    -Wl,-z,relro,-z,now
-    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
-    $<$<CONFIG:Release>:-Wl,-s>
-)
+    target_link_options(vulkanmod_upscaler PRIVATE
+        -static-libstdc++
+        -static-libgcc
+        -Wl,--as-needed
+        -Wl,--gc-sections
+        -Wl,-z,relro,-z,now
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vulkanmod_upscaler.map"
+        $<$<CONFIG:Release>:-Wl,-s>
+    )
+endif()
 
 target_include_directories(vulkanmod_upscaler PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -234,49 +295,137 @@ target_link_libraries(vulkanmod_upscaler PRIVATE
     ffx_fsr3upscaler_x64
     ffx_backend_vk_x64
     Threads::Threads
-    ${CMAKE_DL_LIBS}
 )
+if(NOT WIN32)
+    target_link_libraries(vulkanmod_upscaler PRIVATE
+        ${CMAKE_DL_LIBS}
+    )
+endif()
 
 if(VULKANMOD_BUILD_DLSS_PLUGIN)
-    if(DLSS_DIR
-       AND EXISTS "${DLSS_DIR}/include/nvsdk_ngx.h"
-       AND EXISTS "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a")
+    set(_dlss_found FALSE)
+    if(DLSS_DIR AND EXISTS "${DLSS_DIR}/include/nvsdk_ngx.h")
+        if(WIN32)
+            set(_ngx_lib_dir "")
+            foreach(_cand_dir "${DLSS_DIR}/lib/Windows_x86_64/x64" "${DLSS_DIR}/lib/Windows_x86_64")
+                if(EXISTS "${_cand_dir}/nvsdk_ngx_s.lib"
+                   OR EXISTS "${_cand_dir}/nvsdk_ngx_s_dbg.lib"
+                   OR EXISTS "${_cand_dir}/nvsdk_ngx_d.lib"
+                   OR EXISTS "${_cand_dir}/nvsdk_ngx_d_dbg.lib")
+                    set(_ngx_lib_dir "${_cand_dir}")
+                    break()
+                endif()
+            endforeach()
+
+            if(_ngx_lib_dir)
+                if(EXISTS "${_ngx_lib_dir}/nvsdk_ngx_s.lib" OR EXISTS "${_ngx_lib_dir}/nvsdk_ngx_s_dbg.lib")
+                    set(_ngx_use_static_crt TRUE)
+                    set(_ngx_lib_rel "${_ngx_lib_dir}/nvsdk_ngx_s.lib")
+                    set(_ngx_lib_dbg "${_ngx_lib_dir}/nvsdk_ngx_s_dbg.lib")
+                else()
+                    set(_ngx_use_static_crt FALSE)
+                    set(_ngx_lib_rel "${_ngx_lib_dir}/nvsdk_ngx_d.lib")
+                    set(_ngx_lib_dbg "${_ngx_lib_dir}/nvsdk_ngx_d_dbg.lib")
+                endif()
+                if(NOT EXISTS "${_ngx_lib_rel}")
+                    set(_ngx_lib_rel "${_ngx_lib_dbg}")
+                endif()
+                if(NOT EXISTS "${_ngx_lib_dbg}")
+                    set(_ngx_lib_dbg "${_ngx_lib_rel}")
+                endif()
+                set(_dlss_found TRUE)
+            endif()
+        elseif(EXISTS "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a")
+            set(_dlss_found TRUE)
+        endif()
+    endif()
+
+    if(_dlss_found)
         add_library(vulkanmod_dlss_plugin SHARED
             src/dlss_plugin.cpp
             src/dlss_backend.cpp
             "${VOLK_DIR}/volk.c"
         )
 
-        set_target_properties(vulkanmod_dlss_plugin PROPERTIES
-            PREFIX "lib"
-            OUTPUT_NAME "vulkanmod_dlss_plugin"
-            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
-        )
+        if(WIN32)
+            set_target_properties(vulkanmod_dlss_plugin PROPERTIES
+                PREFIX ""
+                OUTPUT_NAME "vulkanmod_dlss_plugin"
+            )
+            if(MSVC)
+                if(_ngx_use_static_crt)
+                    set_target_properties(vulkanmod_dlss_plugin PROPERTIES
+                        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+                    )
+                else()
+                    set_target_properties(vulkanmod_dlss_plugin PROPERTIES
+                        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+                    )
+                endif()
+            endif()
+        else()
+            set_target_properties(vulkanmod_dlss_plugin PROPERTIES
+                PREFIX "lib"
+                OUTPUT_NAME "vulkanmod_dlss_plugin"
+                LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
+            )
+        endif()
 
         target_compile_definitions(vulkanmod_dlss_plugin PRIVATE
             VK_NO_PROTOTYPES
             VKMOD_DLSS_PLUGIN_BUILD
         )
+        if(WIN32)
+            target_compile_definitions(vulkanmod_dlss_plugin PRIVATE
+                NOMINMAX
+                WIN32_LEAN_AND_MEAN
+                _CRT_SECURE_NO_WARNINGS
+            )
+        endif()
 
-        target_compile_options(vulkanmod_dlss_plugin PRIVATE
-            -Wall
-            -Wextra
-            -ffunction-sections
-            -fdata-sections
-            -fvisibility=hidden
-            $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
-            "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
-        )
+        if(MSVC)
+            target_compile_options(vulkanmod_dlss_plugin PRIVATE
+                /W4
+                $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+                /utf-8
+            )
+        elseif(WIN32)
+            target_compile_options(vulkanmod_dlss_plugin PRIVATE
+                -Wall
+                -Wextra
+                -ffunction-sections
+                -fdata-sections
+                -fvisibility=hidden
+                $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+                "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+            )
+            target_link_options(vulkanmod_dlss_plugin PRIVATE
+                -static-libstdc++
+                -static-libgcc
+                -Wl,--gc-sections
+                $<$<CONFIG:Release>:-Wl,-s>
+            )
+        else()
+            target_compile_options(vulkanmod_dlss_plugin PRIVATE
+                -Wall
+                -Wextra
+                -ffunction-sections
+                -fdata-sections
+                -fvisibility=hidden
+                $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+                "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+            )
 
-        target_link_options(vulkanmod_dlss_plugin PRIVATE
-            -static-libstdc++
-            -static-libgcc
-            -Wl,--as-needed
-            -Wl,--gc-sections
-            -Wl,-z,relro,-z,now
-            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
-            $<$<CONFIG:Release>:-Wl,-s>
-        )
+            target_link_options(vulkanmod_dlss_plugin PRIVATE
+                -static-libstdc++
+                -static-libgcc
+                -Wl,--as-needed
+                -Wl,--gc-sections
+                -Wl,-z,relro,-z,now
+                "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/dlss_plugin.map"
+                $<$<CONFIG:Release>:-Wl,-s>
+            )
+        endif()
 
         # src/ includes src/prism/all_extern.hpp, a minimal header shim forwarding
         # to <volk.h> for the patched NGX headers in the read-only Radiante checkout.
@@ -290,11 +439,24 @@ if(VULKANMOD_BUILD_DLSS_PLUGIN)
             "${DLSS_DIR}/include"
         )
 
-        target_link_libraries(vulkanmod_dlss_plugin PRIVATE
-            "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a"
-            Threads::Threads
-            ${CMAKE_DL_LIBS}
-        )
+        if(WIN32)
+            target_link_libraries(vulkanmod_dlss_plugin PRIVATE
+                "$<$<CONFIG:Debug>:${_ngx_lib_dbg}>$<$<NOT:$<CONFIG:Debug>>:${_ngx_lib_rel}>"
+                Threads::Threads
+                advapi32
+                version
+                shell32
+                ole32
+                shlwapi
+                user32
+            )
+        else()
+            target_link_libraries(vulkanmod_dlss_plugin PRIVATE
+                "${DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a"
+                Threads::Threads
+                ${CMAKE_DL_LIBS}
+            )
+        endif()
     else()
         message(WARNING
             "VULKANMOD_BUILD_DLSS_PLUGIN=ON but DLSS SDK was not found (checked '${DLSS_DIR}'). "

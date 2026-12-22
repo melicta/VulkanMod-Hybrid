@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.fabricmc.loader.api.FabricLoader;
 import net.vulkanmod.Initializer;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkInstance;
@@ -11,11 +12,17 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
+import java.util.stream.Stream;
 
 /**
- * JNI bridge to {@code libvulkanmod_upscaler.so} providing AMD FidelityFX FSR 3.1
- * and optional NVIDIA DLSS 3 Super Resolution via an external C ABI plugin.
+ * JNI bridge to {@code libvulkanmod_upscaler.so} / {@code vulkanmod_upscaler.dll}
+ * providing AMD FidelityFX FSR 3.1 and optional NVIDIA DLSS 3 Super Resolution via an external C ABI plugin.
  */
 public final class NativeUpscaler {
 
@@ -23,16 +30,20 @@ public final class NativeUpscaler {
     public static final int MODE_FSR3 = 1;
     public static final int MODE_DLSS = 2;
 
-    private static final String RESOURCE_PATH = "/natives/linux-x64/libvulkanmod_upscaler.so";
+    private static final String OS_NAME = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+    private static final String OS_ARCH = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+    private static final boolean IS_X64 = OS_ARCH.equals("amd64") || OS_ARCH.equals("x86_64");
+    private static final boolean IS_WINDOWS_OS = OS_NAME.contains("win");
+    private static final boolean IS_WINDOWS_X64 = IS_X64 && IS_WINDOWS_OS;
+    private static final boolean IS_LINUX_X64 = IS_X64 && OS_NAME.contains("linux");
+
     private static final boolean LOADED = loadNativeLibrary();
 
     private NativeUpscaler() {
     }
 
     private static boolean loadNativeLibrary() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        if (!os.contains("linux") || (!arch.equals("amd64") && !arch.equals("x86_64"))) {
+        if (!IS_LINUX_X64 && !IS_WINDOWS_X64) {
             return false;
         }
 
@@ -50,26 +61,81 @@ public final class NativeUpscaler {
             }
         }
 
-        try (InputStream in = NativeUpscaler.class.getResourceAsStream(RESOURCE_PATH)) {
+        String platformDir = IS_WINDOWS_X64 ? "windows-x64" : "linux-x64";
+        String libFileName = IS_WINDOWS_X64 ? "vulkanmod_upscaler.dll" : "libvulkanmod_upscaler.so";
+        String resourcePath = "/natives/" + platformDir + "/" + libFileName;
+
+        try (InputStream in = NativeUpscaler.class.getResourceAsStream(resourcePath)) {
             if (in != null) {
-                Path tempFile = Files.createTempFile("libvulkanmod_upscaler_", ".so");
-                try {
-                    Files.copy(in, tempFile, StandardCopyOption.REPLACE_EXISTING);
-                    System.load(tempFile.toAbsolutePath().toString());
-                    Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {}", RESOURCE_PATH);
-                    return true;
-                } finally {
-                    try {
-                        Files.deleteIfExists(tempFile);
-                    } catch (IOException ignored) {
-                    }
-                }
+                byte[] embeddedBytes = in.readAllBytes();
+                Path loadPath = prepareCachedLibrary(embeddedBytes, platformDir, libFileName, IS_WINDOWS_X64);
+                System.load(loadPath.toAbsolutePath().toString());
+                Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {} ({})", resourcePath, loadPath);
+                return true;
             }
         } catch (IOException | UnsatisfiedLinkError e) {
-            Initializer.LOGGER.warn("[NativeUpscaler] Failed loading embedded library {}: {}", RESOURCE_PATH, e.getMessage());
+            Initializer.LOGGER.warn("[NativeUpscaler] Failed loading embedded library {}: {}", resourcePath, e.getMessage());
         }
 
         return false;
+    }
+
+    private static Path prepareCachedLibrary(
+            byte[] embeddedBytes,
+            String platformDir,
+            String libFileName,
+            boolean windows
+    ) throws IOException {
+        Path gameDir = getGameDirOrNull();
+        Path cacheDir = gameDir != null
+                ? gameDir.resolve("cache").resolve("vulkanmod").resolve("natives").resolve(platformDir)
+                : Path.of(System.getProperty("java.io.tmpdir"), "vulkanmod_natives", platformDir);
+        Path targetPath = cacheDir.resolve(libFileName);
+
+        if (Files.isRegularFile(targetPath) && hasIdenticalContent(targetPath, embeddedBytes)) {
+            return targetPath;
+        }
+
+        Files.createDirectories(cacheDir);
+        String suffix = windows ? ".dll" : ".so";
+        Path tempFile = Files.createTempFile(cacheDir, "vulkanmod_upscaler_", suffix);
+        Files.write(tempFile, embeddedBytes);
+        try {
+            Files.move(tempFile, targetPath, StandardCopyOption.REPLACE_EXISTING);
+            return targetPath;
+        } catch (IOException moveError) {
+            // On Windows, a previously loaded DLL in targetPath cannot be overwritten in-place.
+            tempFile.toFile().deleteOnExit();
+            return tempFile;
+        }
+    }
+
+    private static boolean hasIdenticalContent(Path file, byte[] expectedBytes) {
+        try {
+            if (Files.size(file) != expectedBytes.length) {
+                return false;
+            }
+            byte[] actualBytes = Files.readAllBytes(file);
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] expectedHash = digest.digest(expectedBytes);
+                digest.reset();
+                byte[] actualHash = digest.digest(actualBytes);
+                return MessageDigest.isEqual(expectedHash, actualHash);
+            } catch (NoSuchAlgorithmException ignored) {
+                return Arrays.equals(actualBytes, expectedBytes);
+            }
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static Path getGameDirOrNull() {
+        try {
+            return FabricLoader.getInstance().getGameDir();
+        } catch (Exception | LinkageError ignored) {
+            return null;
+        }
     }
 
     private static Path validateAbsoluteFile(String raw, String label) {
@@ -89,13 +155,154 @@ public final class NativeUpscaler {
         }
     }
 
-    public static String resolveDlssPluginPath() {
-        String candidate = HybridConfig.DLSS_PLUGIN_PATH;
-        if (candidate == null || candidate.isBlank()) {
-            candidate = System.getenv("VULKANMOD_DLSS_PLUGIN_PATH");
+    private static Path validateAbsoluteDir(String raw, String label) {
+        if (raw == null || raw.isBlank()) {
+            return null;
         }
-        Path valid = validateAbsoluteFile(candidate, "dlssPluginPath");
-        return valid != null ? valid.toString() : "";
+        try {
+            Path path = Path.of(raw.trim());
+            if (!path.isAbsolute() || !Files.isDirectory(path)) {
+                Initializer.LOGGER.warn("[NativeUpscaler] Ignoring {} '{}' (must be an existing absolute directory)", label, raw);
+                return null;
+            }
+            return path;
+        } catch (InvalidPathException e) {
+            Initializer.LOGGER.warn("[NativeUpscaler] Ignoring invalid {} '{}': {}", label, raw, e.getMessage());
+            return null;
+        }
+    }
+
+    public static String resolveDlssPluginPath() {
+        return resolveDlssPluginPath(
+                HybridConfig.DLSS_PLUGIN_PATH,
+                System.getenv("VULKANMOD_DLSS_PLUGIN_PATH"),
+                getGameDirOrNull(),
+                IS_WINDOWS_OS
+        );
+    }
+
+    static String resolveDlssPluginPath(String configuredPath, String envPath, Path gameDir, boolean windows) {
+        if (configuredPath != null && !configuredPath.isBlank()) {
+            Path valid = validateAbsoluteFile(configuredPath, "dlssPluginPath");
+            if (valid != null) {
+                return valid.toAbsolutePath().normalize().toString();
+            }
+        }
+        if (envPath != null && !envPath.isBlank()) {
+            Path valid = validateAbsoluteFile(envPath, "VULKANMOD_DLSS_PLUGIN_PATH");
+            if (valid != null) {
+                return valid.toAbsolutePath().normalize().toString();
+            }
+        }
+        if (gameDir != null) {
+            String pluginFileName = getExpectedDlssPluginFileName(windows);
+            Path[] candidates = new Path[]{
+                    gameDir.resolve("config").resolve("vulkanmod").resolve("dlss").resolve(pluginFileName),
+                    gameDir.resolve("config").resolve("vulkanmod").resolve(pluginFileName),
+                    gameDir.resolve("mods").resolve(pluginFileName),
+                    gameDir.resolve("natives").resolve(pluginFileName)
+            };
+            for (Path candidate : candidates) {
+                if (Files.isRegularFile(candidate)) {
+                    return candidate.toAbsolutePath().normalize().toString();
+                }
+            }
+        }
+        return "";
+    }
+
+    public static String resolveDlssLibDir(String resolvedPluginPath) {
+        return resolveDlssLibDir(
+                HybridConfig.DLSS_LIB_DIR,
+                System.getenv("VULKANMOD_DLSS_LIB_DIR"),
+                resolvedPluginPath,
+                getGameDirOrNull(),
+                IS_WINDOWS_OS
+        );
+    }
+
+    static String resolveDlssLibDir(
+            String configuredDir,
+            String envDir,
+            String resolvedPluginPath,
+            Path gameDir,
+            boolean windows
+    ) {
+        if (configuredDir != null && !configuredDir.isBlank()) {
+            Path valid = validateAbsoluteDir(configuredDir, "dlssLibDir");
+            if (valid != null) {
+                return valid.toAbsolutePath().normalize().toString();
+            }
+        }
+        if (envDir != null && !envDir.isBlank()) {
+            Path valid = validateAbsoluteDir(envDir, "VULKANMOD_DLSS_LIB_DIR");
+            if (valid != null) {
+                return valid.toAbsolutePath().normalize().toString();
+            }
+        }
+
+        Path pluginParent = getParentDirOrNull(resolvedPluginPath);
+        List<Path> candidates = new ArrayList<>(5);
+        if (pluginParent != null) {
+            candidates.add(pluginParent);
+        }
+        if (gameDir != null) {
+            candidates.add(gameDir.resolve("config").resolve("vulkanmod").resolve("dlss"));
+            candidates.add(gameDir.resolve("config").resolve("vulkanmod"));
+            candidates.add(gameDir.resolve("mods"));
+            candidates.add(gameDir.resolve("natives"));
+        }
+
+        for (Path dir : candidates) {
+            if (Files.isDirectory(dir) && containsDlssRuntimeBinary(dir, windows)) {
+                return dir.toAbsolutePath().normalize().toString();
+            }
+        }
+
+        if (pluginParent != null && Files.isDirectory(pluginParent)) {
+            return pluginParent.toAbsolutePath().normalize().toString();
+        }
+        return "";
+    }
+
+    private static Path getParentDirOrNull(String filePath) {
+        if (filePath == null || filePath.isBlank()) {
+            return null;
+        }
+        try {
+            return Path.of(filePath.trim()).toAbsolutePath().normalize().getParent();
+        } catch (InvalidPathException e) {
+            return null;
+        }
+    }
+
+    private static boolean containsDlssRuntimeBinary(Path dir, boolean windows) {
+        try (Stream<Path> entries = Files.list(dir)) {
+            return entries.anyMatch(path -> {
+                if (!Files.isRegularFile(path)) {
+                    return false;
+                }
+                String name = path.getFileName().toString();
+                if (windows) {
+                    return name.equalsIgnoreCase("nvngx_dlss.dll");
+                }
+                return name.startsWith("libnvidia-ngx-dlss.so");
+            });
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    public static boolean isDlssPluginDetected() {
+        return !resolveDlssPluginPath().isEmpty();
+    }
+
+    public static String getExpectedDlssPluginFileName() {
+        return getExpectedDlssPluginFileName(IS_WINDOWS_OS);
+    }
+
+    static String getExpectedDlssPluginFileName(boolean windows) {
+        return windows ? "vulkanmod_dlss_plugin.dll" : "libvulkanmod_dlss_plugin.so";
     }
 
     public static boolean isLoaded() {
