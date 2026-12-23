@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.shader;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
@@ -21,7 +22,9 @@ import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
@@ -40,6 +43,7 @@ public class ComputePipeline extends Pipeline {
         this.buffers = builder.ubos;
         this.imageDescriptors = builder.imageDescriptors;
         this.storageBuffers = builder.storageBuffers;
+        this.accelerationStructures = builder.accelerationStructures;
         this.pushConstants = builder.pushConstants;
         this.rawPushConstantSize = builder.rawPushConstantSize;
         this.rawPushConstantStage = builder.rawPushConstantStage;
@@ -167,7 +171,7 @@ public class ComputePipeline extends Pipeline {
                     throw new IllegalStateException("ComputePipeline '%s' has no shader source or SPIR-V".formatted(this.name));
                 }
                 compiled = SpirvCompiler.compileShaderOptimized(
-                        "%s.comp".formatted(this.name), src, SpirvCompiler.ShaderKind.COMPUTE_SHADER
+                        "%s.comp".formatted(this.name), src, SpirvCompiler.ShaderKind.COMPUTE_SHADER, builder.shaderDefines
                 );
                 spirv = compiled.bytecode();
             }
@@ -220,6 +224,8 @@ public class ComputePipeline extends Pipeline {
         private final List<UBO> ubos = new ArrayList<>();
         private final List<ImageDescriptor> imageDescriptors = new ArrayList<>();
         private final List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
+        private final List<AccelerationStructureDescriptor> accelerationStructures = new ArrayList<>();
+        private final Map<String, String> shaderDefines = new LinkedHashMap<>();
         private PushConstants pushConstants;
         private int rawPushConstantSize = 0;
         private int rawPushConstantStage = 0;
@@ -277,6 +283,26 @@ public class ComputePipeline extends Pipeline {
             return this;
         }
 
+        public Builder addAccelerationStructure(AccelerationStructureDescriptor descriptor) {
+            this.accelerationStructures.add(descriptor);
+            return this;
+        }
+
+        public Builder addShaderDefine(String key, String value) {
+            if (key != null && !key.isEmpty()) {
+                this.shaderDefines.put(key, value != null ? value : "");
+            }
+            return this;
+        }
+
+        public Builder setShaderDefines(Map<String, String> defines) {
+            this.shaderDefines.clear();
+            if (defines != null) {
+                this.shaderDefines.putAll(defines);
+            }
+            return this;
+        }
+
         public Builder setPushConstants(PushConstants pushConstants) {
             this.pushConstants = pushConstants;
             return this;
@@ -295,6 +321,7 @@ public class ComputePipeline extends Pipeline {
             this.ubos.sort(Comparator.comparingInt(UBO::getBinding));
             this.imageDescriptors.sort(Comparator.comparingInt(ImageDescriptor::getBinding));
             this.storageBuffers.sort(Comparator.comparingInt(StorageBufferDescriptor::getBinding));
+            this.accelerationStructures.sort(Comparator.comparingInt(AccelerationStructureDescriptor::getBinding));
             return new ComputePipeline(this);
         }
     }

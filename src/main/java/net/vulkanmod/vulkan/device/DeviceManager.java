@@ -5,6 +5,7 @@ import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.rt.RtCapabilities;
 import net.vulkanmod.vulkan.queue.*;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -44,6 +45,9 @@ public abstract class DeviceManager {
     public static boolean dualSrcBlendSupported = false;
     public static boolean bufferDeviceAddressEnabled = false;
     public static boolean hybridSupported = false;
+    public static RtCapabilities rtCapabilities = RtCapabilities.UNSUPPORTED;
+    public static boolean rayQuerySupported = false;
+    public static boolean timelineSemaphoreEnabled = false;
 
     public static boolean supportsHybrid(Device d) {
         return d != null
@@ -259,7 +263,23 @@ public abstract class DeviceManager {
             boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
                     || net.vulkanmod.vulkan.hybrid.NativeUpscaler.isDlssPluginDetected();
             bufferDeviceAddressEnabled = false;
-            if (hybridSupported
+            rayQuerySupported = false;
+            timelineSemaphoreEnabled = false;
+            rtCapabilities = RtCapabilities.UNSUPPORTED;
+            if (hybridSupported) {
+                rtCapabilities = device.queryRtCapabilities(indices);
+            }
+
+            boolean enableRt = hybridSupported && rtCapabilities.rayQuerySupported();
+            if (enableRt) {
+                rayQuerySupported = true;
+                deviceVulkan12Features.bufferDeviceAddress(true);
+                bufferDeviceAddressEnabled = true;
+                if (rtCapabilities.timelineSemaphoreSupported()) {
+                    deviceVulkan12Features.timelineSemaphore(true);
+                    timelineSemaphoreEnabled = true;
+                }
+            } else if (hybridSupported
                     && wantDlss
                     && device.availableFeatures12.bufferDeviceAddress()) {
                 deviceVulkan12Features.bufferDeviceAddress(true);
@@ -286,6 +306,32 @@ public abstract class DeviceManager {
                 dynamicRenderingFeaturesKHR.dynamicRendering(true);
 
                 createInfo.pNext(dynamicRenderingFeaturesKHR);
+            }
+
+            if (enableRt) {
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures =
+                        VkPhysicalDeviceAccelerationStructureFeaturesKHR.calloc(stack).sType$Default().accelerationStructure(true);
+                createInfo.pNext(asFeatures);
+
+                VkPhysicalDeviceRayQueryFeaturesKHR rqFeatures =
+                        VkPhysicalDeviceRayQueryFeaturesKHR.calloc(stack).sType$Default().rayQuery(true);
+                createInfo.pNext(rqFeatures);
+
+                if (rtCapabilities.positionFetchSupported()) {
+                    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR pfFeatures =
+                            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.calloc(stack).sType$Default().rayTracingPositionFetch(true);
+                    createInfo.pNext(pfFeatures);
+                }
+                if (rtCapabilities.maintenance1Supported()) {
+                    VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR maintFeatures =
+                            VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR.calloc(stack).sType$Default().rayTracingMaintenance1(true);
+                    createInfo.pNext(maintFeatures);
+                }
+                if (rtCapabilities.ommSupported()) {
+                    VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeatures =
+                            VkPhysicalDeviceOpacityMicromapFeaturesEXT.calloc(stack).sType$Default().micromap(true);
+                    createInfo.pNext(ommFeatures);
+                }
             }
 
             HashSet<String> enabledExtensions = new HashSet<>(Vulkan.REQUIRED_DEVICE_EXTENSIONS);
@@ -315,6 +361,22 @@ public abstract class DeviceManager {
             }
 
             if (hybridSupported) {
+                if (enableRt) {
+                    enabledExtensions.add(KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+                    enabledExtensions.add(KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME);
+                    enabledExtensions.add(KHRDeferredHostOperations.VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+                    if (rtCapabilities.positionFetchSupported()) {
+                        enabledExtensions.add(KHRRayTracingPositionFetch.VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+                    }
+                    if (rtCapabilities.maintenance1Supported()) {
+                        enabledExtensions.add(KHRRayTracingMaintenance1.VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME);
+                    }
+                    if (rtCapabilities.ommSupported()) {
+                        enabledExtensions.add(EXTOpacityMicromap.VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+                    }
+                }
+                Initializer.LOGGER.info("[DeviceManager] RT capabilities: {}", rtCapabilities.summary());
+
                 if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                     enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
                 }

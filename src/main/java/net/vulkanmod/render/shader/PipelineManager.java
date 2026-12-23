@@ -12,8 +12,11 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.shader.*;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 
+import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 public abstract class PipelineManager {
@@ -83,10 +86,42 @@ public abstract class PipelineManager {
             int depthAttachmentFormat,
             StorageBufferDescriptor... storageBuffers
     ) {
+        return createHybridPipeline(
+                configName,
+                shaderPath,
+                config,
+                vertexFormat,
+                colorAttachmentFormats,
+                depthAttachmentFormat,
+                null,
+                null,
+                storageBuffers
+        );
+    }
+
+    public static GraphicsPipeline createHybridPipeline(
+            String configName,
+            String shaderPath,
+            PipelineConfig config,
+            VertexFormat vertexFormat,
+            int[] colorAttachmentFormats,
+            int depthAttachmentFormat,
+            List<AccelerationStructureDescriptor> accelerationStructures,
+            Map<String, String> shaderDefines,
+            StorageBufferDescriptor... storageBuffers
+    ) {
         Pipeline.Builder pipelineBuilder = new Pipeline.Builder(vertexFormat, configName);
         final String path = ShaderLoadUtil.resolveShaderPath(shaderPath);
 
         pipelineBuilder.applyConfig(config);
+        if (accelerationStructures != null) {
+            for (AccelerationStructureDescriptor as : accelerationStructures) {
+                pipelineBuilder.addAccelerationStructure(as);
+            }
+        }
+        if (shaderDefines != null) {
+            pipelineBuilder.setShaderDefines(shaderDefines);
+        }
         if (storageBuffers != null) {
             for (StorageBufferDescriptor ssbo : storageBuffers) {
                 pipelineBuilder.addStorageBuffer(ssbo);

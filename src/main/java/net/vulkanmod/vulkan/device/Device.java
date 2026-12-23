@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.device;
 
+import net.vulkanmod.vulkan.hybrid.rt.RtCapabilities;
+import net.vulkanmod.vulkan.queue.Queue;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
@@ -27,6 +29,14 @@ public class Device {
     public final VkPhysicalDeviceVulkan12Features availableFeatures12;
     public final VkPhysicalDeviceSynchronization2FeaturesKHR availableSync2Features;
     public final VkPhysicalDeviceDynamicRenderingFeaturesKHR availableDynamicRenderingFeatures;
+
+    public final VkPhysicalDeviceAccelerationStructureFeaturesKHR availableAsFeatures;
+    public final VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties;
+    public final VkPhysicalDeviceRayQueryFeaturesKHR availableRayQueryFeatures;
+    public final VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR availablePositionFetchFeatures;
+    public final VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR availableRtMaintenance1Features;
+    public final VkPhysicalDeviceOpacityMicromapFeaturesEXT availableOmmFeatures;
+    public final boolean snormAsVertexSupported;
 
     private final int vendorId;
     public final String vendorIdString;
@@ -59,6 +69,12 @@ public class Device {
             this.properties.pNext(this.multiDrawPropertiesEXT);
             this.directMultiDrawSupported = true;
         }
+        if (this.hasExtension(KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+            this.asProperties = VkPhysicalDeviceAccelerationStructurePropertiesKHR.calloc().sType$Default();
+            this.properties.pNext(this.asProperties);
+        } else {
+            this.asProperties = null;
+        }
 
         VK12.vkGetPhysicalDeviceProperties2(physicalDevice, this.properties);
 
@@ -87,11 +103,106 @@ public class Device {
             this.availableFeatures.pNext(this.availableDynamicRenderingFeatures);
         }
 
+        if (this.hasExtension(KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+            this.availableAsFeatures = VkPhysicalDeviceAccelerationStructureFeaturesKHR.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availableAsFeatures);
+        } else {
+            this.availableAsFeatures = null;
+        }
+
+        if (this.hasExtension(KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+            this.availableRayQueryFeatures = VkPhysicalDeviceRayQueryFeaturesKHR.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availableRayQueryFeatures);
+        } else {
+            this.availableRayQueryFeatures = null;
+        }
+
+        if (this.hasExtension(KHRRayTracingPositionFetch.VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME)) {
+            this.availablePositionFetchFeatures = VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availablePositionFetchFeatures);
+        } else {
+            this.availablePositionFetchFeatures = null;
+        }
+
+        if (this.hasExtension(KHRRayTracingMaintenance1.VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME)) {
+            this.availableRtMaintenance1Features = VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availableRtMaintenance1Features);
+        } else {
+            this.availableRtMaintenance1Features = null;
+        }
+
+        if (this.hasExtension(EXTOpacityMicromap.VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME)) {
+            this.availableOmmFeatures = VkPhysicalDeviceOpacityMicromapFeaturesEXT.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availableOmmFeatures);
+        } else {
+            this.availableOmmFeatures = null;
+        }
+
         vkGetPhysicalDeviceFeatures2(this.physicalDevice, this.availableFeatures);
+
+        try (MemoryStack stack = stackPush()) {
+            VkFormatProperties fmtProps = VkFormatProperties.calloc(stack);
+            vkGetPhysicalDeviceFormatProperties(this.physicalDevice, VK_FORMAT_R16G16B16A16_SNORM, fmtProps);
+            this.snormAsVertexSupported =
+                    (fmtProps.bufferFeatures() & KHRAccelerationStructure.VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR) != 0;
+        }
 
         if (this.availableFeatures.features().multiDrawIndirect() && this.availableFeatures11.shaderDrawParameters())
             this.drawIndirectSupported = true;
 
+    }
+
+    public RtCapabilities queryRtCapabilities(Queue.QueueFamilyIndices queueIndices) {
+        boolean hasRequiredExts =
+                this.hasExtension(KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)
+                        && this.hasExtension(KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME)
+                        && this.hasExtension(KHRDeferredHostOperations.VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        if (!hasRequiredExts) {
+            return RtCapabilities.UNSUPPORTED;
+        }
+        boolean hasRequiredFeatures =
+                this.availableAsFeatures != null && this.availableAsFeatures.accelerationStructure()
+                        && this.availableRayQueryFeatures != null && this.availableRayQueryFeatures.rayQuery()
+                        && this.availableFeatures12.bufferDeviceAddress()
+                        && this.snormAsVertexSupported;
+        if (!hasRequiredFeatures) {
+            return RtCapabilities.UNSUPPORTED;
+        }
+
+        boolean posFetch = this.availablePositionFetchFeatures != null
+                && this.availablePositionFetchFeatures.rayTracingPositionFetch();
+        boolean maint1 = this.availableRtMaintenance1Features != null
+                && this.availableRtMaintenance1Features.rayTracingMaintenance1();
+        boolean omm = this.availableOmmFeatures != null
+                && this.availableOmmFeatures.micromap();
+        boolean ommPreferred = RtCapabilities.detectHardwareOmmPreferred(this.vendorId, this.deviceName, omm);
+        boolean timelineSem = this.availableFeatures12.timelineSemaphore();
+
+        int minScratchAlign = (this.asProperties != null)
+                ? this.asProperties.minAccelerationStructureScratchOffsetAlignment()
+                : 256;
+        long maxInstances = (this.asProperties != null) ? this.asProperties.maxInstanceCount() : 0L;
+        long maxPrimitives = (this.asProperties != null) ? this.asProperties.maxPrimitiveCount() : 0L;
+
+        int gfxFamily = (queueIndices != null) ? queueIndices.graphicsFamily : -1;
+        int cmpFamily = (queueIndices != null) ? queueIndices.computeFamily : -1;
+        boolean hasDedicatedCompute = (queueIndices != null && cmpFamily >= 0 && cmpFamily != gfxFamily);
+
+        return new RtCapabilities(
+                true,
+                posFetch,
+                maint1,
+                omm,
+                ommPreferred,
+                this.snormAsVertexSupported,
+                timelineSem,
+                minScratchAlign,
+                maxInstances,
+                maxPrimitives,
+                hasDedicatedCompute,
+                gfxFamily,
+                cmpFamily
+        );
     }
 
     public boolean hasExtension(String s) {

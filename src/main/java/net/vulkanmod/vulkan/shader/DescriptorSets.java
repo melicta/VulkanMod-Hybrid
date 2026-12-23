@@ -7,6 +7,7 @@ import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.BufferSlice;
 import net.vulkanmod.vulkan.memory.buffer.UniformBuffer;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
@@ -45,6 +46,8 @@ public class DescriptorSets {
     private final long[] boundSSBOs;
     private final long[] boundSSBOOffsets;
     private final long[] boundSSBORanges;
+    private final long[] boundAS;
+    private final long[] boundASGen;
     private IntBuffer dynamicOffsets;
 
     DescriptorSets(Pipeline pipeline) {
@@ -57,6 +60,8 @@ public class DescriptorSets {
         this.boundSSBOs = new long[pipeline.storageBuffers.size()];
         this.boundSSBOOffsets = new long[pipeline.storageBuffers.size()];
         this.boundSSBORanges = new long[pipeline.storageBuffers.size()];
+        this.boundAS = new long[pipeline.accelerationStructures.size()];
+        this.boundASGen = new long[pipeline.accelerationStructures.size()];
 
         Arrays.setAll(boundTextures, i -> new ImageDescriptor.State(0, 0, VK_IMAGE_LAYOUT_UNDEFINED, 0));
 
@@ -109,6 +114,7 @@ public class DescriptorSets {
     private void updateComputeCachedDescriptorSet(MemoryStack stack) {
         int imgCount = pipeline.imageDescriptors.size();
         int ssboCount = pipeline.storageBuffers.size();
+        int asCount = pipeline.accelerationStructures.size();
 
         // Validate current descriptors and guard read-only layout transitions once.
         for (int j = 0; j < imgCount; ++j) {
@@ -129,6 +135,14 @@ public class DescriptorSets {
                                 .formatted(pipeline.name, ssbo.getName(), ssbo.getBinding()));
             }
         }
+        for (int j = 0; j < asCount; ++j) {
+            AccelerationStructureDescriptor as = pipeline.accelerationStructures.get(j);
+            if (as.getAccelerationStructure() == VK_NULL_HANDLE) {
+                throw new IllegalStateException(
+                        "Pipeline %s: acceleration structure %s (binding %d) has VK_NULL_HANDLE bound"
+                                .formatted(pipeline.name, as.getName(), as.getBinding()));
+            }
+        }
 
         // Fast path: zero-allocation lookup across immutable cached descriptor sets.
         for (int c = 0; c < this.cachedCount; ++c) {
@@ -145,7 +159,7 @@ public class DescriptorSets {
         if (this.cachedCount < MAX_CACHED_SETS && (this.currentIdx + 1) < this.sets.length) {
             this.currentIdx++;
             long handle = this.sets[this.currentIdx];
-            target = new CachedSet(handle, imgCount, ssboCount);
+            target = new CachedSet(handle, imgCount, ssboCount, asCount);
             this.cachedSets[this.cachedCount++] = target;
         } else {
             long frameSafetyMargin = Math.max(1L, Renderer.getFramesNum());
@@ -168,7 +182,7 @@ public class DescriptorSets {
                 Arrays.fill(this.cachedSets, 0, this.cachedCount, null);
                 this.cachedCount = 0;
                 this.currentIdx = 0;
-                target = new CachedSet(this.sets[0], imgCount, ssboCount);
+                target = new CachedSet(this.sets[0], imgCount, ssboCount, asCount);
                 this.cachedSets[this.cachedCount++] = target;
             }
         }
@@ -186,9 +200,11 @@ public class DescriptorSets {
         final long[] ssboIds;
         final long[] ssboOffsets;
         final long[] ssboRanges;
+        final long[] asHandles;
+        final long[] asGenerations;
         long lastUsedTick;
 
-        CachedSet(long setHandle, int imageCount, int ssboCount) {
+        CachedSet(long setHandle, int imageCount, int ssboCount, int asCount) {
             this.setHandle = setHandle;
             this.imageViews = new long[imageCount];
             this.imageSamplers = new long[imageCount];
@@ -197,6 +213,8 @@ public class DescriptorSets {
             this.ssboIds = new long[ssboCount];
             this.ssboOffsets = new long[ssboCount];
             this.ssboRanges = new long[ssboCount];
+            this.asHandles = new long[asCount];
+            this.asGenerations = new long[asCount];
         }
 
         boolean matches(Pipeline pipeline) {
@@ -219,13 +237,21 @@ public class DescriptorSets {
                     return false;
                 }
             }
+            for (int j = 0; j < this.asHandles.length; ++j) {
+                AccelerationStructureDescriptor as = pipeline.accelerationStructures.get(j);
+                if (this.asHandles[j] != as.getAccelerationStructure()
+                        || this.asGenerations[j] != as.getGeneration()) {
+                    return false;
+                }
+            }
             return true;
         }
 
         void captureAndWrite(VkDevice device, MemoryStack stack, Pipeline pipeline, long tick) {
             int imgCount = this.imageViews.length;
             int ssboCount = this.ssboIds.length;
-            VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(imgCount + ssboCount, stack);
+            int asCount = this.asHandles.length;
+            VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(imgCount + ssboCount + asCount, stack);
             VkDescriptorImageInfo.Buffer[] imageInfos = new VkDescriptorImageInfo.Buffer[imgCount];
             VkDescriptorBufferInfo.Buffer[] ssboInfos = new VkDescriptorBufferInfo.Buffer[ssboCount];
 
@@ -284,6 +310,31 @@ public class DescriptorSets {
                 write.descriptorType(ssbo.getType());
                 write.descriptorCount(1);
                 write.pBufferInfo(info);
+                write.dstSet(this.setHandle);
+            }
+
+            for (int j = 0; j < asCount; ++j) {
+                AccelerationStructureDescriptor as = pipeline.accelerationStructures.get(j);
+                long handle = as.getAccelerationStructure();
+                if (handle == VK_NULL_HANDLE) {
+                    throw new IllegalStateException(
+                            "Pipeline %s: acceleration structure %s (binding %d) has VK_NULL_HANDLE bound"
+                                    .formatted(pipeline.name, as.getName(), as.getBinding()));
+                }
+                this.asHandles[j] = handle;
+                this.asGenerations[j] = as.getGeneration();
+
+                VkWriteDescriptorSetAccelerationStructureKHR asInfo = VkWriteDescriptorSetAccelerationStructureKHR.calloc(stack)
+                        .sType$Default()
+                        .pAccelerationStructures(stack.longs(handle));
+
+                VkWriteDescriptorSet write = descriptorWrites.get(i++);
+                write.sType$Default();
+                write.dstBinding(as.getBinding());
+                write.dstArrayElement(0);
+                write.descriptorType(as.getType());
+                write.descriptorCount(1);
+                write.pNext(asInfo);
                 write.dstSet(this.setHandle);
             }
 
@@ -381,6 +432,19 @@ public class DescriptorSets {
             }
         }
 
+        for (int j = 0; j < pipeline.accelerationStructures.size(); ++j) {
+            AccelerationStructureDescriptor as = pipeline.accelerationStructures.get(j);
+            long handle = as.getAccelerationStructure();
+            if (handle == VK_NULL_HANDLE) {
+                throw new IllegalStateException(
+                        "Pipeline %s: acceleration structure %s (binding %d) has VK_NULL_HANDLE bound"
+                                .formatted(pipeline.name, as.getName(), as.getBinding()));
+            }
+            if (this.boundAS[j] != handle || this.boundASGen[j] != as.getGeneration()) {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -416,7 +480,10 @@ public class DescriptorSets {
 
         this.currentSet = this.sets[this.currentIdx];
 
-        int totalWrites = pipeline.buffers.size() + pipeline.imageDescriptors.size() + pipeline.storageBuffers.size();
+        int totalWrites = pipeline.buffers.size()
+                + pipeline.imageDescriptors.size()
+                + pipeline.storageBuffers.size()
+                + pipeline.accelerationStructures.size();
         VkWriteDescriptorSet.Buffer descriptorWrites = VkWriteDescriptorSet.calloc(totalWrites, stack);
         VkDescriptorBufferInfo.Buffer[] bufferInfos = new VkDescriptorBufferInfo.Buffer[pipeline.buffers.size()];
 
@@ -516,6 +583,33 @@ public class DescriptorSets {
             ++i;
         }
 
+        for (int j = 0; j < pipeline.accelerationStructures.size(); ++j) {
+            AccelerationStructureDescriptor as = pipeline.accelerationStructures.get(j);
+            long handle = as.getAccelerationStructure();
+            if (handle == VK_NULL_HANDLE) {
+                throw new IllegalStateException(
+                        "Pipeline %s: acceleration structure %s (binding %d) has VK_NULL_HANDLE bound"
+                                .formatted(pipeline.name, as.getName(), as.getBinding()));
+            }
+            this.boundAS[j] = handle;
+            this.boundASGen[j] = as.getGeneration();
+
+            VkWriteDescriptorSetAccelerationStructureKHR asInfo = VkWriteDescriptorSetAccelerationStructureKHR.calloc(stack)
+                    .sType$Default()
+                    .pAccelerationStructures(stack.longs(handle));
+
+            VkWriteDescriptorSet descriptorWrite = descriptorWrites.get(i);
+            descriptorWrite.sType$Default();
+            descriptorWrite.dstBinding(as.getBinding());
+            descriptorWrite.dstArrayElement(0);
+            descriptorWrite.descriptorType(as.getType());
+            descriptorWrite.descriptorCount(1);
+            descriptorWrite.pNext(asInfo);
+            descriptorWrite.dstSet(currentSet);
+
+            ++i;
+        }
+
         vkUpdateDescriptorSets(DEVICE, descriptorWrites, null);
     }
 
@@ -543,7 +637,10 @@ public class DescriptorSets {
     }
 
     private void createDescriptorPool(MemoryStack stack) {
-        int size = pipeline.buffers.size() + pipeline.imageDescriptors.size() + pipeline.storageBuffers.size();
+        int size = pipeline.buffers.size()
+                + pipeline.imageDescriptors.size()
+                + pipeline.storageBuffers.size()
+                + pipeline.accelerationStructures.size();
 
         VkDescriptorPoolSize.Buffer poolSizes = VkDescriptorPoolSize.calloc(size, stack);
 
@@ -568,6 +665,14 @@ public class DescriptorSets {
             VkDescriptorPoolSize ssboPoolSize = poolSizes.get(i);
             ssboPoolSize.type(ssbo.getType());
             ssboPoolSize.descriptorCount(this.poolSize);
+
+            ++i;
+        }
+
+        for (var as : pipeline.getAccelerationStructures()) {
+            VkDescriptorPoolSize asPoolSize = poolSizes.get(i);
+            asPoolSize.type(as.getType());
+            asPoolSize.descriptorCount(this.poolSize);
 
             ++i;
         }

@@ -42,6 +42,11 @@ public class Config {
     public boolean hybridBlockFog = true;
     public float hybridBlockFogCalibration = 40.0f;
     public String hybridDebugView = "LIT";
+    public String hybridRtMode = "hybrid";
+    public int hybridRtRadius = 12;
+    public boolean hybridRtPositionFetch = true;
+    public String hybridRtOmm = "auto";
+    public boolean hybridRtAsyncBuild = false;
 
     public void write() {
         Path parent = CONFIG_PATH.getParent();

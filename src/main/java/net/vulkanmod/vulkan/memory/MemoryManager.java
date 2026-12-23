@@ -109,12 +109,48 @@ public class MemoryManager {
     }
 
     public void createBuffer(long size, int usage, int properties, LongBuffer pBuffer, PointerBuffer pBufferMemory) {
+        createBuffer(size, usage, properties, false, pBuffer, pBufferMemory);
+    }
+
+    public void createBuffer(long size, int usage, int properties, boolean concurrentSharing, LongBuffer pBuffer, PointerBuffer pBufferMemory) {
         try (MemoryStack stack = stackPush()) {
 
             VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack);
             bufferInfo.sType(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
             bufferInfo.size(size);
             bufferInfo.usage(usage);
+            if (concurrentSharing) {
+                Queue.QueueFamilyIndices qf = Queue.getQueueFamilies();
+                int f0 = qf.graphicsFamily;
+                int f1 = qf.computeFamily;
+                int f2 = qf.transferFamily;
+                int count = 0;
+                int u0 = -1;
+                int u1 = -1;
+                int u2 = -1;
+                if (f0 >= 0) {
+                    u0 = f0;
+                    count = 1;
+                }
+                if (f1 >= 0 && f1 != u0) {
+                    if (count == 0) u0 = f1;
+                    else u1 = f1;
+                    count++;
+                }
+                if (f2 >= 0 && f2 != u0 && f2 != u1) {
+                    if (count == 0) u0 = f2;
+                    else if (count == 1) u1 = f2;
+                    else u2 = f2;
+                    count++;
+                }
+                if (count == 2) {
+                    bufferInfo.sharingMode(VK_SHARING_MODE_CONCURRENT);
+                    bufferInfo.pQueueFamilyIndices(stack.ints(u0, u1));
+                } else if (count == 3) {
+                    bufferInfo.sharingMode(VK_SHARING_MODE_CONCURRENT);
+                    bufferInfo.pQueueFamilyIndices(stack.ints(u0, u1, u2));
+                }
+            }
 
             VmaAllocationCreateInfo allocationInfo = VmaAllocationCreateInfo.calloc(stack);
             allocationInfo.requiredFlags(properties);
@@ -136,7 +172,7 @@ public class MemoryManager {
             LongBuffer pBuffer = stack.mallocLong(1);
             PointerBuffer pAllocation = stack.pointers(VK_NULL_HANDLE);
 
-            this.createBuffer(size, usage, properties, pBuffer, pAllocation);
+            this.createBuffer(size, usage, properties, buffer.isConcurrentComputeSharing(), pBuffer, pAllocation);
 
             buffer.setId(pBuffer.get(0));
             buffer.setAllocation(pAllocation.get(0));

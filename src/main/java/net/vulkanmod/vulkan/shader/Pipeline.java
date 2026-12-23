@@ -10,6 +10,7 @@ import net.vulkanmod.vulkan.framebuffer.RenderPass;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.buffer.UniformBuffer;
 import net.vulkanmod.vulkan.shader.SpirvCompiler.ShaderKind;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
@@ -188,6 +189,7 @@ public abstract class Pipeline {
     protected List<UBO> buffers;
     protected List<ImageDescriptor> imageDescriptors;
     protected List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
+    protected List<AccelerationStructureDescriptor> accelerationStructures = new ArrayList<>();
     protected PushConstants pushConstants;
     protected int rawPushConstantSize = 0;
     protected int rawPushConstantStage = 0;
@@ -198,7 +200,10 @@ public abstract class Pipeline {
 
     protected void createDescriptorSetLayout() {
         try (MemoryStack stack = stackPush()) {
-            int bindingsSize = this.buffers.size() + this.imageDescriptors.size() + this.storageBuffers.size();
+            int bindingsSize = this.buffers.size()
+                    + this.imageDescriptors.size()
+                    + this.storageBuffers.size()
+                    + this.accelerationStructures.size();
 
             VkDescriptorSetLayoutBinding.Buffer bindings = bindingsSize > 0
                     ? VkDescriptorSetLayoutBinding.calloc(bindingsSize, stack)
@@ -230,6 +235,15 @@ public abstract class Pipeline {
                 ssboLayoutBinding.descriptorType(ssbo.getType());
                 ssboLayoutBinding.pImmutableSamplers(null);
                 ssboLayoutBinding.stageFlags(ssbo.getStages());
+            }
+
+            for (AccelerationStructureDescriptor as : this.accelerationStructures) {
+                VkDescriptorSetLayoutBinding asLayoutBinding = bindings.get(idx++);
+                asLayoutBinding.binding(as.getBinding());
+                asLayoutBinding.descriptorCount(1);
+                asLayoutBinding.descriptorType(as.getType());
+                asLayoutBinding.pImmutableSamplers(null);
+                asLayoutBinding.stageFlags(as.getStages());
             }
 
             VkDescriptorSetLayoutCreateInfo layoutInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack);
@@ -281,7 +295,10 @@ public abstract class Pipeline {
     }
 
     protected void createDescriptorSets(int frames) {
-        if (this.buffers.isEmpty() && this.imageDescriptors.isEmpty() && this.storageBuffers.isEmpty()) {
+        if (this.buffers.isEmpty()
+                && this.imageDescriptors.isEmpty()
+                && this.storageBuffers.isEmpty()
+                && this.accelerationStructures.isEmpty()) {
             this.descriptorSets = null;
             return;
         }
@@ -386,6 +403,28 @@ public abstract class Pipeline {
         return null;
     }
 
+    public List<AccelerationStructureDescriptor> getAccelerationStructures() {
+        return accelerationStructures;
+    }
+
+    public AccelerationStructureDescriptor getAccelerationStructure(String name) {
+        for (AccelerationStructureDescriptor as : this.accelerationStructures) {
+            if (as.getName().equals(name)) {
+                return as;
+            }
+        }
+        return null;
+    }
+
+    public AccelerationStructureDescriptor getAccelerationStructure(int binding) {
+        for (AccelerationStructureDescriptor as : this.accelerationStructures) {
+            if (as.getBinding() == binding) {
+                return as;
+            }
+        }
+        return null;
+    }
+
     public void bindDescriptorSets(VkCommandBuffer commandBuffer, int frame) {
         bindDescriptorSets(commandBuffer, frame, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
@@ -429,6 +468,8 @@ public abstract class Pipeline {
         List<UBO> UBOs = new ArrayList<>();
         List<ImageDescriptor> imageDescriptors = new ArrayList<>();
         List<StorageBufferDescriptor> storageBuffers = new ArrayList<>();
+        List<AccelerationStructureDescriptor> accelerationStructures = new ArrayList<>();
+        Map<String, String> shaderDefines = new LinkedHashMap<>();
         PushConstants pushConstants;
         int nextBinding;
 
@@ -497,6 +538,23 @@ public abstract class Pipeline {
 
         public void addStorageBuffer(StorageBufferDescriptor storageBuffer) {
             this.storageBuffers.add(storageBuffer);
+        }
+
+        public void addAccelerationStructure(AccelerationStructureDescriptor accelerationStructure) {
+            this.accelerationStructures.add(accelerationStructure);
+        }
+
+        public void addShaderDefine(String key, String value) {
+            if (key != null && !key.isEmpty()) {
+                this.shaderDefines.put(key, value != null ? value : "");
+            }
+        }
+
+        public void setShaderDefines(Map<String, String> defines) {
+            this.shaderDefines.clear();
+            if (defines != null) {
+                this.shaderDefines.putAll(defines);
+            }
         }
 
         public Builder applyConfig(PipelineConfig config) {
@@ -606,6 +664,14 @@ public abstract class Pipeline {
             return storageBuffers;
         }
 
+        public List<AccelerationStructureDescriptor> getAccelerationStructures() {
+            return accelerationStructures;
+        }
+
+        public Map<String, String> getShaderDefines() {
+            return shaderDefines;
+        }
+
         public PushConstants getPushConstants() {
             return pushConstants;
         }
@@ -625,6 +691,7 @@ public abstract class Pipeline {
             this.UBOs.sort(Comparator.comparingInt(UBO::getBinding));
             this.imageDescriptors.sort(Comparator.comparingInt(ImageDescriptor::getBinding));
             this.storageBuffers.sort(Comparator.comparingInt(StorageBufferDescriptor::getBinding));
+            this.accelerationStructures.sort(Comparator.comparingInt(AccelerationStructureDescriptor::getBinding));
         }
     }
 }

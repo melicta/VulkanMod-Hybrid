@@ -1,9 +1,12 @@
 package net.vulkanmod.vulkan.memory.buffer;
 
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.MemoryType;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VK12;
+import org.lwjgl.vulkan.VkBufferDeviceAddressInfo;
 
 import java.nio.ByteBuffer;
 
@@ -22,6 +25,8 @@ public class Buffer {
     protected long offset;
 
     protected long dataPtr;
+    protected long deviceAddress = 0L;
+    protected boolean concurrentComputeSharing = false;
 
     public Buffer(String name, int usage, MemoryType type) {
         this.name = name;
@@ -45,6 +50,7 @@ public class Buffer {
 
     public void resizeBuffer(long newSize) {
         MemoryManager.getInstance().addToFreeable(this);
+        this.deviceAddress = 0L;
         this.createBuffer(newSize);
     }
 
@@ -98,6 +104,31 @@ public class Buffer {
 
     public long getDataPtr() {
         return dataPtr;
+    }
+
+    public boolean isConcurrentComputeSharing() {
+        return concurrentComputeSharing;
+    }
+
+    public void setConcurrentComputeSharing(boolean concurrent) {
+        this.concurrentComputeSharing = concurrent;
+    }
+
+    public long getDeviceAddress() {
+        if (this.deviceAddress == 0L && this.id != 0L && DeviceManager.bufferDeviceAddressEnabled) {
+            if ((this.usage & VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0) {
+                throw new IllegalStateException(
+                        "Buffer '%s' requested device address without VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT"
+                                .formatted(this.name));
+            }
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkBufferDeviceAddressInfo info = VkBufferDeviceAddressInfo.calloc(stack)
+                        .sType$Default()
+                        .buffer(this.id);
+                this.deviceAddress = VK12.vkGetBufferDeviceAddress(DeviceManager.vkDevice, info);
+            }
+        }
+        return this.deviceAddress;
     }
 
     public void setBufferSize(long size) {

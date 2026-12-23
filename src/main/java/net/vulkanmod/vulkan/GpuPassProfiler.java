@@ -32,6 +32,7 @@ public class GpuPassProfiler {
         SHADOW_MAP,
         VOXEL_UPLOAD,
         LIGHT_GRID,
+        RT_AS_BUILD,
         DIRECT_LIGHT,
         IRC_UPDATE,
         DIFFUSE_GI,

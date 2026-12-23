@@ -61,6 +61,40 @@ public final class HybridConfig {
 		}
 	}
 
+	public enum RtMode {
+		OFF,
+		HYBRID,
+		FULL;
+
+		public static RtMode parse(String value) {
+			if (value == null || value.isBlank()) {
+				return HYBRID;
+			}
+			return switch (value.trim().toLowerCase(Locale.ROOT)) {
+				case "off", "false", "none", "disabled" -> OFF;
+				case "full", "all", "rt_sun" -> FULL;
+				default -> HYBRID;
+			};
+		}
+	}
+
+	public enum RtOmmMode {
+		AUTO,
+		ON,
+		OFF;
+
+		public static RtOmmMode parse(String value) {
+			if (value == null || value.isBlank()) {
+				return AUTO;
+			}
+			return switch (value.trim().toLowerCase(Locale.ROOT)) {
+				case "on", "true", "force" -> ON;
+				case "off", "false", "disabled" -> OFF;
+				default -> AUTO;
+			};
+		}
+	}
+
 	private static final Config STARTUP_CONFIG = Initializer.CONFIG;
 
 	public static volatile boolean ENABLED = parseBooleanProperty(
@@ -197,6 +231,36 @@ public final class HybridConfig {
 		STARTUP_CONFIG
 	);
 	public static final float SHADOW_DISTANCE = 64.0f;
+
+	public static volatile RtMode RT_MODE = RtMode.parse(
+		resolveString(
+			"vulkanmod.hybrid.rtMode",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRtMode : "hybrid",
+			"hybrid"
+		)
+	);
+	public static volatile int RT_RADIUS_CHUNKS = parseIntClamped(
+		"vulkanmod.hybrid.rtRadius",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRtRadius : 12,
+		12,
+		6,
+		20
+	);
+	public static volatile boolean RT_POSITION_FETCH = parseBooleanProperty(
+		"vulkanmod.hybrid.rtPositionFetch",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtPositionFetch
+	);
+	public static volatile RtOmmMode RT_OMM_MODE = RtOmmMode.parse(
+		resolveString(
+			"vulkanmod.hybrid.rtOmm",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRtOmm : "auto",
+			"auto"
+		)
+	);
+	public static volatile boolean RT_ASYNC_BUILD = parseBooleanProperty(
+		"vulkanmod.hybrid.rtAsyncBuild",
+		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridRtAsyncBuild
+	);
 
 	public static final int MAT_SOLID = 1;
 	public static final int MAT_LEAVES = 2;
@@ -347,10 +411,44 @@ public final class HybridConfig {
 		}
 	}
 
+	public static boolean isRtActive() {
+		return ENABLED && DeviceManager.rayQuerySupported && RT_MODE != RtMode.OFF;
+	}
+
+	public static boolean useRtPositionFetch() {
+		return isRtActive() && RT_POSITION_FETCH && DeviceManager.rtCapabilities.positionFetchSupported();
+	}
+
+	public static boolean useRtOmm() {
+		return isRtActive()
+			&& DeviceManager.rtCapabilities.ommSupported()
+			&& (RT_OMM_MODE == RtOmmMode.ON
+				|| (RT_OMM_MODE == RtOmmMode.AUTO && DeviceManager.rtCapabilities.ommHardwarePreferred()));
+	}
+
+	public static boolean useRtAsyncBuild() {
+		return isRtActive()
+			&& RT_ASYNC_BUILD
+			&& DeviceManager.rtCapabilities.hasDedicatedComputeQueue()
+			&& DeviceManager.timelineSemaphoreEnabled;
+	}
+
+	public static void setRtMode(RtMode mode) {
+		RtMode resolved = mode != null ? mode : RtMode.HYBRID;
+		RT_MODE = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtMode = resolved.name().toLowerCase(Locale.ROOT);
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtReinit();
+		}
+	}
+
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -365,7 +463,12 @@ public final class HybridConfig {
 				LIGHT_GRID_Y,
 				LIGHT_GRID_XZ,
 				BLOCK_FOG_ENABLED,
-				String.format(Locale.ROOT, "%.1f", BLOCK_FOG_CALIBRATION)
+				String.format(Locale.ROOT, "%.1f", BLOCK_FOG_CALIBRATION),
+				RT_MODE.name(),
+				RT_RADIUS_CHUNKS,
+				RT_POSITION_FETCH,
+				RT_OMM_MODE.name(),
+				RT_ASYNC_BUILD
 			);
 		}
 	}
@@ -489,6 +592,31 @@ public final class HybridConfig {
 			}
 		}
 		return Math.clamp(res, 1024, 8192);
+	}
+
+	private static int parseIntClamped(
+		String key,
+		int cfgValue,
+		int fallback,
+		int minVal,
+		int maxVal
+	) {
+		String raw = System.getProperty(key);
+		int value = cfgValue;
+		if (raw != null && !raw.isBlank()) {
+			try {
+				value = Integer.parseInt(raw.trim());
+			} catch (NumberFormatException ignored) {
+				Initializer.LOGGER.warn(
+					"[HybridConfig] Invalid integer '{}' for {}; using {}",
+					raw,
+					key,
+					fallback
+				);
+				value = fallback;
+			}
+		}
+		return Math.clamp(value, minVal, maxVal);
 	}
 
 	private static boolean parseBooleanProperty(String key, boolean fallback) {

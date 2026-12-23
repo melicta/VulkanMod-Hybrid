@@ -269,4 +269,31 @@ class HybridConfigTest {
             HybridConfig.SHADOW_RESOLUTION = prev;
         }
     }
+
+    @Test
+    void rtModeAndOmmModeParseAndDefaultsAreTuringSafe() {
+        assertEquals(HybridConfig.RtMode.HYBRID, HybridConfig.RtMode.parse(null));
+        assertEquals(HybridConfig.RtMode.HYBRID, HybridConfig.RtMode.parse(""));
+        assertEquals(HybridConfig.RtMode.HYBRID, HybridConfig.RtMode.parse("unknown"));
+        assertEquals(HybridConfig.RtMode.HYBRID, HybridConfig.RtMode.parse("hybrid"));
+        assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("off"));
+        assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("false"));
+        assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("none"));
+        assertEquals(HybridConfig.RtMode.FULL, HybridConfig.RtMode.parse("FULL"));
+        assertEquals(HybridConfig.RtMode.FULL, HybridConfig.RtMode.parse("rt_sun"));
+
+        assertEquals(HybridConfig.RtOmmMode.AUTO, HybridConfig.RtOmmMode.parse(null));
+        assertEquals(HybridConfig.RtOmmMode.AUTO, HybridConfig.RtOmmMode.parse("auto"));
+        assertEquals(HybridConfig.RtOmmMode.ON, HybridConfig.RtOmmMode.parse("on"));
+        assertEquals(HybridConfig.RtOmmMode.ON, HybridConfig.RtOmmMode.parse("force"));
+        assertEquals(HybridConfig.RtOmmMode.OFF, HybridConfig.RtOmmMode.parse("OFF"));
+        assertEquals(HybridConfig.RtOmmMode.OFF, HybridConfig.RtOmmMode.parse("disabled"));
+
+        Config config = new Config();
+        assertEquals("hybrid", config.hybridRtMode);
+        assertEquals(12, config.hybridRtRadius);
+        assertTrue(config.hybridRtPositionFetch);
+        assertEquals("auto", config.hybridRtOmm);
+        assertFalse(config.hybridRtAsyncBuild);
+    }
 }

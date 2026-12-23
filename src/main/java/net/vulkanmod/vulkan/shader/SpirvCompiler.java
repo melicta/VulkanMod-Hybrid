@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryUtil.*;
 import static org.lwjgl.util.shaderc.Shaderc.*;
@@ -72,7 +73,8 @@ public class SpirvCompiler {
         if (generateDebugInfo)
             shaderc_compile_options_set_generate_debug_info(opts);
 
-        shaderc_compile_options_set_target_env(opts, shaderc_env_version_vulkan_1_2, VK12.VK_API_VERSION_1_2);
+        shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
+        shaderc_compile_options_set_target_spirv(opts, shaderc_spirv_version_1_5);
         shaderc_compile_options_set_include_callbacks(opts, SHADER_INCLUDER, SHADER_RELEASER, pUserData);
 
         Shaderc.shaderc_compile_options_set_auto_bind_uniforms(opts, true);
@@ -107,16 +109,57 @@ public class SpirvCompiler {
         return compileShader(filename, source, shaderKind, false);
     }
 
+    public static SPIRV compileShader(String filename, String source, ShaderKind shaderKind, Map<String, String> defines) {
+        if (defines == null || defines.isEmpty()) {
+            return compileShader(filename, source, shaderKind, false);
+        }
+        return compileShaderWithDefines(filename, source, shaderKind, REFLECTION_DEBUG, false, defines);
+    }
+
     public static SPIRV compileShaderOptimized(String filename, String source, ShaderKind shaderKind) {
         return compileShader(filename, source, shaderKind, true);
     }
 
+    public static SPIRV compileShaderOptimized(String filename, String source, ShaderKind shaderKind, Map<String, String> defines) {
+        if (defines == null || defines.isEmpty()) {
+            return compileShader(filename, source, shaderKind, true);
+        }
+        return compileShaderWithDefines(filename, source, shaderKind, DEBUG, true, defines);
+    }
+
     private static SPIRV compileShader(String filename, String source, ShaderKind shaderKind, boolean optimize) {
+        long opts = optimize ? optimizedOptions : reflectionOptions;
+        return compileShaderWithOptions(filename, source, shaderKind, opts);
+    }
+
+    private static SPIRV compileShaderWithDefines(
+            String filename,
+            String source,
+            ShaderKind shaderKind,
+            boolean generateDebugInfo,
+            boolean optimize,
+            Map<String, String> defines
+    ) {
+        long tempOpts = createOptions(generateDebugInfo, optimize);
+        try {
+            for (Map.Entry<String, String> entry : defines.entrySet()) {
+                String k = entry.getKey();
+                String v = entry.getValue();
+                if (k != null && !k.isEmpty() && v != null) {
+                    shaderc_compile_options_add_macro_definition(tempOpts, k, v);
+                }
+            }
+            return compileShaderWithOptions(filename, source, shaderKind, tempOpts);
+        } finally {
+            shaderc_compile_options_release(tempOpts);
+        }
+    }
+
+    private static SPIRV compileShaderWithOptions(String filename, String source, ShaderKind shaderKind, long opts) {
         if (source == null) {
             throw new NullPointerException("Source for %s.%s is null".formatted(filename, shaderKind));
         }
 
-        long opts = optimize ? optimizedOptions : reflectionOptions;
         long result = shaderc_compile_into_spv(compiler, source, shaderKind.kind, filename, "main", opts);
 
         if (result == NULL) {

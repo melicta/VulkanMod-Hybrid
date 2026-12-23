@@ -161,6 +161,8 @@ public class ShadowMap {
     private boolean coloredClearedOnce = false;
     private boolean skyLightActive = true;
     private boolean clearedForNoSky = false;
+    private int lastProxyCount = 0;
+    private long lastProxyDataPtr = 0L;
 
     public static int getDimensionMode(ClientLevel level) {
         return EnvironmentState.getDimensionMode(level);
@@ -306,6 +308,8 @@ public class ShadowMap {
             this.rawSunElevation = -1.0f;
             this.hasColoredGlassInRange = false;
             this.farActive = false;
+            this.lastProxyCount = 0;
+            this.lastProxyDataPtr = 0L;
             clearShadowImagesIfNeeded(!this.clearedForNoSky);
             this.clearedForNoSky = true;
             return;
@@ -382,6 +386,9 @@ public class ShadowMap {
             gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
                     DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, true);
             int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+            StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
+            this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
+            this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
 
             try (MemoryStack stack = stackPush()) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
@@ -447,6 +454,8 @@ public class ShadowMap {
         this.hasColoredGlassInRange = false;
         this.skyLightActive = true;
         this.clearedForNoSky = false;
+        this.lastProxyCount = 0;
+        this.lastProxyDataPtr = 0L;
         Arrays.fill(this.beBoundsCache, null);
     }
 
@@ -1659,5 +1668,13 @@ public class ShadowMap {
 
     public static MappedBuffer getSunDirectionUniform() {
         return sunDirectionBuffer;
+    }
+
+    public int getProxyCount() {
+        return this.lastProxyCount;
+    }
+
+    public long getProxyDataPtr() {
+        return this.lastProxyDataPtr;
     }
 }

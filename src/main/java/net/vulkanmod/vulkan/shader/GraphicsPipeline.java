@@ -40,6 +40,7 @@ public class GraphicsPipeline extends Pipeline {
         this.buffers = builder.UBOs;
         this.imageDescriptors = builder.imageDescriptors;
         this.storageBuffers = builder.storageBuffers;
+        this.accelerationStructures = builder.accelerationStructures;
         this.pushConstants = builder.pushConstants;
         this.vertexFormat = builder.vertexFormat;
         this.colorAttachmentFormats = builder.colorAttachmentFormats;
@@ -287,7 +288,8 @@ public class GraphicsPipeline extends Pipeline {
             }
             else {
                 String vsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.VERTEX_SHADER);
-                vertShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.vsh", name), vsh, SpirvCompiler.ShaderKind.VERTEX_SHADER);
+                vertShaderSPIRV = SpirvCompiler.compileShaderOptimized(
+                        String.format("%s.vsh", name), vsh, SpirvCompiler.ShaderKind.VERTEX_SHADER, builder.shaderDefines);
                 vsSpirv = vertShaderSPIRV.bytecode();
             }
 
@@ -298,7 +300,8 @@ public class GraphicsPipeline extends Pipeline {
             else if (builder.shadersSrc.containsKey(SpirvCompiler.ShaderKind.FRAGMENT_SHADER)) {
                 String fsh = builder.shadersSrc.get(SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
                 if (fsh != null) {
-                    fragShaderSPIRV = SpirvCompiler.compileShaderOptimized(String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER);
+                    fragShaderSPIRV = SpirvCompiler.compileShaderOptimized(
+                            String.format("%s.fsh", name), fsh, SpirvCompiler.ShaderKind.FRAGMENT_SHADER, builder.shaderDefines);
                     fsSpirv = fragShaderSPIRV.bytecode();
                 }
             }
