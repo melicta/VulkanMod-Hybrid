@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
+import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
 import org.junit.jupiter.api.Test;
 
@@ -114,6 +116,45 @@ class ShaderContractTest {
     }
 
     @Test
+    void phase4SpecularAndSharcContractsAreValid() throws IOException {
+        List<String> headers = List.of("specular_common.glsl", "sharc_common.glsl");
+        for (String name : headers) {
+            Path path = HYBRID_INCLUDES_DIR.resolve(name);
+            assertTrue(Files.isRegularFile(path), "Missing header: " + path);
+            String src = Files.readString(path);
+            assertFalse(
+                    Pattern.compile("\\b(bool|vec3|void|float|uvec2)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
+                    name + " must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
+            );
+        }
+
+        List<String> shaders = List.of(
+                "rt_specular_half.comp",
+                "specular_denoise.comp",
+                "sharc_update.comp",
+                "sharc_resolve.comp"
+        );
+        for (String name : shaders) {
+            Path path = HYBRID_SHADERS_DIR.resolve(name);
+            assertTrue(Files.isRegularFile(path), "Missing shader: " + path);
+            String src = Files.readString(path);
+            assertFalse(
+                    Pattern.compile("\\b(bool|vec3|void|float|uvec2)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
+                    name + " must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
+            );
+        }
+
+        for (String name : List.of("rt_specular_half.comp", "specular_denoise.comp")) {
+            String src = Files.readString(HYBRID_SHADERS_DIR.resolve(name));
+            int sanitizeIdx = src.indexOf("sanitizeRgb(");
+            int lastStoreIdx = src.lastIndexOf("imageStore(");
+            assertTrue(sanitizeIdx >= 0, name + " must call sanitizeRgb");
+            assertTrue(lastStoreIdx >= 0, name + " must call imageStore");
+            assertTrue(sanitizeIdx < lastStoreIdx, name + " must sanitize RGB before imageStore");
+        }
+    }
+
+    @Test
     void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
         String src = Files.readString(PARAMS_GLSL);
         Map<String, Integer> expected = Map.of(
@@ -121,7 +162,9 @@ class ShaderContractTest {
                 "HYBRID_GI_PARAMS_FIELDS", GiManager.PARAMS_BYTES,
                 "HYBRID_VOLUMETRIC_PARAMS_FIELDS", VolumetricManager.PARAMS_BYTES,
                 "HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES,
-                "HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES
+                "HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES,
+                "HYBRID_SPECULAR_PARAMS_FIELDS", RtSpecularManager.PARAMS_BYTES,
+                "HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES
         );
 
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {

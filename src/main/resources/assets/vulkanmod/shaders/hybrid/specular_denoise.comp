@@ -1,0 +1,167 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer SpecularParams {
+    HYBRID_SPECULAR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler2D gNormalMat;
+layout (binding = 3) uniform sampler2D prevNormalMat;
+layout (binding = 4) uniform sampler2D gMotion;
+layout (binding = 5) uniform sampler2D inSpecRaw;
+layout (binding = 6) uniform sampler2D inSpecHistory;
+
+layout (binding = 7, rgba16f) uniform writeonly image2D outSpecHistory;
+
+vec3 rgbToYCoCg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+        0.50 * c.r - 0.50 * c.b,
+       -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+    );
+}
+
+vec3 yCoCgToRgb(vec3 ycc) {
+    return max(vec3(
+        ycc.x + ycc.y - ycc.z,
+        ycc.x + ycc.z,
+        ycc.x - ycc.y - ycc.z
+    ), vec3(0.0));
+}
+
+ivec2 pickQuadFullPx(ivec2 hPx, ivec2 renderSize) {
+    ivec2 basePx = hPx * 2;
+    ivec2 bestPx = min(basePx, renderSize - 1);
+    int bestRank = -1;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 candPx = min(basePx + ivec2(dx, dy), renderSize - 1);
+            float d = texelFetch(gDepth, candPx, 0).r;
+            if (d >= 0.999999) {
+                continue;
+            }
+            uint m = unpackMatId(texelFetch(gNormalMat, candPx, 0).a);
+            int rank = (m == 15u) ? 3 : ((m == 11u) ? 2 : ((m == 1u) ? 1 : 0));
+            if (rank > bestRank) {
+                bestRank = rank;
+                bestPx = candPx;
+            }
+        }
+    }
+    return bestPx;
+}
+
+void main() {
+    ivec2 hPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 renderSize = params.renderAndHalfSize.xy;
+    ivec2 halfSize = params.renderAndHalfSize.zw;
+    if (hPx.x >= halfSize.x || hPx.y >= halfSize.y) {
+        return;
+    }
+
+    vec4 raw = texelFetch(inSpecRaw, hPx, 0);
+    if (raw.a <= 0.001) {
+        imageStore(outSpecHistory, hPx, vec4(0.0));
+        return;
+    }
+
+    ivec2 fullPx = pickQuadFullPx(hPx, renderSize);
+    float centerDepth = texelFetch(gDepth, fullPx, 0).r;
+    vec4 centerNm = texelFetch(gNormalMat, fullPx, 0);
+    uint currMatId = unpackMatId(centerNm.a);
+    vec3 currN = (length(centerNm.rgb) > 0.001) ? normalize(centerNm.rgb) : vec3(0.0, 1.0, 0.0);
+    float depthScale = max(1.0 - centerDepth, 1e-4);
+
+    // 3x3 bilateral spatial filter + YCoCg AABB bounds
+    vec3 centerRgb = sanitizeRgb(raw.rgb, 60000.0);
+    vec3 centerYcc = rgbToYCoCg(centerRgb);
+    vec3 yccMin = centerYcc;
+    vec3 yccMax = centerYcc;
+    vec3 filtSum = centerRgb;
+    float wSum = 1.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 nHPx = hPx + ivec2(dx, dy);
+            if (nHPx.x < 0 || nHPx.y < 0 || nHPx.x >= halfSize.x || nHPx.y >= halfSize.y) {
+                continue;
+            }
+            vec4 nRaw = texelFetch(inSpecRaw, nHPx, 0);
+            if (nRaw.a <= 0.001) {
+                continue;
+            }
+            ivec2 nFullPx = pickQuadFullPx(nHPx, renderSize);
+            vec4 nNm = texelFetch(gNormalMat, nFullPx, 0);
+            if (unpackMatId(nNm.a) != currMatId) {
+                continue;
+            }
+            vec3 nN = (length(nNm.rgb) > 0.001) ? normalize(nNm.rgb) : vec3(0.0);
+            float nd = dot(currN, nN);
+            if (nd < 0.75) {
+                continue;
+            }
+            float nDepth = texelFetch(gDepth, nFullPx, 0).r;
+            float relDepth = abs(nDepth - centerDepth) / depthScale;
+            float wDepth = exp(-relDepth * 5.0);
+            float wNorm = nd * nd * nd * nd;
+            float wSpatial = (abs(dx) + abs(dy) == 1) ? 0.65 : 0.40;
+            float w = wSpatial * wDepth * wNorm;
+
+            vec3 nRgb = sanitizeRgb(nRaw.rgb, 60000.0);
+            vec3 nYcc = rgbToYCoCg(nRgb);
+            yccMin = min(yccMin, nYcc);
+            yccMax = max(yccMax, nYcc);
+            filtSum += nRgb * w;
+            wSum += w;
+        }
+    }
+
+    vec3 spatialRgb = filtSum / max(wSum, 1e-5);
+    vec3 yccPad = vec3(0.04, 0.03, 0.03) + max(yccMax - yccMin, vec3(0.0)) * 0.15;
+    yccMin -= yccPad;
+    yccMax += yccPad;
+
+    // Temporal reprojection using unjittered motion + verified positive jitter UV delta sign
+    bool hasHistory = ((params.lightGridOriginCell.w >> 8) & 1) != 0;
+    vec2 uv = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
+    vec2 prevUV = uv - motion + params.jitterDeltaAndEnv.xy / vec2(renderSize);
+
+    float histValid = 0.0;
+    vec3 clampedHist = spatialRgb;
+    if (hasHistory && all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+        ivec2 prevFullPx = clamp(ivec2(prevUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+        vec4 prevNm = texelFetch(prevNormalMat, prevFullPx, 0);
+        uint prevMatId = unpackMatId(prevNm.a);
+        float prevNLen = length(prevNm.rgb);
+        vec3 prevN = (prevNLen > 0.001) ? (prevNm.rgb / prevNLen) : vec3(0.0);
+        if (prevMatId == currMatId && prevNLen > 0.001 && dot(prevN, currN) >= 0.85) {
+            vec3 histRgb = sanitizeRgb(texture(inSpecHistory, prevUV).rgb, 60000.0);
+            vec3 histYcc = clamp(rgbToYCoCg(histRgb), yccMin, yccMax);
+            clampedHist = yCoCgToRgb(histYcc);
+            histValid = 1.0;
+        }
+    }
+
+    // Smooth metals accumulate longer than rougher polished stone
+    float roughnessFactor = (currMatId == 15u) ? 0.15 : ((currMatId == 11u) ? 0.55 : 0.35);
+    float alpha = (histValid > 0.5) ? mix(0.14, 0.45, roughnessFactor) : 1.0;
+    vec3 outSpec = mix(clampedHist, spatialRgb, alpha);
+
+    float lumaNew = dot(spatialRgb, vec3(0.2126, 0.7152, 0.0722));
+    float lumaHist = dot(clampedHist, vec3(0.2126, 0.7152, 0.0722));
+    float reactiveHint = clamp(
+        abs(lumaNew - lumaHist) / max(lumaNew + 0.15, 0.15) * 0.85 + (1.0 - histValid) * 0.45,
+        0.0, 0.78);
+
+    imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(outSpec, 60000.0), reactiveHint));
+}

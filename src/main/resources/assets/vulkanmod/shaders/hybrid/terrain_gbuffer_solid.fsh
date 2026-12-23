@@ -39,6 +39,9 @@ const uint MAT_EMISSIVE_WARM = 11u;
 const uint MAT_EMISSIVE_WARM_FOLIAGE = 12u;
 const uint MAT_EMISSIVE_CYAN = 13u;
 const uint MAT_EMISSIVE_PURPLE = 14u;
+const uint MAT_SPECULAR = 15u;
+const uint MAT_GBUF_POLISHED = 11u;
+const uint MAT_GBUF_METAL = 15u;
 
 float evalEmissionMask(uint matId, vec3 texRgb) {
     if (matId == MAT_EMISSIVE_WARM || matId == MAT_EMISSIVE_WARM_FOLIAGE) {
@@ -100,7 +103,7 @@ void main() {
         motion = vec2(2.0, 2.0); // off-screen sentinel for behind-camera vertices
     }
 
-    float emissionStrength = float(emissionLevel) / 15.0;
+    float emissionStrength = (materialId == MAT_SPECULAR) ? 0.0 : float(emissionLevel) / 15.0;
     if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
         emissionStrength = 1.0;
     }
@@ -121,6 +124,8 @@ void main() {
         outMatId = MAT_FOLIAGE;
     } else if (materialId == MAT_EMISSIVE_WARM || materialId == MAT_EMISSIVE_CYAN || materialId == MAT_EMISSIVE_PURPLE) {
         outMatId = (effEmission > 0.05) ? MAT_EMISSIVE : MAT_SOLID;
+    } else if (materialId == MAT_SPECULAR) {
+        outMatId = (emissionLevel == 2u) ? MAT_GBUF_METAL : MAT_GBUF_POLISHED;
     }
     float packedMatSky = float(outMatId) + clamp(skyLightNorm, 0.0, 1.0) * (15.0 / 16.0);
 

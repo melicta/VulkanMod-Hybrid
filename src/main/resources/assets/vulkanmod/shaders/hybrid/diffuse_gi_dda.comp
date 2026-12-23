@@ -9,10 +9,13 @@
 #endif
 layout (binding = 15) uniform accelerationStructureEXT tlas;
 #define RT_META_BINDING 16
+#define SHARC_KEYS_BINDING 18
+#define SHARC_RESOLVED_BINDING 19
 #endif
 
 #include "hybrid/rt_common.glsl"
 #include "hybrid/rt_hit_fetch.glsl"
+#include "hybrid/sharc_common.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
@@ -442,6 +445,13 @@ vec3 traceDiffuseRay(
             vec3 blockLight = evalLightGridDirect(hitWin + surfN * 0.05, surfN, hitCamRel, rng);
             vec3 sampleWin = clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5));
             vec3 ircBounce = sampleIrcAirOnly(sampleWin, originMod) * 0.95;
+            if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
+                vec3 sharcRad;
+                float sharcConf;
+                if (sharcQuery(originTlas + rayDir * hit.hitT, surfN, length(hitCamRel), sharcRad, sharcConf)) {
+                    ircBounce = mix(ircBounce, sharcRad, clamp(sharcConf * 0.25, 0.0, 0.65));
+                }
+            }
             vec3 emitGlow = ae.rgb * (ae.a * 2.5);
             return (bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow) * rayTint;
         }
@@ -476,6 +486,13 @@ vec3 traceDiffuseRay(
             float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
             distAmb = mix(vec3(0.025, 0.038, 0.075), vec3(0.14, 0.20, 0.30), dayFactor)
                     * (0.45 + 0.55 * max(surfN.y, 0.0));
+        }
+        if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
+            vec3 sharcRad;
+            float sharcConf;
+            if (sharcQuery(originTlas + rayDir * hit.hitT, surfN, length(hitCamRel), sharcRad, sharcConf)) {
+                distAmb = mix(distAmb, sharcRad, clamp(sharcConf * 0.35, 0.0, 0.90));
+            }
         }
         vec3 emitGlow = albedoLin * (emitNorm * 2.5);
         return (bounceReflectance(albedoLin) * (directSun + distAmb) + emitGlow) * rayTint;

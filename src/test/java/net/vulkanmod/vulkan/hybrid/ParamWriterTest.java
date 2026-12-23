@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
+import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
@@ -104,6 +106,38 @@ class ParamWriterTest {
                     .putVec4(1.0f, 0.85f, 0, 0)
                     .putIVec4(1, 1, 0, 0)
                     .finish(PostProcessManager.PARAMS_BYTES);
+
+            // RtSpecularManager.PARAMS_BYTES = 288
+            assertEquals(288, RtSpecularManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 860, 360)
+                    .putVec4(0, 0, 1, 0)
+                    .finish(RtSpecularManager.PARAMS_BYTES);
+
+            // SharcRadianceCache.PARAMS_BYTES = 256
+            assertEquals(256, SharcRadianceCache.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 64, 64)
+                    .finish(SharcRadianceCache.PARAMS_BYTES);
 
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES - 4));

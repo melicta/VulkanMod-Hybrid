@@ -44,7 +44,7 @@
 - **How to improve lighting WITHOUT increasing GPU/CPU cost:**
   - Prefer BRDF / phase function / weighting / reprojection / reservoir math fixes, reusing already-bound textures/SSBOs, or redistributing existing sample budgets.
   - Avoid adding new compute passes, new full-res raymarches, extra A-Trous/Bloom passes, or widening `B10G11R11_UFLOAT_PACK32` targets to `RGBA16F`.
-  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`, 14 passes / 28 queries per frame-in-flight).
+  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`, 16 passes incl. `RT_AS_BUILD` & `RT_SPECULAR` / 32 queries per frame-in-flight).
 
 ## 3. Non-Negotiable Format, Alpha & Bit-Packing Contracts
 
@@ -76,6 +76,8 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 - `VolumetricManager.PARAMS_BYTES = 544`
 - `SvgfDenoiserManager.PARAMS_BYTES = 128`
 - `PostProcessManager.PARAMS_BYTES = 48` / `UpscalerManager.PARAMS_BYTES = 48` (`HYBRID_UPSCALER_PARAMS_FIELDS`)
+- `RtSpecularManager.PARAMS_BYTES = 288` (`HYBRID_SPECULAR_PARAMS_FIELDS`)
+- `SharcRadianceCache.PARAMS_BYTES = 256` (`HYBRID_SHARC_PARAMS_FIELDS`)
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
 
@@ -92,6 +94,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 | `GiParams` (`352 B`) | `336` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
 | `VolumetricParams` (`544 B`) | `348` | `voxelCamOffset.w` | `waterSurfaceY` (CPU-resolved world-space water surface Y) |
 | `VolumetricParams` (`544 B`) | `364` | `voxelOriginMod.w` | `dimMode \| (fogMode << 4) \| (cloudsEnabled ? 0x100 : 0)` |
+| `VolumetricParams` (`544 B`) | `412` | `blockFogFrac.w` | `rainWetness` (`[0, 1]`) |
 | `VolumetricParams` (`544 B`) | `416` | `blockFogParams.x` | `BLOCK_FOG_CALIBRATION` (default `40.0`) |
 | `VolumetricParams` (`544 B`) | `428` | `blockFogParams.w` | `eyeSkyLight` |
 | `VolumetricParams` (`544 B`) | `432` | `envFogColorAndStrength` | `.rgb = shaderFogColor`, `.w = nightVisionScale` |
@@ -147,7 +150,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 36 hybrid GLSL shaders (+ 8 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 40 hybrid GLSL shaders (+ 12 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -217,4 +220,4 @@ done
 
 6. **Per-Frame Allocation, Performance & Verification Discipline**
    - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
-   - Before every `git commit --no-gpg-sign`: validate all 36 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
+   - Before every `git commit --no-gpg-sign`: validate all 40 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.

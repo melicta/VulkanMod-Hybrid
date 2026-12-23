@@ -76,4 +76,32 @@
     vec4 exposureParams; \
     ivec4 swapchainFlags;
 
+// RtSpecularManager.PARAMS_BYTES = 288
+#define HYBRID_SPECULAR_PARAMS_FIELDS \
+    mat4 invCurrMVP; \
+    mat4 currJitteredVP; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 voxelCamOffset; \
+    vec4 lightGridCamOffset; \
+    vec4 tlasCamOffset; \
+    vec4 camWorldPosAndTime; \
+    ivec4 voxelOriginMod; \
+    ivec4 lightGridOriginCell; \
+    ivec4 renderAndHalfSize; \
+    vec4 jitterDeltaAndEnv;
+
+// SharcRadianceCache.PARAMS_BYTES = 256
+#define HYBRID_SHARC_PARAMS_FIELDS \
+    mat4 invCurrMVP; \
+    mat4 shadowVP; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 voxelCamOffset; \
+    vec4 lightGridCamOffset; \
+    vec4 tlasCamOffset; \
+    ivec4 voxelOriginMod; \
+    ivec4 lightGridOriginCell; \
+    ivec4 renderSize;
+
 #endif

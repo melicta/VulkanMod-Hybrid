@@ -184,6 +184,13 @@ public final class EnvironmentState {
         return (float) camY;
     }
 
+    public static float getRainWetness(Level level, int dimMode) {
+        if (level == null || dimMode != DIM_OVERWORLD) {
+            return 0.0f;
+        }
+        return Mth.clamp(level.getRainLevel(1.0f), 0.0f, 1.0f);
+    }
+
     public static float getNightVisionScale(Minecraft mc) {
         if (mc == null || mc.player == null || !mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
             return 0.0f;

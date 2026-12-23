@@ -8,6 +8,7 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -83,6 +84,8 @@ public class GiManager {
     private AccelerationStructureDescriptor gTlasDesc;
     private StorageBufferDescriptor gSectionMetaDesc;
     private ImageDescriptor gBlockAtlasDesc;
+    private StorageBufferDescriptor gSharcKeysDesc;
+    private StorageBufferDescriptor gSharcResolvedDesc;
     private boolean pipelinesRtEnabled = false;
     private boolean pipelinesPosFetchEnabled = false;
 
@@ -251,9 +254,13 @@ public class GiManager {
             this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gBlockAtlasDesc = new ImageDescriptor(17, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            this.gSharcKeysDesc = new StorageBufferDescriptor(18, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.gSharcResolvedDesc = new StorageBufferDescriptor(19, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.gTlasDesc);
             builder.addStorageBuffer(this.gSectionMetaDesc);
             builder.addImageDescriptor(this.gBlockAtlasDesc);
+            builder.addStorageBuffer(this.gSharcKeysDesc);
+            builder.addStorageBuffer(this.gSharcResolvedDesc);
             builder.setShaderDefines(Map.of(
                     "HYBRID_USE_RT", "1",
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
@@ -262,6 +269,8 @@ public class GiManager {
             this.gTlasDesc = null;
             this.gSectionMetaDesc = null;
             this.gBlockAtlasDesc = null;
+            this.gSharcKeysDesc = null;
+            this.gSharcResolvedDesc = null;
             builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0", "HYBRID_RT_POSITION_FETCH", "0"));
         }
         this.diffusePipeline = builder.build();
@@ -397,6 +406,7 @@ public class GiManager {
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
             RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
             VulkanImage directIrradiance,
             VulkanImage blockIrradiance
     ) {
@@ -444,6 +454,10 @@ public class GiManager {
                 }
             }
             this.gBlockAtlasDesc.setImage(atlasImg != null ? atlasImg : gbuffer.getAlbedo());
+        }
+        if (this.gSharcKeysDesc != null && this.gSharcResolvedDesc != null && sharcCache != null) {
+            this.gSharcKeysDesc.setBuffer(sharcCache.getKeysBufferForRead());
+            this.gSharcResolvedDesc.setBuffer(sharcCache.getResolvedBufferForRead());
         }
 
         int giGx = HybridResourceUtil.divUp(this.giWidth, 8);

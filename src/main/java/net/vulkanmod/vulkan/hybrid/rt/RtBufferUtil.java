@@ -5,6 +5,7 @@ import net.vulkanmod.vulkan.memory.MemoryType;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkAccelerationStructureDeviceAddressInfoKHR;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -13,6 +14,8 @@ import org.lwjgl.vulkan.VkTransformMatrixKHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.vkGetAccelerationStructureDeviceAddressKHR;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.VK_QUEUE_FAMILY_IGNORED;
+import static org.lwjgl.vulkan.VK10.VK_WHOLE_SIZE;
 
 /**
  * Shared constants, pure coordinate/transform math, buffer creation helpers,
@@ -35,6 +38,7 @@ public final class RtBufferUtil {
     public static final int RT_FLAG_HAS_COLORED_GLASS = 1 << 2;
     public static final int RT_FLAG_USE_OMM = 1 << 3;
     public static final int RT_FLAG_FULL_SUN = 1 << 4;
+    public static final int RT_FLAG_SHARC_ACTIVE = 1 << 5;
 
     private RtBufferUtil() {}
 
@@ -151,6 +155,60 @@ public final class RtBufferUtil {
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
         );
+    }
+
+    public static void barrierComputeToCompute(MemoryStack stack, VkCommandBuffer cmd) {
+        memoryBarrier2(
+                stack,
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+        );
+    }
+
+    public static void barrierComputeToTransferWrite(MemoryStack stack, VkCommandBuffer cmd) {
+        memoryBarrier2(
+                stack,
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+        );
+    }
+
+    public static void barrierTransferToComputeBuffer(MemoryStack stack, VkCommandBuffer cmd) {
+        memoryBarrier2(
+                stack,
+                cmd,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+        );
+    }
+
+    public static void barrierTransferToComputeBuffer(MemoryStack stack, VkCommandBuffer cmd, long bufferId) {
+        VkBufferMemoryBarrier2.Buffer barrier = VkBufferMemoryBarrier2.calloc(1, stack);
+        barrier.get(0)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(bufferId)
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+
+        VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+        depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        depInfo.pBufferMemoryBarriers(barrier);
+
+        vkCmdPipelineBarrier2KHR(cmd, depInfo);
     }
 
     public static void memoryBarrier2(

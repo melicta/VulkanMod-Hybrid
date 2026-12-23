@@ -18,6 +18,7 @@ const uint RT_FLAG_POSITION_FETCH    = 2u;
 const uint RT_FLAG_HAS_COLORED_GLASS = 4u;
 const uint RT_FLAG_USE_OMM           = 8u;
 const uint RT_FLAG_FULL_SUN          = 16u;
+const uint RT_FLAG_SHARC_ACTIVE      = 32u;
 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 

@@ -150,7 +150,7 @@ bool rtSampleDistantSurface(
     vec3 vtxCol = unpackUnorm4x8(vbuf.words[i0 * 5u + 3u]).rgb;
     uint packedAttr = vbuf.words[i0 * 5u + 4u];
     outMatId = (packedAttr >> 24u) & 0xFu;
-    outEmitNorm = float((packedAttr >> 28u) & 0xFu) * (1.0 / 15.0);
+    outEmitNorm = (outMatId == 15u) ? 0.0 : float((packedAttr >> 28u) & 0xFu) * (1.0 / 15.0);
 
     vec3 texCol = textureLod(blockAtlas, uv, 3.0).rgb;
     outAlbedoLinear = pow(max(texCol * vtxCol, vec3(0.0)), vec3(2.2));

@@ -297,6 +297,54 @@ class HybridConfigTest {
         assertTrue(config.hybridRtPositionFetch);
         assertEquals("auto", config.hybridRtOmm);
         assertFalse(config.hybridRtAsyncBuild);
+        assertTrue(config.hybridRtSpecular);
+        assertTrue(config.hybridRtSharc);
+    }
+
+    @Test
+    void rtSpecularAndSharcActiveHelpersTrackFlagsAndRtAvailability() {
+        boolean prevEnabled = HybridConfig.ENABLED;
+        boolean prevRayQuery = DeviceManager.rayQuerySupported;
+        HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
+        boolean prevSpec = HybridConfig.RT_SPECULAR_ENABLED;
+        boolean prevSharc = HybridConfig.RT_SHARC_ENABLED;
+        try {
+            HybridConfig.ENABLED = true;
+            DeviceManager.rayQuerySupported = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
+            HybridConfig.RT_SPECULAR_ENABLED = true;
+            HybridConfig.RT_SHARC_ENABLED = true;
+            assertTrue(HybridConfig.isRtSpecularActive());
+            assertTrue(HybridConfig.isRtSharcActive());
+
+            HybridConfig.RT_SPECULAR_ENABLED = false;
+            assertFalse(HybridConfig.isRtSpecularActive());
+            assertTrue(HybridConfig.isRtSharcActive());
+
+            HybridConfig.RT_SHARC_ENABLED = false;
+            assertFalse(HybridConfig.isRtSpecularActive());
+            assertFalse(HybridConfig.isRtSharcActive());
+
+            HybridConfig.RT_SPECULAR_ENABLED = true;
+            HybridConfig.RT_SHARC_ENABLED = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
+            assertFalse(HybridConfig.isRtSpecularActive());
+            assertFalse(HybridConfig.isRtSharcActive());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.FULL;
+            assertTrue(HybridConfig.isRtSpecularActive());
+            assertTrue(HybridConfig.isRtSharcActive());
+
+            DeviceManager.rayQuerySupported = false;
+            assertFalse(HybridConfig.isRtSpecularActive());
+            assertFalse(HybridConfig.isRtSharcActive());
+        } finally {
+            HybridConfig.ENABLED = prevEnabled;
+            DeviceManager.rayQuerySupported = prevRayQuery;
+            HybridConfig.RT_MODE = prevMode;
+            HybridConfig.RT_SPECULAR_ENABLED = prevSpec;
+            HybridConfig.RT_SHARC_ENABLED = prevSharc;
+        }
     }
 
     @Test

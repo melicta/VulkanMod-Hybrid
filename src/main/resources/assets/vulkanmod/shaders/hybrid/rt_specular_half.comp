@@ -1,0 +1,446 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
+layout (binding = 14) uniform accelerationStructureEXT tlas;
+#endif
+
+#define RT_META_BINDING 15
+#define SHARC_KEYS_BINDING 17
+#define SHARC_RESOLVED_BINDING 18
+
+#include "hybrid/rt_common.glsl"
+#include "hybrid/rt_hit_fetch.glsl"
+#include "hybrid/sharc_common.glsl"
+#include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
+#include "hybrid/light_common.glsl"
+#include "hybrid/atmosphere.glsl"
+#include "hybrid/specular_common.glsl"
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+// voxelCamOffset.w = rainWetness [0, 1]
+// lightGridOriginCell.w = dimMode | (hasHistory << 8) | (isUnderwater << 9)
+// jitterDeltaAndEnv = (currJitterPx - prevJitterPx, hasSkyLight, nightVision)
+layout (binding = 0, std430) readonly buffer SpecularParams {
+    HYBRID_SPECULAR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform sampler2D gDepth;
+layout (binding = 4) uniform sampler2D gNormalMat;
+layout (binding = 5) uniform sampler2D gAlbedo;
+layout (binding = 6) uniform sampler2D gEmissive;
+layout (binding = 7) uniform sampler2D sunIrradiance;
+layout (binding = 8) uniform sampler2D denoisedIrradiance;
+layout (binding = 9) uniform sampler2D shadowMap;
+layout (binding = 10) uniform usampler3D voxelOccupancy;
+layout (binding = 11) uniform sampler3D voxelAlbedoEmit;
+layout (binding = 12) uniform sampler3D inIrc;
+
+layout (binding = 13, rgba16f) uniform writeonly image2D outSpecRaw;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+layout (binding = 16) uniform sampler2D blockAtlas;
+#endif
+
+const float SSR_STEPS[8] = float[](0.45, 0.72, 1.08, 1.54, 2.12, 2.82, 3.62, 4.50);
+const float SPEC_MAX_DIST = 160.0;
+
+vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
+    vec3 clamped = clamp(sampleWin, vec3(0.5), vec3(127.5));
+    vec3 ircUV = (clamped + vec3(originMod)) / 128.0;
+    vec4 ircVal = texture(inIrc, ircUV);
+    return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
+}
+
+vec3 evalSpecularMiss(vec3 originTlas, vec3 R, float skyLight, int dimMode) {
+    if (dimMode == 1) {
+        return vec3(0.055, 0.018, 0.012);
+    }
+    if (dimMode == 2) {
+        return vec3(0.030, 0.024, 0.050);
+    }
+    vec3 caveDark = vec3(0.005, 0.007, 0.011);
+    bool openToSky = (skyLight > 0.04);
+    float skyScale = clamp(skyLight * 1.15, 0.0, 1.0);
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if (!openToSky && R.y > 0.02 && (rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        if (!rtIsSolidOrOpaqueCutoutOccluded(
+                voxelOccupancy, originTlas, vec3(0.0, 1.0, 0.0),
+                0.02, 64.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz)) {
+            openToSky = true;
+            skyScale = 1.0;
+        }
+    }
+#endif
+    if (!openToSky) {
+        return caveDark;
+    }
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    vec3 sky = evalOverworldSkyColor(
+        R, sunDir, params.sunColorAndIntensity.rgb,
+        params.sunDirAndElev.w, params.sunColorAndIntensity.w);
+    return mix(caveDark, sky, skyScale);
+}
+
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+vec3 evalLightGridOneTapRt(vec3 winPos, vec3 hitNormal, vec3 camRelPos, uint rtFlags, inout uint rng) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    vec3 posGridLocal = winPos - params.voxelCamOffset.xyz + params.lightGridCamOffset.xyz;
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 toroidalCell = ivec3(
+        (params.lightGridOriginCell.x + relCell.x) & 63,
+        (params.lightGridOriginCell.y + relCell.y) & 31,
+        (params.lightGridOriginCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(cells[cellBase], 15u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+
+    uint slot = (count == 1u) ? 0u : min(uint(nextRand(rng) * float(count)), count - 1u);
+    uint lightIdx = cells[cellBase + 1u + slot];
+    if (int(lightIdx) >= totalLights) {
+        return vec3(0.0);
+    }
+
+    EmissiveLight l = lights[lightIdx];
+    vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+    vec3 toL = lPosCamRel - camRelPos;
+    float dist2 = dot(toL, toL);
+    float radius = l.posAndRadius.w;
+    if (dist2 > radius * radius) {
+        return vec3(0.0);
+    }
+    float dist = sqrt(max(dist2, 1e-4));
+    vec3 L = toL / dist;
+    float ndotl = max(dot(hitNormal, L), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3(0.0);
+    }
+    float dirW = evalDirectionalEmitterWeight(l.posAndRadius.xyz, -L);
+    if (dirW <= 0.001) {
+        return vec3(0.0);
+    }
+    float rRatio = dist / max(radius, 1.0);
+    float r4 = rRatio * rRatio * rRatio * rRatio;
+    float window = clamp(1.0 - r4, 0.0, 1.0);
+    window *= window;
+    float atten = window / (dist2 + 0.65) * dirW;
+    vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.65 * ndotl * atten);
+    if (max(contrib.r, max(contrib.g, contrib.b)) <= 0.002) {
+        return vec3(0.0);
+    }
+
+    vec3 lightPosWin = lPosCamRel + params.voxelCamOffset.xyz;
+    vec3 startWin = winPos + hitNormal * 0.08;
+    vec3 delta = lightPosWin - startWin;
+    float totalDist = length(delta);
+    vec3 vis = vec3(1.0);
+    if (totalDist > 0.35) {
+        vec3 rayDir = delta / totalDist;
+        float tMax = rtClipTMaxToTargetVoxel(startWin, rayDir, lightPosWin, totalDist - 0.05);
+        if (tMax > 0.002) {
+            vec3 originTlas = (startWin - params.voxelCamOffset.xyz) + params.tlasCamOffset.xyz;
+            vis = rtTraceVisibilityTuring(
+                voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, 0.002, tMax,
+                rtFlags & ~RT_FLAG_HAS_COLORED_GLASS,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+        }
+    }
+    return contrib * (float(count) * vis);
+}
+#endif
+
+void main() {
+    ivec2 hPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 renderSize = params.renderAndHalfSize.xy;
+    ivec2 halfSize = params.renderAndHalfSize.zw;
+    if (hPx.x >= halfSize.x || hPx.y >= halfSize.y) {
+        return;
+    }
+
+    int envFlags = params.lightGridOriginCell.w;
+    int dimMode = envFlags & 0xFF;
+    bool isUnderwater = ((envFlags >> 9) & 1) != 0;
+    if (isUnderwater) {
+        imageStore(outSpecRaw, hPx, vec4(0.0));
+        return;
+    }
+
+    float rainWetness = clamp(params.voxelCamOffset.w, 0.0, 1.0);
+    ivec2 basePx = hPx * 2;
+    ivec2 fullPx = min(basePx, renderSize - 1);
+    vec3 camRelPos = vec3(0.0);
+    vec3 N = vec3(0.0, 1.0, 0.0);
+    float skyLight = 0.0;
+    float roughness = 0.0;
+    vec3 F0 = vec3(0.0);
+    float metallic = 0.0;
+    float specWeight = 0.0;
+    float bestWeight = -1.0;
+    bool foundSpec = false;
+
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 candPx = min(basePx + ivec2(dx, dy), renderSize - 1);
+            float candDepth = texelFetch(gDepth, candPx, 0).r;
+            if (candDepth >= 0.999999) {
+                continue;
+            }
+            vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+            uint candMatId = unpackMatId(candNm.a);
+            if (candMatId == 0u) {
+                continue;
+            }
+            vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
+            float candSky = unpackSkyLight(candNm.a);
+            bool maybeSpec = (candMatId == SPEC_MAT_METAL)
+                    || (candMatId == SPEC_MAT_POLISHED)
+                    || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.75 && candSky > 0.72);
+            if (!maybeSpec) {
+                continue;
+            }
+            vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
+            vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
+            vec3 candAlbLin = pow(max(texelFetch(gAlbedo, candPx, 0).rgb, vec3(0.0)), vec3(2.2));
+            vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
+            float cR, cM, cW;
+            vec3 cF0;
+            if (evalSpecularMaterial(candMatId, candAlbLin, candN, candSky, rainWetness, candWorldXZ, dimMode, cR, cF0, cM, cW)) {
+                if (!foundSpec || cW > bestWeight) {
+                    foundSpec = true;
+                    bestWeight = cW;
+                    fullPx = candPx;
+                    camRelPos = candPos;
+                    N = candN;
+                    skyLight = candSky;
+                    roughness = cR;
+                    F0 = cF0;
+                    metallic = cM;
+                    specWeight = cW;
+                }
+            }
+        }
+    }
+
+    if (!foundSpec) {
+        imageStore(outSpecRaw, hPx, vec4(0.0));
+        return;
+    }
+
+    float camDist = length(camRelPos);
+    if (camDist < 1e-4) {
+        imageStore(outSpecRaw, hPx, vec4(0.0));
+        return;
+    }
+    vec3 V = -camRelPos / camDist;
+
+    int frameCounter = params.voxelOriginMod.w;
+    uint rng = hashUint(uint(hPx.x) * 4099u ^ uint(hPx.y) * 9157u ^ uint(frameCounter) * 16381u ^ 0x517cc1b7u);
+    float phaseF = float(frameCounter & 1023);
+    vec2 xi = vec2(
+        fract(ignHash(vec2(hPx)) + fract(phaseF * 0.7548776662)),
+        fract(nextRand(rng) + fract(phaseF * 0.5698402910))
+    );
+    vec3 R = sampleGgxReflection(N, V, roughness, xi);
+
+    float originBias = max(0.04, camDist * 0.002);
+    vec3 rayOrigin = camRelPos + N * originBias;
+
+    // 1. Hybrid 8-step SSR against gDepth
+    float minThick = max(0.03, camDist * 0.002);
+    for (int s = 0; s < 8; ++s) {
+        float t = SSR_STEPS[s];
+        vec3 sp = rayOrigin + R * t;
+        vec4 clip = params.currJitteredVP * vec4(sp, 1.0);
+        if (clip.w <= 0.001) {
+            break;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(lessThan(sUV, vec2(0.0))) || any(greaterThan(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            break;
+        }
+        ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+        if (sPx == fullPx) {
+            continue;
+        }
+        float sDepth = texelFetch(gDepth, sPx, 0).r;
+        if (sDepth >= 0.999999) {
+            continue;
+        }
+        if (ndc.z > sDepth) {
+            vec3 hitPos = reconstructCamRelPos(params.invCurrMVP, (vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
+            float thickness = length(sp) - length(hitPos);
+            float maxThick = 0.55 + t * 0.14;
+            if (thickness > minThick && thickness < maxThick) {
+                vec3 hitNRaw = texelFetch(gNormalMat, sPx, 0).rgb;
+                vec3 hitN = (length(hitNRaw) > 0.001) ? normalize(hitNRaw) : -R;
+                if (dot(hitN, R) < 0.25) {
+                    vec3 hitAlb = pow(max(texelFetch(gAlbedo, sPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                    vec3 hitRad = hitAlb * (texelFetch(sunIrradiance, sPx, 0).rgb + texelFetch(denoisedIrradiance, sPx, 0).rgb)
+                                + texelFetch(gEmissive, sPx, 0).rgb;
+                    imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(hitRad, 60000.0), clamp(t / SPEC_MAX_DIST, 0.02, 1.0)));
+                    return;
+                }
+            }
+        }
+    }
+
+    // 2. Hardware RT Core fallback on SSR miss
+    vec3 originTlas = rayOrigin + params.tlasCamOffset.xyz;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 rayTint = vec3(1.0);
+        RtHitInfo hit;
+        bool didHitRt = rtTraceDetailedOpaque(
+            originTlas, R, 0.005, SPEC_MAX_DIST,
+            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
+        if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+            float glassT;
+            if (rtTraceClosestOpaque(originTlas, R, 0.005, didHitRt ? hit.hitT : SPEC_MAX_DIST, RT_MASK_GLASS, glassT)) {
+                vec3 glassWin = rayOrigin + R * glassT + params.voxelCamOffset.xyz;
+                if (all(greaterThanEqual(glassWin, vec3(0.0))) && all(lessThan(glassWin, vec3(128.0)))) {
+                    ivec3 gTc = (ivec3(floor(glassWin)) + params.voxelOriginMod.xyz) & 127;
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, gTc, 0).rgb;
+                    rayTint *= mix(vec3(1.0), glassCol, 0.82);
+                }
+            }
+        }
+
+        if (!didHitRt) {
+            vec3 skyRad = evalSpecularMiss(originTlas, R, skyLight, dimMode) * rayTint;
+            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(skyRad, 60000.0), 1.0));
+            return;
+        }
+
+        vec3 hitCamRel = rayOrigin + R * hit.hitT;
+        vec3 hitTlas = originTlas + R * hit.hitT;
+        vec3 hitWin = hitCamRel + params.voxelCamOffset.xyz;
+        vec3 surfN = hit.normal;
+        float hitDist = length(hitCamRel);
+        bool insideVoxelWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
+        ivec3 originMod = params.voxelOriginMod.xyz;
+
+        vec3 radiance;
+        if (insideVoxelWin) {
+            vec3 sampleBlockWin = clamp(hitWin - surfN * 0.08, vec3(0.0), vec3(127.999));
+            ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
+            vec4 ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
+            if (ae.r + ae.g + ae.b + ae.a < 1e-4) {
+                vec3 fbAlb;
+                float fbEmit;
+                uint fbMat;
+                if (rtSampleDistantSurface(hit, blockAtlas, fbAlb, fbEmit, fbMat)) {
+                    ae = vec4(fbAlb, fbEmit);
+                }
+            }
+
+            vec3 directSun = vec3(0.0);
+            if (dimMode == 0 && params.sunColorAndIntensity.w > 0.001) {
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                float ndotl = (hit.layer == 1u)
+                    ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                    : max(dot(surfN, sunDir), 0.0);
+                if (ndotl > 0.0) {
+                    float vis = rtIsOccludedOpaque(
+                        hitTlas + surfN * 0.06, sunDir,
+                        0.005, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                    float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                }
+            }
+
+            vec3 blockLight = evalLightGridOneTapRt(hitWin + surfN * 0.05, surfN, hitCamRel, rtFlags, rng);
+            vec3 ircBounce = sampleIrcAirOnly(clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5)), originMod) * 0.95;
+            if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
+                vec3 sharcRad;
+                float sharcConf;
+                if (sharcQuery(hitTlas, surfN, hitDist, sharcRad, sharcConf)) {
+                    ircBounce = mix(ircBounce, sharcRad, clamp(sharcConf * 0.65, 0.0, 0.65));
+                }
+            }
+            vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+            radiance = (bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow) * rayTint;
+        } else {
+            vec3 albedoLin = vec3(0.28, 0.32, 0.36);
+            float emitNorm = 0.0;
+            uint hitMatId = 1u;
+            rtSampleDistantSurface(hit, blockAtlas, albedoLin, emitNorm, hitMatId);
+
+            vec3 directSun = vec3(0.0);
+            if (dimMode == 0 && params.sunColorAndIntensity.w > 0.001) {
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                float ndotl = (hit.layer == 1u)
+                    ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                    : max(dot(surfN, sunDir), 0.0);
+                if (ndotl > 0.0) {
+                    bool sunOcc = rtIsOccludedOpaque(
+                        hitTlas + surfN * 0.10, sunDir,
+                        0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
+                    float vis = sunOcc ? 0.0 : 1.0;
+                    float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                }
+            }
+
+            vec3 distAmb;
+            if (dimMode == 1) {
+                distAmb = vec3(0.055, 0.018, 0.012);
+            } else if (dimMode == 2) {
+                distAmb = vec3(0.030, 0.024, 0.050);
+            } else {
+                float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+                distAmb = mix(vec3(0.025, 0.038, 0.075), vec3(0.14, 0.20, 0.30), dayFactor)
+                        * (0.45 + 0.55 * max(surfN.y, 0.0));
+            }
+            if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
+                vec3 sharcRad;
+                float sharcConf;
+                if (sharcQuery(hitTlas, surfN, hitDist, sharcRad, sharcConf)) {
+                    distAmb = mix(distAmb, sharcRad, clamp(sharcConf * 0.75, 0.0, 0.75));
+                }
+            }
+            vec3 emitGlow = albedoLin * (emitNorm * 2.5);
+            radiance = (bounceReflectance(albedoLin) * (directSun + distAmb) + emitGlow) * rayTint;
+        }
+
+        imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(radiance, 60000.0), clamp(hit.hitT / SPEC_MAX_DIST, 0.02, 1.0)));
+        return;
+    }
+#endif
+
+    vec3 missRad = evalSpecularMiss(originTlas, R, skyLight, dimMode);
+    imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(missRad, 60000.0), 1.0));
+}

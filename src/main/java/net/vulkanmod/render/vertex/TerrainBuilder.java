@@ -3,14 +3,18 @@ package net.vulkanmod.render.vertex;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.AbstractCauldronBlock;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.AnvilBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.GlazedTerracottaBlock;
 import net.minecraft.world.level.block.SculkCatalystBlock;
 import net.minecraft.world.level.block.SculkSensorBlock;
 import net.minecraft.world.level.block.SculkShriekerBlock;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
@@ -339,10 +343,78 @@ public class TerrainBuilder {
                 || blockState.is(BlockTags.CLIMBABLE))) {
             materialId = HybridConfig.MAT_FOLIAGE;
         } else {
-            materialId = HybridConfig.MAT_SOLID;
+            String descId = block.getDescriptionId();
+            if (isMetalBlock(block, descId)) {
+                materialId = HybridConfig.MAT_SPECULAR;
+                lightEmission = HybridConfig.SPEC_SUBTYPE_METAL;
+            } else if (isPolishedBlock(block, descId)) {
+                materialId = HybridConfig.MAT_SPECULAR;
+                lightEmission = HybridConfig.SPEC_SUBTYPE_POLISHED;
+            } else {
+                materialId = HybridConfig.MAT_SOLID;
+            }
         }
 
         return ((lightEmission & 0xF) << 4) | (materialId & 0xF);
+    }
+
+    private static boolean isMetalBlock(Block block, String descId) {
+        if (descId.contains("oxidized_") || descId.contains("weathered_")) {
+            return false;
+        }
+        return block instanceof WeatheringCopper
+                || block instanceof AnvilBlock
+                || block instanceof AbstractCauldronBlock
+                || block == Blocks.IRON_BLOCK
+                || block == Blocks.GOLD_BLOCK
+                || block == Blocks.DIAMOND_BLOCK
+                || block == Blocks.EMERALD_BLOCK
+                || block == Blocks.NETHERITE_BLOCK
+                || block == Blocks.LAPIS_BLOCK
+                || block == Blocks.REDSTONE_BLOCK
+                || block == Blocks.AMETHYST_BLOCK
+                || block == Blocks.BUDDING_AMETHYST
+                || block == Blocks.RAW_IRON_BLOCK
+                || block == Blocks.RAW_GOLD_BLOCK
+                || block == Blocks.RAW_COPPER_BLOCK
+                || block == Blocks.IRON_BARS
+                || block == Blocks.IRON_CHAIN
+                || block == Blocks.IRON_DOOR
+                || block == Blocks.IRON_TRAPDOOR
+                || block == Blocks.HEAVY_WEIGHTED_PRESSURE_PLATE
+                || block == Blocks.LIGHT_WEIGHTED_PRESSURE_PLATE
+                || block == Blocks.HOPPER
+                || block == Blocks.BELL
+                || block == Blocks.LIGHTNING_ROD
+                || block == Blocks.ANCIENT_DEBRIS
+                || block == Blocks.GILDED_BLACKSTONE
+                || descId.contains("iron_ore")
+                || descId.contains("gold_ore")
+                || descId.contains("copper_ore")
+                || descId.contains("diamond_ore")
+                || descId.contains("emerald_ore")
+                || descId.contains("lapis_ore")
+                || descId.contains("copper");
+    }
+
+    private static boolean isPolishedBlock(Block block, String descId) {
+        return block instanceof GlazedTerracottaBlock
+                || block == Blocks.PACKED_ICE
+                || block == Blocks.BLUE_ICE
+                || block == Blocks.OBSIDIAN
+                || block == Blocks.QUARTZ_BLOCK
+                || block == Blocks.SMOOTH_QUARTZ
+                || block == Blocks.QUARTZ_PILLAR
+                || block == Blocks.QUARTZ_BRICKS
+                || block == Blocks.CHISELED_QUARTZ_BLOCK
+                || block == Blocks.PRISMARINE_BRICKS
+                || block == Blocks.DARK_PRISMARINE
+                || block == Blocks.SMOOTH_STONE
+                || block == Blocks.SMOOTH_BASALT
+                || block == Blocks.CALCITE
+                || descId.contains("polished_")
+                || descId.contains("purpur_")
+                || descId.contains("end_stone_bricks");
     }
 
     public static int classifyFluidAttributes(FluidState fluidState) {

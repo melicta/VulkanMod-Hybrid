@@ -37,6 +37,7 @@ public class GpuPassProfiler {
         IRC_UPDATE,
         DIFFUSE_GI,
         SVGF_DENOISE,
+        RT_SPECULAR,
         CLOUDS_FOG,
         BLOCK_FOG,
         TRANSLUCENT,

@@ -29,6 +29,11 @@ public final class RtAccelerationManager {
     private final boolean[] slotInUse = new boolean[SectionVertexMetaBuffer.MAX_SLOTS];
 
     private boolean active = false;
+    private boolean sharcRuntimeActive = false;
+    private boolean tlasAnchorInitialized = false;
+    private double tlasAnchorX = 0.0;
+    private double tlasAnchorY = 0.0;
+    private double tlasAnchorZ = 0.0;
     private ClientLevel lastLevel = null;
 
     public void init(int framesNum) {
@@ -76,11 +81,20 @@ public final class RtAccelerationManager {
         this.coloredGlassBuffer.clear();
         this.sectionVertexMetaBuffer.clearAll();
         this.tlasBuilder.resetAnchor();
+        this.tlasAnchorInitialized = false;
+        this.tlasAnchorX = 0.0;
+        this.tlasAnchorY = 0.0;
+        this.tlasAnchorZ = 0.0;
         resetMetaSlots();
     }
 
     public void cleanUp() {
         this.active = false;
+        this.sharcRuntimeActive = false;
+        this.tlasAnchorInitialized = false;
+        this.tlasAnchorX = 0.0;
+        this.tlasAnchorY = 0.0;
+        this.tlasAnchorZ = 0.0;
         this.lastLevel = null;
         this.tlasBuilder.cleanUp();
         this.blasPool.cleanUp();
@@ -245,6 +259,10 @@ public final class RtAccelerationManager {
             int proxyCount = shadowMap != null ? shadowMap.getProxyCount() : 0;
             long proxyPtr = shadowMap != null ? shadowMap.getProxyDataPtr() : 0L;
             this.tlasBuilder.build(cmd, frameIndex, this.blasPool, camX, camY, camZ, proxyCount, proxyPtr);
+            this.tlasAnchorX = Math.rint((camX - this.tlasBuilder.getCamOffsetX()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+            this.tlasAnchorY = Math.rint((camY - this.tlasBuilder.getCamOffsetY()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+            this.tlasAnchorZ = Math.rint((camZ - this.tlasBuilder.getCamOffsetZ()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+            this.tlasAnchorInitialized = true;
         } finally {
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.RT_AS_BUILD);
         }
@@ -274,6 +292,26 @@ public final class RtAccelerationManager {
         return this.tlasBuilder.getCamOffsetZ();
     }
 
+    public double getTlasAnchorX() {
+        return this.tlasAnchorX;
+    }
+
+    public double getTlasAnchorY() {
+        return this.tlasAnchorY;
+    }
+
+    public double getTlasAnchorZ() {
+        return this.tlasAnchorZ;
+    }
+
+    public boolean isTlasAnchorInitialized() {
+        return this.tlasAnchorInitialized;
+    }
+
+    public void setSharcRuntimeActive(boolean active) {
+        this.sharcRuntimeActive = active;
+    }
+
     public int getRtFlags() {
         if (!isActive()) {
             return 0;
@@ -290,6 +328,9 @@ public final class RtAccelerationManager {
         }
         if (HybridConfig.isRtFullSun()) {
             flags |= RtBufferUtil.RT_FLAG_FULL_SUN;
+        }
+        if (this.active && this.sharcRuntimeActive) {
+            flags |= RtBufferUtil.RT_FLAG_SHARC_ACTIVE;
         }
         return flags;
     }

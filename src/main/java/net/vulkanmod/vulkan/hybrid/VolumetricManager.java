@@ -16,7 +16,9 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkImageSubresourceRange;
 
 import java.util.Map;
 
@@ -60,6 +62,8 @@ public class VolumetricManager {
     private VulkanImage hdrColor;
     private VulkanImage cloudNoise3D;
     private VulkanImage dummyDepthR32f;
+    private VulkanImage dummySpecular;
+    private boolean dummySpecularCleared = false;
     private boolean cloudNoiseReady = false;
 
     private PerFrameParamBuffer paramsBuffers;
@@ -113,6 +117,7 @@ public class VolumetricManager {
     private ImageDescriptor mFroxelAccumDesc;
     private ImageDescriptor mBlockFogDesc;
     private ImageDescriptor mVoxelOccDesc;
+    private ImageDescriptor mSpecularDesc;
     private ImageDescriptor mOutHdrDesc;
 
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
@@ -238,6 +243,7 @@ public class VolumetricManager {
         this.mFroxelAccumDesc = new ImageDescriptor(9, "sampler3D", "froxelAccum", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mBlockFogDesc = new ImageDescriptor(11, "sampler2D", "blockFogHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mVoxelOccDesc = new ImageDescriptor(12, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mSpecularDesc = new ImageDescriptor(13, "sampler2D", "specularHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -254,6 +260,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mFroxelAccumDesc)
                 .addImageDescriptor(this.mBlockFogDesc)
                 .addImageDescriptor(this.mVoxelOccDesc)
+                .addImageDescriptor(this.mSpecularDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -532,7 +539,8 @@ public class VolumetricManager {
             DirectLightManager directLight,
             SvgfDenoiserManager svgf,
             VoxelWorldManager voxelWorld,
-            VulkanImage depthR32f
+            VulkanImage depthR32f,
+            VulkanImage specularHalf
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null || voxelWorld == null) {
@@ -541,6 +549,7 @@ public class VolumetricManager {
 
         VulkanImage outCloud = this.cloudHistory[this.ping];
         VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
+        VulkanImage specTex = (specularHalf != null) ? specularHalf : getOrCreateDummySpecular(cmd);
         // Never bind hdrColor as both sampled blockFogHalf and storage outHdrColor.
         VulkanImage blockFogHalf = (this.blockFog != null && this.blockFog.getHalfFog() != null)
                 ? this.blockFog.getHalfFog()
@@ -566,6 +575,7 @@ public class VolumetricManager {
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
             this.mBlockFogDesc.setImage(blockFogHalf);
             this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+            this.mSpecularDesc.setImage(specTex);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -671,8 +681,9 @@ public class VolumetricManager {
                         (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY,
                         (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ,
                         0.0f)
-                // offset 400: blockFogFrac (camera position inside its 0.5-block cell, [0,1) per axis)
-                .putVec4(this.camFracCellX, this.camFracCellY, this.camFracCellZ, 0.0f)
+                // offset 400: blockFogFrac (camera position inside its 0.5-block cell; w = rainWetness)
+                .putVec4(this.camFracCellX, this.camFracCellY, this.camFracCellZ,
+                        this.frameContext != null ? this.frameContext.rainWetness : 0.0f)
                 // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks, w = eyeSkyLight)
                 .putVec4(
                         HybridConfig.BLOCK_FOG_CALIBRATION,
@@ -714,6 +725,40 @@ public class VolumetricManager {
         return this.dummyDepthR32f;
     }
 
+    private VulkanImage getOrCreateDummySpecular(VkCommandBuffer cmd) {
+        if (this.dummySpecular == null) {
+            this.dummySpecular = VulkanImage.builder(1, 1)
+                    .setName("Hybrid DummySpecular")
+                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .setLinearFiltering(false)
+                    .setClamp(true)
+                    .createVulkanImage();
+            this.dummySpecularCleared = false;
+        }
+        if (!this.dummySpecularCleared && cmd != null) {
+            try (MemoryStack stack = stackPush()) {
+                this.dummySpecular.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkClearColorValue clear = VkClearColorValue.calloc(stack);
+                clear.float32(0, 0.0f);
+                clear.float32(1, 0.0f);
+                clear.float32(2, 0.0f);
+                clear.float32(3, 0.0f);
+                VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
+                range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                        .baseMipLevel(0)
+                        .levelCount(1)
+                        .baseArrayLayer(0)
+                        .layerCount(1);
+                vkCmdClearColorImage(cmd, this.dummySpecular.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
+                this.singleImageBatch[0] = this.dummySpecular;
+                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.singleImageBatch);
+            }
+            this.dummySpecularCleared = true;
+        }
+        return this.dummySpecular;
+    }
+
     private void freeScreenTargets() {
         for (int i = 0; i < 2; i++) {
             this.cloudHistory[i] = HybridResourceUtil.freeImage(this.cloudHistory[i]);
@@ -749,6 +794,8 @@ public class VolumetricManager {
             this.cloudNoiseReady = false;
         }
         this.dummyDepthR32f = HybridResourceUtil.freeImage(this.dummyDepthR32f);
+        this.dummySpecular = HybridResourceUtil.freeImage(this.dummySpecular);
+        this.dummySpecularCleared = false;
     }
 
     public VulkanImage getHdrColor() {

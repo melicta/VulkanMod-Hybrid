@@ -47,6 +47,8 @@ public class Config {
     public boolean hybridRtPositionFetch = true;
     public String hybridRtOmm = "auto";
     public boolean hybridRtAsyncBuild = false;
+    public boolean hybridRtSpecular = true;
+    public boolean hybridRtSharc = true;
 
     public void write() {
         Path parent = CONFIG_PATH.getParent();

@@ -103,7 +103,7 @@ public final class HybridBenchmarkHelper {
             return;
         }
 
-        if (HybridConfig.BENCH_LOG_FRAMES || !HybridConfig.BENCH_SCENE.isBlank()) {
+        if (!HybridConfig.BENCH_SCENE.isBlank() || HybridConfig.AUTO_QUIT) {
             if (!optionsSaved) {
                 savedPauseOnLostFocus = mc.options.pauseOnLostFocus;
                 savedVsync = mc.options.enableVsync().get();

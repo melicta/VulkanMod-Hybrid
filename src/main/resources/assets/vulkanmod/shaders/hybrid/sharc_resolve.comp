@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#define SHARC_KEYS_BINDING 1
+#define SHARC_ACCUM_BINDING 2
+#define SHARC_RESOLVED_BINDING 3
+#define SHARC_RESOLVE_WRITE 1
+
+#include "hybrid/sharc_common.glsl"
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+
+layout (binding = 0, std430) readonly buffer SharcParams {
+    HYBRID_SHARC_PARAMS_FIELDS
+} params;
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= SHARC_CAPACITY) {
+        return;
+    }
+    uvec2 k = sharcKeys[idx];
+    if (k.x == 0u) {
+        return;
+    }
+    if (k.y == 0u) {
+        sharcKeys[idx] = uvec2(0u);
+        sharcAccum[idx] = uvec4(0u);
+        sharcResolved[idx] = vec4(0.0);
+        return;
+    }
+
+    uvec4 acc = sharcAccum[idx];
+    sharcAccum[idx] = uvec4(0u);
+    uint sampleCount = acc.w;
+    vec4 prev = sharcResolved[idx];
+
+    if (sampleCount > 0u) {
+        vec3 newRad = sanitizeRgb(vec3(acc.xyz) / (float(sampleCount) * SHARC_FIXED_SCALE), 60000.0);
+        float prevConf = max(prev.a, 0.0);
+        float alpha = (prevConf <= 0.001) ? 1.0 : max(0.14, 1.0 / (prevConf + 1.0));
+        vec3 merged = sanitizeRgb(mix(prev.rgb, newRad, alpha), 60000.0);
+        sharcResolved[idx] = vec4(merged, min(prevConf + 1.0, 64.0));
+    } else {
+        float nextConf = prev.a * 0.96 - 0.08;
+        if (nextConf <= 0.0) {
+            sharcKeys[idx] = uvec2(0u);
+            sharcResolved[idx] = vec4(0.0);
+        } else {
+            sharcResolved[idx] = vec4(prev.rgb, nextConf);
+        }
+    }
+}

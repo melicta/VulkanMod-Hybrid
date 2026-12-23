@@ -261,6 +261,14 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.rtAsyncBuild",
 		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridRtAsyncBuild
 	);
+	public static volatile boolean RT_SPECULAR_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.rtSpecular",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtSpecular
+	);
+	public static volatile boolean RT_SHARC_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.rtSharc",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtSharc
+	);
 
 	public static final int MAT_SOLID = 1;
 	public static final int MAT_LEAVES = 2;
@@ -276,6 +284,11 @@ public final class HybridConfig {
 	public static final int MAT_EMISSIVE_WARM_FOLIAGE = 12;
 	public static final int MAT_EMISSIVE_CYAN = 13;
 	public static final int MAT_EMISSIVE_PURPLE = 14;
+	public static final int MAT_SPECULAR = 15;
+	public static final int SPEC_SUBTYPE_POLISHED = 1;
+	public static final int SPEC_SUBTYPE_METAL = 2;
+	public static final int MAT_GBUF_POLISHED = 11;
+	public static final int MAT_GBUF_METAL = 15;
 
 	// Step 3: 128^3 toroidal voxel volume (+-64 blocks) and 64x32x64 2m-cell LightGrid
 	public static final int VOXEL_SECTION_SIZE = 16;
@@ -415,6 +428,14 @@ public final class HybridConfig {
 		return ENABLED && DeviceManager.rayQuerySupported && RT_MODE != RtMode.OFF;
 	}
 
+	public static boolean isRtSpecularActive() {
+		return isRtActive() && RT_SPECULAR_ENABLED;
+	}
+
+	public static boolean isRtSharcActive() {
+		return isRtActive() && RT_SHARC_ENABLED;
+	}
+
 	public static boolean isRtFullSun() {
 		return isRtActive() && RT_MODE == RtMode.FULL;
 	}
@@ -457,10 +478,32 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setRtSpecularEnabled(boolean enabled) {
+		RT_SPECULAR_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtSpecular = enabled;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtReinit();
+		}
+	}
+
+	public static void setRtSharcEnabled(boolean enabled) {
+		RT_SHARC_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtSharc = enabled;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtReinit();
+		}
+	}
+
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -480,7 +523,9 @@ public final class HybridConfig {
 				RT_RADIUS_CHUNKS,
 				RT_POSITION_FETCH,
 				RT_OMM_MODE.name(),
-				RT_ASYNC_BUILD
+				RT_ASYNC_BUILD,
+				RT_SPECULAR_ENABLED,
+				RT_SHARC_ENABLED
 			);
 		}
 	}
