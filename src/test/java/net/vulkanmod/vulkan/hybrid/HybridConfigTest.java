@@ -394,6 +394,27 @@ class HybridConfigTest {
     }
 
     @Test
+    void specularPassActiveEvenWhenRtModeOff() {
+        boolean prevEnabled = HybridConfig.ENABLED;
+        boolean prevRayQuery = DeviceManager.rayQuerySupported;
+        HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
+        boolean prevSpec = HybridConfig.RT_SPECULAR_ENABLED;
+        try {
+            HybridConfig.ENABLED = true;
+            DeviceManager.rayQuerySupported = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
+            HybridConfig.RT_SPECULAR_ENABLED = true;
+            assertTrue(HybridConfig.isSpecularPassActive());
+            assertFalse(HybridConfig.isRtSpecularActive());
+        } finally {
+            HybridConfig.ENABLED = prevEnabled;
+            DeviceManager.rayQuerySupported = prevRayQuery;
+            HybridConfig.RT_MODE = prevMode;
+            HybridConfig.RT_SPECULAR_ENABLED = prevSpec;
+        }
+    }
+
+    @Test
     void rtShadowSkipHelpersTrackModeAndAvailability() {
         boolean prevEnabled = HybridConfig.ENABLED;
         boolean prevRayQuery = DeviceManager.rayQuerySupported;

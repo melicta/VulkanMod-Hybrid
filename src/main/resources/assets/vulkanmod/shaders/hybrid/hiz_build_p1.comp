@@ -1,0 +1,104 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer SpecularParams {
+    HYBRID_SPECULAR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2, r32f) uniform writeonly image2D outMip0;
+layout (binding = 3, r32f) uniform writeonly image2D outMip1;
+layout (binding = 4, r32f) uniform writeonly image2D outMip2;
+layout (binding = 5, r32f) uniform writeonly image2D outMip3;
+
+shared float sD0[8][8];
+shared float sD1[4][4];
+shared float sD2[2][2];
+
+float sanitizeDepth(float d) {
+    return (isnan(d) || isinf(d)) ? 1.0 : clamp(d, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 mip0 = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    ivec2 renderSize = params.renderAndHalfSize.xy;
+    ivec2 halfSize = params.renderAndHalfSize.zw;
+    ivec2 hizSize = params.hizSizeAndFlags.xy;
+
+    float d0 = 1.0;
+    if (mip0.x < halfSize.x && mip0.y < halfSize.y) {
+        ivec2 base = mip0 * 2;
+        ivec2 maxPx = max(renderSize - 1, ivec2(0));
+        float a = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 0), ivec2(0), maxPx), 0).r);
+        float b = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 0), ivec2(0), maxPx), 0).r);
+        float c = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 1), ivec2(0), maxPx), 0).r);
+        float d = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 1), ivec2(0), maxPx), 0).r);
+        d0 = min(min(a, b), min(c, d));
+
+        bool extraX = (mip0.x == halfSize.x - 1) && ((renderSize.x & 1) != 0);
+        bool extraY = (mip0.y == halfSize.y - 1) && ((renderSize.y & 1) != 0);
+        if (extraX) {
+            float ex0 = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(2, 0), ivec2(0), maxPx), 0).r);
+            float ex1 = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(2, 1), ivec2(0), maxPx), 0).r);
+            d0 = min(d0, min(ex0, ex1));
+        }
+        if (extraY) {
+            float ey0 = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 2), ivec2(0), maxPx), 0).r);
+            float ey1 = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 2), ivec2(0), maxPx), 0).r);
+            d0 = min(d0, min(ey0, ey1));
+        }
+        if (extraX && extraY) {
+            float exy = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(2, 2), ivec2(0), maxPx), 0).r);
+            d0 = min(d0, exy);
+        }
+    }
+
+    if (mip0.x < hizSize.x && mip0.y < hizSize.y) {
+        imageStore(outMip0, mip0, vec4(d0));
+    }
+    sD0[lid.y][lid.x] = d0;
+    barrier();
+
+    if (lid.x < 4 && lid.y < 4) {
+        ivec2 src = lid * 2;
+        float d1 = min(min(sD0[src.y][src.x], sD0[src.y][src.x + 1]),
+                       min(sD0[src.y + 1][src.x], sD0[src.y + 1][src.x + 1]));
+        d1 = sanitizeDepth(d1);
+        ivec2 dst1 = wg * 4 + lid;
+        ivec2 m1Size = max(hizSize >> 1, ivec2(1));
+        if (dst1.x < m1Size.x && dst1.y < m1Size.y) {
+            imageStore(outMip1, dst1, vec4(d1));
+        }
+        sD1[lid.y][lid.x] = d1;
+    }
+    barrier();
+
+    if (lid.x < 2 && lid.y < 2) {
+        ivec2 src = lid * 2;
+        float d2 = min(min(sD1[src.y][src.x], sD1[src.y][src.x + 1]),
+                       min(sD1[src.y + 1][src.x], sD1[src.y + 1][src.x + 1]));
+        d2 = sanitizeDepth(d2);
+        ivec2 dst2 = wg * 2 + lid;
+        ivec2 m2Size = max(hizSize >> 2, ivec2(1));
+        if (dst2.x < m2Size.x && dst2.y < m2Size.y) {
+            imageStore(outMip2, dst2, vec4(d2));
+        }
+        sD2[lid.y][lid.x] = d2;
+    }
+    barrier();
+
+    if (lid.x == 0 && lid.y == 0) {
+        float d3 = min(min(sD2[0][0], sD2[0][1]), min(sD2[1][0], sD2[1][1]));
+        d3 = sanitizeDepth(d3);
+        ivec2 m3Size = max(hizSize >> 3, ivec2(1));
+        if (wg.x < m3Size.x && wg.y < m3Size.y) {
+            imageStore(outMip3, wg, vec4(d3));
+        }
+    }
+}

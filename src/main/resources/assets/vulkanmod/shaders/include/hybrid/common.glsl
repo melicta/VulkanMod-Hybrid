@@ -47,6 +47,14 @@ vec3 reconstructCamRelPos(mat4 invCurrMVP, vec2 uv, float depth) {
     return (abs(worldH.w) > 1e-6) ? (worldH.xyz / worldH.w) : vec3(0.0);
 }
 
+// Extracts the exact view-bobbed camera eye position in camRel space from invCurrMVP.
+// Since P * (0,0,0,1)^T = (0,0,P[3][2],0)^T for any perspective matrix P,
+// invCurrMVP * (0,0,1,0)^T = invCurrMVP[2] is proportional to (eyeCamRel, 1).
+vec3 extractEyeCamRel(mat4 invCurrMVP) {
+    vec4 eyeH = invCurrMVP[2];
+    return (abs(eyeH.w) > 1e-6) ? (eyeH.xyz / eyeH.w) : vec3(0.0);
+}
+
 // Reconstructs a normalized world-space sky ray safely under an infinite far plane.
 // Uses z=0.0 and z=0.5 (never z=1.0, where w == 0 produces NaN).
 vec3 reconstructSkyRay(mat4 invCurrMVP, vec2 uv) {

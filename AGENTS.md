@@ -76,7 +76,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 - `VolumetricManager.PARAMS_BYTES = 544`
 - `SvgfDenoiserManager.PARAMS_BYTES = 128`
 - `PostProcessManager.PARAMS_BYTES = 48` / `UpscalerManager.PARAMS_BYTES = 48` (`HYBRID_UPSCALER_PARAMS_FIELDS`)
-- `RtSpecularManager.PARAMS_BYTES = 288` (`HYBRID_SPECULAR_PARAMS_FIELDS`)
+- `RtSpecularManager.PARAMS_BYTES = 384` (`HYBRID_SPECULAR_PARAMS_FIELDS`)
 - `SharcRadianceCache.PARAMS_BYTES = 256` (`HYBRID_SHARC_PARAMS_FIELDS`)
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
@@ -150,7 +150,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 40 hybrid GLSL shaders (+ 12 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 43 hybrid GLSL shaders (+ 12 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -220,4 +220,4 @@ done
 
 6. **Per-Frame Allocation, Performance & Verification Discipline**
    - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
-   - Before every `git commit --no-gpg-sign`: validate all 40 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
+   - Before every `git commit --no-gpg-sign`: validate all 43 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.

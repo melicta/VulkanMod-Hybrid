@@ -115,11 +115,16 @@ vec4 sampleCloudSafe(vec2 uv) {
     return (wSum > 1e-4) ? (accum / wSum) : vec4(0.0, 0.0, 0.0, 1.0);
 }
 
-// Depth/normal-aware 2x2 upsample of half-res denoised specular reflections.
-vec4 sampleSpecularUpsampled(ivec2 px, float centerDepth, vec3 centerN) {
+// Depth/normal/material-aware 2x2 upsample of half-res denoised specular reflections.
+vec4 sampleSpecularUpsampledAt(
+    vec2 uv,
+    float centerDepth,
+    vec3 centerN,
+    uint centerMatId,
+    bool centerIsPuddle,
+    out float outWSum
+) {
     vec2 giSize = vec2(params.renderAndGiSize.zw);
-    vec2 renderSizeF = vec2(params.renderAndGiSize.xy);
-    vec2 uv = (vec2(px) + 0.5) / renderSizeF;
     vec2 hp = uv * giSize - 0.5;
     ivec2 base = ivec2(floor(hp));
     vec2 f = hp - vec2(base);
@@ -133,26 +138,73 @@ vec4 sampleSpecularUpsampled(ivec2 px, float centerDepth, vec3 centerN) {
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), halfMax);
             vec4 s = texelFetch(specularHalf, tap, 0);
-            ivec2 tapFull = clamp(tap * 2, ivec2(0), renderMax);
-            float sDepth = texelFetch(gDepth, tapFull, 0).r;
-            vec3 sN = texelFetch(gNormalMat, tapFull, 0).rgb;
+            if (s.a <= 1e-4 && dot(s.rgb, vec3(1.0)) <= 1e-6) {
+                continue;
+            }
+
+            ivec2 bestFull = clamp(tap * 2, ivec2(0), renderMax);
+            float bestDepth = texelFetch(gDepth, bestFull, 0).r;
+            vec4 bestNm = texelFetch(gNormalMat, bestFull, 0);
+            bool bestMatMatch = (unpackMatId(bestNm.a) == centerMatId);
+            float bestDepthDiff = abs(bestDepth - centerDepth);
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    if (sx == 0 && sy == 0) continue;
+                    ivec2 candPx = clamp(tap * 2 + ivec2(sx, sy), ivec2(0), renderMax);
+                    float candDepth = texelFetch(gDepth, candPx, 0).r;
+                    vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                    bool candMatMatch = (unpackMatId(candNm.a) == centerMatId);
+                    float candDepthDiff = abs(candDepth - centerDepth);
+                    if ((candMatMatch && !bestMatMatch)
+                            || (candMatMatch == bestMatMatch && candDepthDiff < bestDepthDiff)) {
+                        bestFull = candPx;
+                        bestDepth = candDepth;
+                        bestNm = candNm;
+                        bestMatMatch = candMatMatch;
+                        bestDepthDiff = candDepthDiff;
+                    }
+                }
+            }
+
+            vec3 sN = bestNm.rgb;
             float sNLen = length(sN);
             sN = (sNLen > 0.001) ? (sN / sNLen) : centerN;
 
             float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-            float relDepth = abs(sDepth - centerDepth) / depthScale;
+            float relDepth = bestDepthDiff / depthScale;
             float wDepth = exp(-relDepth * 6.0);
+            if (!bestMatMatch) {
+                wDepth *= (centerIsPuddle ? 0.15 : 0.35);
+            }
             float nd = max(dot(centerN, sN), 0.0);
             float wNorm = nd * nd * nd * nd;
             float w = bilinear * wDepth * max(wNorm, 0.02);
-            if (dot(s.rgb, vec3(1.0)) <= 1e-6 && s.a <= 1e-4) {
-                w *= 0.05;
-            }
             accum += s * w;
             wSum += w;
         }
     }
+    outWSum = wSum;
     return (wSum > 1e-5) ? (accum / wSum) : vec4(0.0);
+}
+
+vec4 sampleSpecularUpsampled(
+    ivec2 px,
+    vec2 uvOffsetPx,
+    float centerDepth,
+    vec3 centerN,
+    uint centerMatId,
+    bool centerIsPuddle
+) {
+    vec2 renderSizeF = vec2(params.renderAndGiSize.xy);
+    vec2 samplePx = clamp(vec2(px) + uvOffsetPx, vec2(0.0), renderSizeF - 1.0);
+    vec2 uv = (samplePx + 0.5) / renderSizeF;
+    float wSum;
+    vec4 res = sampleSpecularUpsampledAt(uv, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+    if (wSum <= 1e-5 && dot(uvOffsetPx, uvOffsetPx) > 1e-4) {
+        vec2 baseUV = (vec2(px) + 0.5) / renderSizeF;
+        res = sampleSpecularUpsampledAt(baseUV, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+    }
+    return res;
 }
 
 vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
@@ -262,10 +314,12 @@ void main() {
         vec3 emissive = vec3(0.0);
         vec3 diffuseHdr = vec3(0.0);
         vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
-        worldDist = length(camRelPos);
+        vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
+        vec3 toSurf = camRelPos - eyeCamRel;
+        worldDist = length(toSurf);
         waterDist = worldDist;
         cylDist = max(length(camRelPos.xz), abs(camRelPos.y));
-        rayDir = camRelPos / max(worldDist, 1e-4);
+        rayDir = toSurf / max(worldDist, 1e-4);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
 
         if (matId == 0u) {
@@ -286,37 +340,117 @@ void main() {
                 float rainWetness = clamp(params.blockFogFrac.w, 0.0, 1.0);
                 vec2 wPosXZ = params.camWorldPosAndTime.xz + camRelPos.xz;
                 float skyLight = unpackSkyLight(nm.a);
-                float dampFilm = 0.0;
-                float puddle = 0.0;
-                if (dimMode == 0 && rainWetness > 0.02) {
-                    evalRainWetness(matId, albedoLinear, N, skyLight, rainWetness, wPosXZ, dimMode, dampFilm, puddle);
-                    if (matId == 1u && (dampFilm > 0.001 || puddle > 0.001)) {
-                        float wetDark = mix(1.0, 0.76, dampFilm) * mix(1.0, 0.72, puddle);
-                        float luma = dot(diffuseHdr, vec3(0.2126, 0.7152, 0.0722));
-                        diffuseHdr = max(mix(vec3(luma), diffuseHdr, 1.0 + 0.16 * dampFilm), vec3(0.0)) * wetDark;
-                    } else if (matId == SPEC_MAT_POLISHED && (dampFilm > 0.001 || puddle > 0.001)) {
-                        float wetDark = mix(1.0, 0.90, dampFilm) * mix(1.0, 0.84, puddle);
-                        diffuseHdr *= wetDark;
+                float voxelPoolBias = 0.0;
+                float voxelRoofBlock = 0.0;
+                if (dimMode == 0 && rainWetness > 0.02 && N.y > 0.92 && skyLight > 0.58) {
+                    evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, voxelPoolBias, voxelRoofBlock);
+                }
+                WetSurfaceState ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, rainWetness, wPosXZ, dimMode, voxelPoolBias, voxelRoofBlock);
+
+                vec2 rippleGrad = vec2(0.0);
+                if (ws.puddle > 0.02) {
+                    rippleGrad = evalRainRippleGrad(wPosXZ, params.camWorldPosAndTime.w, rainWetness, ws.puddle, worldDist);
+                }
+
+                // Zone 4 shallow-water fake refraction parallax
+                if (matId == 1u && ws.puddle > 0.08 && worldDist < 28.0) {
+                    vec2 refrOffPx = -rippleGrad * (ws.puddleDepth * 16.0 + 3.0) * (1.0 - smoothstep(14.0, 28.0, worldDist));
+                    ivec2 refrPx = clamp(px + ivec2(round(refrOffPx)), ivec2(0), renderSize - 1);
+                    float refrDepth = texelFetch(gDepth, refrPx, 0).r;
+                    if (refrDepth < 0.999999 && abs(refrDepth - depth) < max(1.0 - depth, 1e-4) * 0.05) {
+                        vec4 refrNm = texelFetch(gNormalMat, refrPx, 0);
+                        vec3 refrN = length(refrNm.rgb) > 0.001 ? normalize(refrNm.rgb) : vec3(0.0);
+                        if (refrN.y > 0.90) {
+                            vec3 refrAlbLin = pow(max(texelFetch(gAlbedo, refrPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                            albedoLinear = mix(albedoLinear, refrAlbLin, 0.70 * ws.puddle);
+                            diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
+                        }
                     }
                 }
+
+                // 4-Zone Wet Darkening + Saturation + Beer-Lambert tint
+                if (ws.dampFilm > 0.001 || ws.meniscus > 0.001 || ws.puddle > 0.001) {
+                    float porousDark = mix(1.0, 1.0 - 0.36 * ws.porosity, ws.dampFilm);
+                    float meniscusDark = mix(1.0, 0.66, ws.meniscus * ws.porosity);
+                    float puddleDark = mix(1.0, 0.58, ws.puddle * ws.porosity);
+                    vec3 depthTint = exp(-vec3(0.55, 0.30, 0.16) * (ws.puddleDepth * 0.85));
+                    float luma = dot(diffuseHdr, vec3(0.2126, 0.7152, 0.0722));
+                    diffuseHdr = max(mix(vec3(luma), diffuseHdr, 1.0 + 0.22 * ws.dampFilm * ws.porosity), vec3(0.0))
+                            * (porousDark * meniscusDark * puddleDark * depthTint);
+                }
+
+                // Zone 2 + Zone 3 analytical wet sun glint & skyLight-occluded meniscus sparkle
+                bool needWetN = (matId == 1u || matId == SPEC_MAT_POLISHED) && (ws.puddle > 0.02 || ws.meniscus > 0.04);
+                vec3 wetN = N;
+                if (ws.dampFilm > 0.02 || ws.meniscus > 0.02 || needWetN) {
+                    wetN = evalWetMicroBumpNormal(wPosXZ, vec3(0.5), N, ws.dampFilm, ws.puddle, worldDist);
+                    if (ws.meniscus > 0.04) {
+                        vec3 m = wetN + vec3(-ws.edgeGrad.x, 0.0, -ws.edgeGrad.y) * (0.075 * ws.meniscus);
+                        float mLen = length(m);
+                        wetN = (mLen > 1e-5 && !isnan(mLen) && !isinf(mLen)) ? (m / mLen) : wetN;
+                    }
+                    if (ws.puddle > 0.02) {
+                        vec3 rippleN = normalize(vec3(-rippleGrad.x, 1.0, -rippleGrad.y));
+                        vec3 blended = mix(wetN, rippleN, smoothstep(0.02, 0.25, ws.puddle));
+                        float bLen = length(blended);
+                        wetN = (bLen > 1e-5 && !isnan(bLen) && !isinf(bLen)) ? (blended / bLen) : rippleN;
+                    }
+                }
+                vec3 V = -rayDir;
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                float sunVis = smoothstep(0.005, 0.08, dot(sun, vec3(0.2126, 0.7152, 0.0722)));
+                if (ws.dampFilm > 0.02 || ws.meniscus > 0.02) {
+                    float dryFilmAtten = 1.0 - ws.puddle;
+                    if (sunVis > 0.001) {
+                        float glintRough = mix(0.42, 0.15, ws.meniscus);
+                        float glint = evalWetGgxSunGlint(wetN, V, sunDir, glintRough);
+                        diffuseHdr += sun * (glint * sunVis * max(ws.dampFilm, ws.meniscus) * dryFilmAtten);
+                    }
+                    float skyLightMask = smoothstep(0.80, 0.96, skyLight);
+                    float skySheenWeight = ws.meniscus * 0.07 * skyLightMask * dryFilmAtten;
+                    if (skySheenWeight > 0.001) {
+                        vec3 wetF = evalFresnelSchlick(clamp(dot(wetN, V), 0.0, 1.0), vec3(0.02));
+                        vec3 reflDir = reflect(rayDir, wetN);
+                        vec3 reflSkyDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
+                        vec3 skySheenColor = evalOverworldSkyColor(reflSkyDir, sunDir, params.sunColorAndIntensity.rgb, params.sunDirAndElev.w, 0.0);
+                        diffuseHdr += sanitizeRgb(skySheenColor, 16.0) * (wetF * skySheenWeight);
+                    }
+                }
+
+                // Zone 4 + Metals + Polished Reflections
+                bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
                 float specRoughness;
                 vec3 specF0;
                 float specMetallic;
                 float specWeight;
-                if (evalSpecularMaterial(matId, albedoLinear, N, skyLight, rainWetness, wPosXZ, dimMode,
-                        specRoughness, specF0, specMetallic, specWeight)) {
-                    // Energy conservation: attenuate only diffuse on conductors, keep emissive untouched.
-                    diffuseHdr *= (1.0 - specMetallic * 0.65);
-                    vec4 specSample = sampleSpecularUpsampled(px, depth, N);
-                    vec3 specN = N;
-                    if ((matId == 1u || matId == SPEC_MAT_POLISHED) && puddle > 0.02) {
-                        vec3 rippleN = evalRainRippleNormal(wPosXZ, params.camWorldPosAndTime.w, rainWetness, puddle, worldDist);
-                        specN = normalize(mix(N, rippleN, smoothstep(0.02, 0.42, puddle)));
-                    }
+                if (specPassEnabled && evalSpecularMaterialWet(matId, albedoLinear, ws, specRoughness, specF0, specMetallic, specWeight)) {
+                    vec2 specUvOffPx = rippleGrad * (ws.puddle * 22.0 * (1.0 - smoothstep(16.0, 40.0, worldDist)));
+                    vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
+                    vec3 specN = needWetN ? wetN : N;
                     vec3 F = evalFresnelSchlickRoughness(clamp(dot(specN, -rayDir), 0.0, 1.0), specF0, specRoughness);
-                    diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
+                    if (specMetallic > 0.01) {
+                        // Energy conservation: attenuate only diffuse on conductors, keep emissive untouched.
+                        diffuseHdr *= (1.0 - specMetallic * 0.65);
+                        diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
+                    } else if (ws.puddle > 0.02) {
+                        vec3 reflMix = clamp(F * specWeight, vec3(0.0), vec3(0.96));
+                        diffuseHdr = diffuseHdr * (vec3(1.0) - reflMix) + sanitizeRgb(specSample.rgb, 60000.0) * reflMix;
+                    } else {
+                        diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
+                    }
                     float maxF = max(F.r, max(F.g, F.b));
                     specReactive = max(specSample.a, 0.20) * clamp(maxF * 1.4, 0.0, 0.80) * specWeight;
+                }
+
+                // Subtle full-res puddle ripple-crest sparkle
+                if (ws.puddle > 0.02) {
+                    vec3 puddleSparkle = vec3(0.0);
+                    if (sunVis > 0.001) {
+                        float puddleGlint = evalWetGgxSunGlint(wetN, V, sunDir, 0.08);
+                        puddleSparkle += sun * (puddleGlint * sunVis * ws.puddle);
+                    }
+                    puddleSparkle += vec3(0.22, 0.28, 0.36) * (length(rippleGrad) * 0.10 * smoothstep(0.76, 0.95, skyLight) * ws.puddle);
+                    diffuseHdr += puddleSparkle;
                 }
             }
 

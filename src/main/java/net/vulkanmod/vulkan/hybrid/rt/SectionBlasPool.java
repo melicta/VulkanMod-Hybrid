@@ -666,7 +666,6 @@ public final class SectionBlasPool {
         if (HybridConfig.useRtPositionFetch()) {
             buildFlags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR;
         }
-        boolean useOmm = HybridConfig.useRtOmm();
         long scratchAlign = Math.max(1L, DeviceManager.rtCapabilities.minScratchOffsetAlignment());
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -788,7 +787,9 @@ public final class SectionBlasPool {
                     }
 
                     int layer = this.entryLayer[e];
-                    int geomFlags = (layer == LAYER_CUTOUT && useOmm) ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
+                    // Non-opaque only for cutout so rt_specular_half can alpha-test with gl_RayFlagsNoneEXT;
+                    // all opaque RT queries pass gl_RayFlagsOpaqueEXT to bypass any-hit in hardware.
+                    int geomFlags = (layer == LAYER_CUTOUT) ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
 
                     VkAccelerationStructureGeometryKHR geom = geomBuf.get(0);
                     MemoryUtil.memSet(geom.address(), 0, VkAccelerationStructureGeometryKHR.SIZEOF);

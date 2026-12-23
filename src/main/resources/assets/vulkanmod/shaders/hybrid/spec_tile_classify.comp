@@ -1,0 +1,118 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/specular_common.glsl"
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer SpecularParams {
+    HYBRID_SPECULAR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler2D gNormalMat;
+layout (binding = 3) uniform sampler2D gAlbedo;
+layout (binding = 4) uniform usampler3D voxelOccupancy;
+
+layout (binding = 5, std430) writeonly buffer SpecTileListBuf {
+    uint tiles[];
+} tileList;
+
+layout (binding = 6, std430) writeonly buffer SpecTileFlagsBuf {
+    uint flags[];
+} tileFlags;
+
+layout (binding = 7, std430) buffer SpecIndirectArgsBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint pad;
+} indirectArgs;
+
+shared uint sTileActive;
+
+void main() {
+    ivec2 tileCoord = ivec2(gl_WorkGroupID.xy);
+    int tileCountX = params.hizSizeAndFlags.w & 0xFFFF;
+    int tileCountY = int((uint(params.hizSizeAndFlags.w) >> 16u) & 0xFFFFu);
+    if (tileCoord.x >= tileCountX || tileCoord.y >= tileCountY) {
+        return;
+    }
+
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    if (lid.x == 0 && lid.y == 0) {
+        sTileActive = 0u;
+    }
+    barrier();
+
+    int envFlags = params.lightGridOriginCell.w;
+    int dimMode = envFlags & 0xFF;
+    bool isUnderwater = ((envFlags >> 9) & 1) != 0;
+    ivec2 renderSize = params.renderAndHalfSize.xy;
+    ivec2 halfSize = params.renderAndHalfSize.zw;
+    ivec2 hPx = tileCoord * 8 + lid;
+
+    if (!isUnderwater && hPx.x < halfSize.x && hPx.y < halfSize.y) {
+        float rainWetness = clamp(params.voxelCamOffset.w, 0.0, 1.0);
+        ivec2 basePx = hPx * 2;
+        bool hasSpec = false;
+        for (int dy = 0; dy < 2 && !hasSpec; ++dy) {
+            for (int dx = 0; dx < 2 && !hasSpec; ++dx) {
+                ivec2 candPx = min(basePx + ivec2(dx, dy), renderSize - 1);
+                float candDepth = texelFetch(gDepth, candPx, 0).r;
+                if (candDepth >= 0.999999) {
+                    continue;
+                }
+                vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                uint candMatId = unpackMatId(candNm.a);
+                if (candMatId == 0u) {
+                    continue;
+                }
+                vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
+                float candSky = unpackSkyLight(candNm.a);
+                bool maybeSpec = (candMatId == SPEC_MAT_METAL)
+                        || (candMatId == SPEC_MAT_POLISHED)
+                        || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.92 && candSky > 0.72);
+                if (!maybeSpec) {
+                    continue;
+                }
+                vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
+                vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
+                vec3 candAlbLin = pow(max(texelFetch(gAlbedo, candPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
+                float poolBias = 0.0;
+                float roofBlock = 0.0;
+                if (dimMode == 0 && rainWetness > 0.02 && candMatId != SPEC_MAT_METAL && candN.y > 0.92 && candSky > 0.72) {
+                    evalVoxelPuddleCues(
+                            voxelOccupancy, candPos, params.voxelCamOffset.xyz,
+                            params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
+                }
+                WetSurfaceState ws = evalWetSurfaceState(
+                        candMatId, candAlbLin, candN, candSky, rainWetness,
+                        candWorldXZ, dimMode, poolBias, roofBlock, false);
+                float cR, cM, cW;
+                vec3 cF0;
+                if (evalSpecularMaterialWet(candMatId, candAlbLin, ws, cR, cF0, cM, cW)) {
+                    hasSpec = true;
+                }
+            }
+        }
+        if (hasSpec) {
+            atomicOr(sTileActive, 1u);
+        }
+    }
+
+    barrier();
+
+    if (lid.x == 0 && lid.y == 0) {
+        int tileIdx = tileCoord.y * tileCountX + tileCoord.x;
+        uint flag = sTileActive;
+        tileFlags.flags[tileIdx] = flag;
+        if (flag != 0u) {
+            uint slot = atomicAdd(indirectArgs.groupCountX, 1u);
+            tileList.tiles[slot] = uint(tileCoord.x) | (uint(tileCoord.y) << 16u);
+        }
+    }
+}

@@ -128,6 +128,12 @@ public class ComputePipeline extends Pipeline {
         vkCmdDispatch(cmd, gx, gy, gz);
     }
 
+    public void dispatchIndirect(VkCommandBuffer cmd, int frameIndex, long indirectBufferId, long offset) {
+        bind(cmd, frameIndex);
+        pushConstants(cmd);
+        vkCmdDispatchIndirect(cmd, indirectBufferId, offset);
+    }
+
     @Override
     public void cleanUp() {
         if (this.computeShaderModule != VK_NULL_HANDLE) {

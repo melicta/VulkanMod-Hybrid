@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer SpecularParams {
+    HYBRID_SPECULAR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1, r32f) uniform readonly image2D inMip3;
+layout (binding = 2, r32f) uniform writeonly image2D outMip4;
+layout (binding = 3, r32f) uniform writeonly image2D outMip5;
+layout (binding = 4, r32f) uniform writeonly image2D outMip6;
+
+shared float sD3[8][8];
+shared float sD4[4][4];
+shared float sD5[2][2];
+
+float sanitizeDepth(float d) {
+    return (isnan(d) || isinf(d)) ? 1.0 : clamp(d, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 wg = ivec2(gl_WorkGroupID.xy);
+    ivec2 hizSize = params.hizSizeAndFlags.xy;
+    ivec2 m3Size = max(hizSize >> 3, ivec2(1));
+
+    float d3 = (p.x < m3Size.x && p.y < m3Size.y)
+            ? sanitizeDepth(imageLoad(inMip3, p).r)
+            : 1.0;
+    sD3[lid.y][lid.x] = d3;
+    barrier();
+
+    if (lid.x < 4 && lid.y < 4) {
+        ivec2 src = lid * 2;
+        float d4 = min(min(sD3[src.y][src.x], sD3[src.y][src.x + 1]),
+                       min(sD3[src.y + 1][src.x], sD3[src.y + 1][src.x + 1]));
+        d4 = sanitizeDepth(d4);
+        ivec2 dst4 = wg * 4 + lid;
+        ivec2 m4Size = max(hizSize >> 4, ivec2(1));
+        if (dst4.x < m4Size.x && dst4.y < m4Size.y) {
+            imageStore(outMip4, dst4, vec4(d4));
+        }
+        sD4[lid.y][lid.x] = d4;
+    }
+    barrier();
+
+    if (lid.x < 2 && lid.y < 2) {
+        ivec2 src = lid * 2;
+        float d5 = min(min(sD4[src.y][src.x], sD4[src.y][src.x + 1]),
+                       min(sD4[src.y + 1][src.x], sD4[src.y + 1][src.x + 1]));
+        d5 = sanitizeDepth(d5);
+        ivec2 dst5 = wg * 2 + lid;
+        ivec2 m5Size = max(hizSize >> 5, ivec2(1));
+        if (dst5.x < m5Size.x && dst5.y < m5Size.y) {
+            imageStore(outMip5, dst5, vec4(d5));
+        }
+        sD5[lid.y][lid.x] = d5;
+    }
+    barrier();
+
+    if (lid.x == 0 && lid.y == 0) {
+        float d6 = min(min(sD5[0][0], sD5[0][1]), min(sD5[1][0], sD5[1][1]));
+        d6 = sanitizeDepth(d6);
+        ivec2 m6Size = max(hizSize >> 6, ivec2(1));
+        if (wg.x < m6Size.x && wg.y < m6Size.y) {
+            imageStore(outMip6, wg, vec4(d6));
+        }
+    }
+}

@@ -100,11 +100,12 @@ public class HybridWorldRenderer {
     private int bakedCompositeDepthFormat = VK_FORMAT_UNDEFINED;
 
     private final VulkanImage[] windowAReadBatch = new VulkanImage[5];
-    private final VulkanImage[] windowAWriteBatch = new VulkanImage[4];
+    private final VulkanImage[] windowAWriteBatch = new VulkanImage[5];
     private final VulkanImage[] windowARwBatch = new VulkanImage[3];
     private final VulkanImage[] windowBReadBatch = new VulkanImage[4];
     private final VulkanImage[] windowBWriteBatch = new VulkanImage[7];
-    private final VulkanImage[] postWindowBReadBatch = new VulkanImage[9];
+    private final VulkanImage[] windowBRwBatch = new VulkanImage[1];
+    private final VulkanImage[] postWindowBReadBatch = new VulkanImage[10];
     private final VulkanImage[] postWindowBWriteBatch = new VulkanImage[1];
 
     private int displayWidth;
@@ -817,7 +818,7 @@ public class HybridWorldRenderer {
             this.smoothEyeSkyLight = Mth.lerp(alpha, this.smoothEyeSkyLight, targetEyeSky);
         }
 
-        if (!HybridConfig.RT_RAIN_PUDDLES_ENABLED || !HybridConfig.isRtSpecularActive()) {
+        if (!HybridConfig.RT_RAIN_PUDDLES_ENABLED || !HybridConfig.isSpecularPassActive()) {
             this.smoothRainWetness = 0.0f;
             this.hasSmoothRainWetness = false;
         } else {
@@ -912,6 +913,9 @@ public class HybridWorldRenderer {
                     cameraCut,
                     this.smoothEyeSkyLight
             );
+            if (this.rtSpecularManager != null) {
+                this.rtSpecularManager.ensureDummyZeroCleared(cmd);
+            }
 
             if (directReady && giReady && volReady) {
                 pipelineReady = true;
@@ -925,6 +929,28 @@ public class HybridWorldRenderer {
                 GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
                 Renderer.pushDebugSection("Hybrid_OverlapAB");
 
+                boolean specReady = this.rtSpecularManager != null && this.rtSpecularManager.prepareParams(
+                        cmd,
+                        currentFrame,
+                        this.shadowMap,
+                        this.voxelWorldManager,
+                        this.lightGridManager,
+                        this.rtAccelerationManager,
+                        this.frameContext,
+                        this.invCurrMVP,
+                        this.currJitteredVP,
+                        this.prevUnjitteredVP,
+                        this.cameraDelta,
+                        this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                        timeSec,
+                        jitterDeltaX,
+                        jitterDeltaY,
+                        cameraCut
+                );
+                if (specReady) {
+                    this.rtSpecularManager.recordPreWindowAFill(cmd);
+                }
+
                 try (MemoryStack stack = stackPush()) {
                     // 2. Window A: 1 batched pre-barrier, NO barriers between dispatches
                     this.windowAReadBatch[0] = this.directLightManager.getPrevDistHistoryActive();
@@ -937,6 +963,7 @@ public class HybridWorldRenderer {
                     this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
                     this.windowAWriteBatch[2] = this.volumetricManager.getOutFroxelActive();
                     this.windowAWriteBatch[3] = this.volumetricManager.getOutCloudActive();
+                    this.windowAWriteBatch[4] = specReady ? this.rtSpecularManager.getHizDepth() : null;
 
                     this.windowARwBatch[0] = this.giManager.getIrcReadImage();
                     this.windowARwBatch[1] = bfActive ? blockFog.getVolume() : null;
@@ -944,6 +971,9 @@ public class HybridWorldRenderer {
 
                     VulkanImage.batchTransitionCompute(stack, cmd,
                             this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, false);
+                    if (specReady) {
+                        this.rtSpecularManager.recordWindowAPreBarrier(stack, cmd);
+                    }
 
                     this.directLightManager.dispatchTemporal(
                             cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
@@ -961,6 +991,10 @@ public class HybridWorldRenderer {
                                 this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
                     }
                     this.volumetricManager.dispatchCloudHalfres(cmd, currentFrame, this.mrtGbuffer);
+                    if (specReady) {
+                        this.rtSpecularManager.dispatchWindowAPrep(
+                                cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager);
+                    }
 
                     // 3. Window B: 1 batched barrier between A and B.
                     // ircVolume stays in GENERAL so irc_update overlaps across BOTH Window A and B!
@@ -978,8 +1012,10 @@ public class HybridWorldRenderer {
                     this.windowBWriteBatch[5] = this.volumetricManager.getFroxelAccum();
                     this.windowBWriteBatch[6] = bfMarchActive ? blockFog.getHalfFog() : null;
 
+                    this.windowBRwBatch[0] = specReady ? this.rtSpecularManager.getHizDepth() : null;
+
                     VulkanImage.batchTransitionCompute(stack, cmd,
-                            this.windowBReadBatch, this.windowBWriteBatch, null, true);
+                            this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch, true);
                     if (sharcReady) {
                         this.sharcRadianceCache.recordUpdateToResolveBarrier(stack, cmd);
                     }
@@ -992,6 +1028,9 @@ public class HybridWorldRenderer {
                     }
                     if (sharcReady) {
                         this.sharcRadianceCache.dispatchResolve(cmd, currentFrame);
+                    }
+                    if (specReady) {
+                        this.rtSpecularManager.dispatchWindowBPrep(cmd, currentFrame);
                     }
                 }
 
@@ -1013,6 +1052,7 @@ public class HybridWorldRenderer {
                     this.postWindowBReadBatch[6] = this.volumetricManager.getFroxelAccum();
                     this.postWindowBReadBatch[7] = this.volumetricManager.getOutCloudActive();
                     this.postWindowBReadBatch[8] = (blockFog != null) ? blockFog.getHalfFog() : null;
+                    this.postWindowBReadBatch[9] = specReady ? this.rtSpecularManager.getHizDepth() : null;
 
                     this.postWindowBWriteBatch[0] = this.giManager.getGiDiffuseHalf();
 
@@ -1051,7 +1091,7 @@ public class HybridWorldRenderer {
                     );
                 }
 
-                if (this.svgfDenoiserManager != null && this.rtSpecularManager != null) {
+                if (specReady && this.svgfDenoiserManager != null && this.rtSpecularManager != null) {
                     this.rtSpecularManager.render(
                             cmd,
                             currentFrame,
@@ -1063,15 +1103,7 @@ public class HybridWorldRenderer {
                             this.lightGridManager,
                             this.giManager,
                             this.rtAccelerationManager,
-                            this.sharcRadianceCache,
-                            this.frameContext,
-                            this.invCurrMVP,
-                            this.currJitteredVP,
-                            this.pendingCamX, this.pendingCamY, this.pendingCamZ,
-                            timeSec,
-                            jitterDeltaX,
-                            jitterDeltaY,
-                            cameraCut
+                            this.sharcRadianceCache
                     );
                 }
 

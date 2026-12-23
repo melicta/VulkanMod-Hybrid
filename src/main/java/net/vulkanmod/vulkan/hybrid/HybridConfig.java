@@ -185,6 +185,13 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.testDayTime",
 		-1L
 	);
+	public static float TEST_RAIN = parseFloatProperty(
+		"vulkanmod.hybrid.testRain",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		1.0f
+	);
 	public static final int TEST_WINDOW_WIDTH = parseWindowDim(
 		System.getProperty("vulkanmod.hybrid.testWindowSize", ""),
 		0
@@ -430,6 +437,10 @@ public final class HybridConfig {
 
 	public static boolean isRtActive() {
 		return ENABLED && DeviceManager.rayQuerySupported && RT_MODE != RtMode.OFF;
+	}
+
+	public static boolean isSpecularPassActive() {
+		return ENABLED && RT_SPECULAR_ENABLED;
 	}
 
 	public static boolean isRtSpecularActive() {

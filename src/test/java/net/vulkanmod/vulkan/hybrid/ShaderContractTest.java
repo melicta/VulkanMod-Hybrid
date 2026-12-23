@@ -132,7 +132,10 @@ class ShaderContractTest {
                 "rt_specular_half.comp",
                 "specular_denoise.comp",
                 "sharc_update.comp",
-                "sharc_resolve.comp"
+                "sharc_resolve.comp",
+                "hiz_build_p1.comp",
+                "hiz_build_p2.comp",
+                "spec_tile_classify.comp"
         );
         for (String name : shaders) {
             Path path = HYBRID_SHADERS_DIR.resolve(name);

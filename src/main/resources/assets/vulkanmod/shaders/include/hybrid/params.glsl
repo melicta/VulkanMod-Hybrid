@@ -76,7 +76,7 @@
     vec4 exposureParams; \
     ivec4 swapchainFlags;
 
-// RtSpecularManager.PARAMS_BYTES = 288
+// RtSpecularManager.PARAMS_BYTES = 384
 #define HYBRID_SPECULAR_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 currJitteredVP; \
@@ -89,7 +89,10 @@
     ivec4 voxelOriginMod; \
     ivec4 lightGridOriginCell; \
     ivec4 renderAndHalfSize; \
-    vec4 jitterDeltaAndEnv;
+    vec4 jitterDeltaAndEnv; \
+    mat4 prevUnjitteredVP; \
+    ivec4 hizSizeAndFlags; \
+    vec4 cameraDeltaAndPad;
 
 // SharcRadianceCache.PARAMS_BYTES = 256
 #define HYBRID_SHARC_PARAMS_FIELDS \

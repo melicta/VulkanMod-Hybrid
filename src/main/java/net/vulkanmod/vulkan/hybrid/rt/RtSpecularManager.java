@@ -19,6 +19,7 @@ import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import net.vulkanmod.vulkan.hybrid.SvgfDenoiserManager;
 import net.vulkanmod.vulkan.hybrid.VoxelWorldManager;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -28,6 +29,7 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfoKHR;
@@ -42,32 +44,74 @@ import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
- * Phase 4A half-resolution hardware-RT specular reflection pass and temporal/spatial denoiser:
+ * Architecture B half-resolution hybrid specular reflection pipeline:
  * <ul>
- *     <li>{@code rt_specular_half.comp}: traces glossy/wet/metal reflection rays via TLAS</li>
- *     <li>{@code specular_denoise.comp}: temporally accumulates &amp; filters {@code specularRawHalf}</li>
+ *     <li>{@code hiz_build_p1.comp} / {@code hiz_build_p2.comp}: 7-mip min-depth Hi-Z pyramid (mips 0..3 / 4..6)</li>
+ *     <li>{@code spec_tile_classify.comp}: active 8x8 tile list &amp; indirect dispatch args</li>
+ *     <li>{@code rt_specular_half.comp}: Hi-Z SSR with hardware-RT or voxel DDA fallback</li>
+ *     <li>{@code specular_denoise.comp}: temporally accumulates &amp; filters {@code specularRawHalf} with variance moments</li>
  * </ul>
  * Always maintains a 1x1 zeroed {@code dummyZero} fallback image in {@code SHADER_READ_ONLY_OPTIMAL}
  * so downstream {@code volumetric_composite.comp} keeps a fixed descriptor layout when disabled.
  */
 public final class RtSpecularManager {
 
-    // 2 mat4 (128) + 6 vec4 (96) + 3 ivec4 (48) + 1 vec4 (16) = 288 bytes (lockstep with HYBRID_SPECULAR_PARAMS_FIELDS)
-    public static final int PARAMS_BYTES = 288;
+    // 3 mat4 (192) + 7 vec4 (112) + 4 ivec4 (64) + 1 vec4 (16) = 384 bytes (lockstep with HYBRID_SPECULAR_PARAMS_FIELDS)
+    public static final int PARAMS_BYTES = 384;
+    private static final int HIZ_MIP_COUNT = 7;
 
     private int renderWidth;
     private int renderHeight;
     private int halfWidth;
     private int halfHeight;
+    private int hizWidth;
+    private int hizHeight;
+    private int tileCountX;
+    private int tileCountY;
+    private int tileCount;
 
+    private VulkanImage hizDepth;
     private VulkanImage specularRawHalf;
     private final VulkanImage[] specularHistory = new VulkanImage[2];
+    private final VulkanImage[] specularMoments = new VulkanImage[2];
     private VulkanImage dummyZero;
+    private StorageBuffer specTileList;
+    private StorageBuffer specTileFlags;
+    private StorageBuffer specIndirectArgs;
+    private boolean indirectArgsInitialized = false;
+
     private boolean dummyZeroCleared = false;
     private boolean pendingHistoryClear = true;
+    private boolean preparedThisFrame = false;
+    private int pendingWritePing = 0;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
+
+    private ComputePipeline hizP1Pipeline;
+    private StorageBufferDescriptor h1ParamsDesc;
+    private ImageDescriptor h1DepthDesc;
+    private ImageDescriptor h1OutMip0Desc;
+    private ImageDescriptor h1OutMip1Desc;
+    private ImageDescriptor h1OutMip2Desc;
+    private ImageDescriptor h1OutMip3Desc;
+
+    private ComputePipeline hizP2Pipeline;
+    private StorageBufferDescriptor h2ParamsDesc;
+    private ImageDescriptor h2InMip3Desc;
+    private ImageDescriptor h2OutMip4Desc;
+    private ImageDescriptor h2OutMip5Desc;
+    private ImageDescriptor h2OutMip6Desc;
+
+    private ComputePipeline tileClassifyPipeline;
+    private StorageBufferDescriptor tcParamsDesc;
+    private ImageDescriptor tcDepthDesc;
+    private ImageDescriptor tcNormalDesc;
+    private ImageDescriptor tcAlbedoDesc;
+    private ImageDescriptor tcVoxelOccDesc;
+    private StorageBufferDescriptor tcTileListDesc;
+    private StorageBufferDescriptor tcTileFlagsDesc;
+    private StorageBufferDescriptor tcIndirectArgsDesc;
 
     private ComputePipeline tracePipeline;
     private StorageBufferDescriptor tParamsDesc;
@@ -84,6 +128,9 @@ public final class RtSpecularManager {
     private ImageDescriptor tVoxelAlbedoDesc;
     private ImageDescriptor tIrcDesc;
     private ImageDescriptor tOutSpecRawDesc;
+    private ImageDescriptor tHizDepthDesc;
+    private ImageDescriptor tVoxelSupermaskDesc;
+    private StorageBufferDescriptor tTileListDesc;
     private AccelerationStructureDescriptor tTlasDesc;
     private StorageBufferDescriptor tSectionMetaDesc;
     private ImageDescriptor tBlockAtlasDesc;
@@ -99,15 +146,19 @@ public final class RtSpecularManager {
     private ImageDescriptor dInSpecRawDesc;
     private ImageDescriptor dInSpecHistDesc;
     private ImageDescriptor dOutSpecHistDesc;
+    private ImageDescriptor dInSpecMomentsDesc;
+    private ImageDescriptor dOutSpecMomentsDesc;
+    private StorageBufferDescriptor dTileFlagsDesc;
 
     private final VulkanImage[] traceWriteBatch = new VulkanImage[1];
-    private final VulkanImage[] denoiseReadBatch = new VulkanImage[2];
-    private final VulkanImage[] denoiseWriteBatch = new VulkanImage[1];
-    private final VulkanImage[] finalReadBatch = new VulkanImage[1];
-    private final VulkanImage[] clearReadBatch = new VulkanImage[2];
+    private final VulkanImage[] denoiseReadBatch = new VulkanImage[3];
+    private final VulkanImage[] denoiseWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] finalReadBatch = new VulkanImage[2];
+    private final VulkanImage[] clearReadBatch = new VulkanImage[4];
     private final VulkanImage[] dummyClearBatch = new VulkanImage[1];
 
     private boolean pipelinesActive = false;
+    private boolean pipelinesUseRt = false;
     private boolean pipelinesPosFetch = false;
     private int histPing = 0;
     private int lastOutputPing = 0;
@@ -117,14 +168,14 @@ public final class RtSpecularManager {
 
     public void init(int renderW, int renderH, int framesNum) {
         updateDimensions(renderW, renderH);
-        this.dummyZero = createClearableTarget("Hybrid SpecDummyZero", 1, 1, false);
+        this.dummyZero = createClearableTarget("Hybrid SpecDummyZero", 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, false);
         this.dummyZeroCleared = false;
 
         createHalfTargets();
         this.paramsBuffers = new PerFrameParamBuffer("Hybrid SpecularParams", PARAMS_BYTES, framesNum);
         initDescriptors();
 
-        if (HybridConfig.isRtSpecularActive()) {
+        if (HybridConfig.isSpecularPassActive()) {
             buildPipelines();
         }
     }
@@ -134,32 +185,85 @@ public final class RtSpecularManager {
         this.renderHeight = Math.max(1, renderH);
         this.halfWidth = Math.max(1, this.renderWidth / 2);
         this.halfHeight = Math.max(1, this.renderHeight / 2);
+        this.hizWidth = HybridResourceUtil.divUp(this.halfWidth, 64) * 64;
+        this.hizHeight = HybridResourceUtil.divUp(this.halfHeight, 64) * 64;
+        this.tileCountX = HybridResourceUtil.divUp(this.halfWidth, 8);
+        this.tileCountY = HybridResourceUtil.divUp(this.halfHeight, 8);
+        this.tileCount = this.tileCountX * this.tileCountY;
     }
 
     private void createHalfTargets() {
+        this.hizDepth = VulkanImage.builder(this.hizWidth, this.hizHeight)
+                .setName("Hybrid SpecHiZDepth")
+                .setFormat(VK_FORMAT_R32_SFLOAT)
+                .setMipLevels(HIZ_MIP_COUNT)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
         this.specularRawHalf = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid SpecRawHalf", this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         for (int i = 0; i < 2; i++) {
             this.specularHistory[i] = createClearableTarget(
-                    "Hybrid SpecHistory_" + i, this.halfWidth, this.halfHeight, true);
+                    "Hybrid SpecHistory_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true);
+            this.specularMoments[i] = createClearableTarget(
+                    "Hybrid SpecMoments_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16_SFLOAT, true);
         }
+        long tileBytes = (long) Math.max(1, this.tileCount) * Integer.BYTES;
+        this.specTileList = new StorageBuffer("Hybrid SpecTileList", tileBytes, MemoryTypes.GPU_MEM);
+        this.specTileFlags = new StorageBuffer("Hybrid SpecTileFlags", tileBytes, MemoryTypes.GPU_MEM);
+        this.specIndirectArgs = new StorageBuffer(
+                "Hybrid SpecIndirectArgs", 16L,
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                MemoryTypes.GPU_MEM);
+        this.indirectArgsInitialized = false;
+
         this.histPing = 0;
         this.lastOutputPing = 0;
         this.hasHistory = false;
         this.pendingHistoryClear = true;
+        this.preparedThisFrame = false;
     }
 
-    private static VulkanImage createClearableTarget(String name, int width, int height, boolean linear) {
+    private static VulkanImage createClearableTarget(String name, int width, int height, int format, boolean linear) {
         return VulkanImage.builder(Math.max(1, width), Math.max(1, height))
                 .setName(name)
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(format)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(linear)
                 .setClamp(true)
                 .createVulkanImage();
     }
 
+    private static ImageDescriptor createStorageMipDescriptor(int binding, String name, int mipLevel) {
+        ImageDescriptor desc = new ImageDescriptor(binding, "image2D", name, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        desc.setMipLevel(mipLevel);
+        return desc;
+    }
+
     private void initDescriptors() {
+        this.h1ParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.h1DepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.h1OutMip0Desc = createStorageMipDescriptor(2, "outMip0", 0);
+        this.h1OutMip1Desc = createStorageMipDescriptor(3, "outMip1", 1);
+        this.h1OutMip2Desc = createStorageMipDescriptor(4, "outMip2", 2);
+        this.h1OutMip3Desc = createStorageMipDescriptor(5, "outMip3", 3);
+
+        this.h2ParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.h2InMip3Desc = createStorageMipDescriptor(1, "inMip3", 3);
+        this.h2OutMip4Desc = createStorageMipDescriptor(2, "outMip4", 4);
+        this.h2OutMip5Desc = createStorageMipDescriptor(3, "outMip5", 5);
+        this.h2OutMip6Desc = createStorageMipDescriptor(4, "outMip6", 6);
+
+        this.tcParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tcDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tcNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tcAlbedoDesc = new ImageDescriptor(3, "sampler2D", "gAlbedo", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tcVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tcTileListDesc = new StorageBufferDescriptor(5, "SpecTileListBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tcTileFlagsDesc = new StorageBufferDescriptor(6, "SpecTileFlagsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tcIndirectArgsDesc = new StorageBufferDescriptor(7, "SpecIndirectArgsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+
         this.tParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tLightGridDesc = new StorageBufferDescriptor(2, "LightGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -174,11 +278,14 @@ public final class RtSpecularManager {
         this.tVoxelAlbedoDesc = new ImageDescriptor(11, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tIrcDesc = new ImageDescriptor(12, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tOutSpecRawDesc = new ImageDescriptor(13, "image2D", "outSpecRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.tTlasDesc = new AccelerationStructureDescriptor(14, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tSectionMetaDesc = new StorageBufferDescriptor(15, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tBlockAtlasDesc = new ImageDescriptor(16, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tSharcKeysDesc = new StorageBufferDescriptor(17, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tSharcResolvedDesc = new StorageBufferDescriptor(18, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tHizDepthDesc = new ImageDescriptor(14, "sampler2D", "hizDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tVoxelSupermaskDesc = new ImageDescriptor(15, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tTileListDesc = new StorageBufferDescriptor(16, "SpecTileListBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tSectionMetaDesc = new StorageBufferDescriptor(18, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tBlockAtlasDesc = new ImageDescriptor(19, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tSharcKeysDesc = new StorageBufferDescriptor(20, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tSharcResolvedDesc = new StorageBufferDescriptor(21, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.dDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -188,22 +295,58 @@ public final class RtSpecularManager {
         this.dInSpecRawDesc = new ImageDescriptor(5, "sampler2D", "inSpecRaw", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dInSpecHistDesc = new ImageDescriptor(6, "sampler2D", "inSpecHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dOutSpecHistDesc = new ImageDescriptor(7, "image2D", "outSpecHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dInSpecMomentsDesc = new ImageDescriptor(8, "sampler2D", "inSpecMoments", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dOutSpecMomentsDesc = new ImageDescriptor(9, "image2D", "outSpecMoments", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dTileFlagsDesc = new StorageBufferDescriptor(10, "SpecTileFlagsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
     }
 
     private void buildPipelines() {
-        this.tracePipeline = HybridResourceUtil.cleanUpPipeline(this.tracePipeline);
-        this.denoisePipeline = HybridResourceUtil.cleanUpPipeline(this.denoisePipeline);
+        cleanUpAllPipelines();
 
-        boolean usePosFetch = HybridConfig.useRtPositionFetch();
+        boolean useRt = HybridConfig.isRtSpecularActive();
+        boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
         this.pipelinesActive = true;
+        this.pipelinesUseRt = useRt;
         this.pipelinesPosFetch = usePosFetch;
 
-        this.tracePipeline = ComputePipeline.builder("rt_specular_half")
+        this.hizP1Pipeline = ComputePipeline.builder("hiz_build_p1")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/hiz_build_p1.comp")
+                .addStorageBuffer(this.h1ParamsDesc)
+                .addImageDescriptor(this.h1DepthDesc)
+                .addImageDescriptor(this.h1OutMip0Desc)
+                .addImageDescriptor(this.h1OutMip1Desc)
+                .addImageDescriptor(this.h1OutMip2Desc)
+                .addImageDescriptor(this.h1OutMip3Desc)
+                .build();
+
+        this.hizP2Pipeline = ComputePipeline.builder("hiz_build_p2")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/hiz_build_p2.comp")
+                .addStorageBuffer(this.h2ParamsDesc)
+                .addImageDescriptor(this.h2InMip3Desc)
+                .addImageDescriptor(this.h2OutMip4Desc)
+                .addImageDescriptor(this.h2OutMip5Desc)
+                .addImageDescriptor(this.h2OutMip6Desc)
+                .build();
+
+        this.tileClassifyPipeline = ComputePipeline.builder("spec_tile_classify")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/spec_tile_classify.comp")
+                .addStorageBuffer(this.tcParamsDesc)
+                .addImageDescriptor(this.tcDepthDesc)
+                .addImageDescriptor(this.tcNormalDesc)
+                .addImageDescriptor(this.tcAlbedoDesc)
+                .addImageDescriptor(this.tcVoxelOccDesc)
+                .addStorageBuffer(this.tcTileListDesc)
+                .addStorageBuffer(this.tcTileFlagsDesc)
+                .addStorageBuffer(this.tcIndirectArgsDesc)
+                .build();
+
+        ComputePipeline.Builder traceBuilder = ComputePipeline.builder("rt_specular_half")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/rt_specular_half.comp")
-                .setShaderDefines(Map.of(
-                        "HYBRID_USE_RT", "1",
-                        "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
-                ))
+                .setShaderDefines(useRt
+                        ? Map.of(
+                                "HYBRID_USE_RT", "1",
+                                "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0")
+                        : Map.of("HYBRID_USE_RT", "0"))
                 .addStorageBuffer(this.tParamsDesc)
                 .addStorageBuffer(this.tLightsDesc)
                 .addStorageBuffer(this.tLightGridDesc)
@@ -218,12 +361,19 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.tVoxelAlbedoDesc)
                 .addImageDescriptor(this.tIrcDesc)
                 .addImageDescriptor(this.tOutSpecRawDesc)
-                .addAccelerationStructure(this.tTlasDesc)
-                .addStorageBuffer(this.tSectionMetaDesc)
-                .addImageDescriptor(this.tBlockAtlasDesc)
-                .addStorageBuffer(this.tSharcKeysDesc)
-                .addStorageBuffer(this.tSharcResolvedDesc)
-                .build();
+                .addImageDescriptor(this.tHizDepthDesc)
+                .addImageDescriptor(this.tVoxelSupermaskDesc)
+                .addStorageBuffer(this.tTileListDesc);
+
+        if (useRt) {
+            traceBuilder
+                    .addAccelerationStructure(this.tTlasDesc)
+                    .addStorageBuffer(this.tSectionMetaDesc)
+                    .addImageDescriptor(this.tBlockAtlasDesc)
+                    .addStorageBuffer(this.tSharcKeysDesc)
+                    .addStorageBuffer(this.tSharcResolvedDesc);
+        }
+        this.tracePipeline = traceBuilder.build();
 
         this.denoisePipeline = ComputePipeline.builder("specular_denoise")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/specular_denoise.comp")
@@ -235,7 +385,18 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.dInSpecRawDesc)
                 .addImageDescriptor(this.dInSpecHistDesc)
                 .addImageDescriptor(this.dOutSpecHistDesc)
+                .addImageDescriptor(this.dInSpecMomentsDesc)
+                .addImageDescriptor(this.dOutSpecMomentsDesc)
+                .addStorageBuffer(this.dTileFlagsDesc)
                 .build();
+    }
+
+    private void cleanUpAllPipelines() {
+        this.hizP1Pipeline = HybridResourceUtil.cleanUpPipeline(this.hizP1Pipeline);
+        this.hizP2Pipeline = HybridResourceUtil.cleanUpPipeline(this.hizP2Pipeline);
+        this.tileClassifyPipeline = HybridResourceUtil.cleanUpPipeline(this.tileClassifyPipeline);
+        this.tracePipeline = HybridResourceUtil.cleanUpPipeline(this.tracePipeline);
+        this.denoisePipeline = HybridResourceUtil.cleanUpPipeline(this.denoisePipeline);
     }
 
     public void resize(int renderW, int renderH) {
@@ -258,18 +419,19 @@ public final class RtSpecularManager {
     }
 
     public void rebuildPipelinesForRt() {
-        boolean wantActive = HybridConfig.isRtSpecularActive();
-        if (!wantActive) {
+        if (!HybridConfig.isSpecularPassActive()) {
             if (this.pipelinesActive) {
-                this.tracePipeline = HybridResourceUtil.cleanUpPipeline(this.tracePipeline);
-                this.denoisePipeline = HybridResourceUtil.cleanUpPipeline(this.denoisePipeline);
+                cleanUpAllPipelines();
                 this.pipelinesActive = false;
+                this.pipelinesUseRt = false;
+                this.pipelinesPosFetch = false;
                 resetHistory();
             }
             return;
         }
-        boolean wantPosFetch = HybridConfig.useRtPositionFetch();
-        if (!this.pipelinesActive || this.pipelinesPosFetch != wantPosFetch) {
+        boolean wantUseRt = HybridConfig.isRtSpecularActive();
+        boolean wantPosFetch = wantUseRt && HybridConfig.useRtPositionFetch();
+        if (!this.pipelinesActive || this.pipelinesUseRt != wantUseRt || this.pipelinesPosFetch != wantPosFetch) {
             buildPipelines();
             resetHistory();
         }
@@ -280,11 +442,16 @@ public final class RtSpecularManager {
         this.lastOutputPing = 0;
         this.hasHistory = false;
         this.pendingHistoryClear = true;
+        this.preparedThisFrame = false;
         this.frameCounter = 0;
     }
 
     public boolean isActive() {
-        return this.pipelinesActive && HybridConfig.isRtSpecularActive();
+        return this.pipelinesActive && HybridConfig.isSpecularPassActive();
+    }
+
+    public VulkanImage getHizDepth() {
+        return this.hizDepth;
     }
 
     public VulkanImage getDenoisedSpecular() {
@@ -294,21 +461,30 @@ public final class RtSpecularManager {
         return this.specularHistory[this.lastOutputPing];
     }
 
-    public void render(
+    public void ensureDummyZeroCleared(VkCommandBuffer cmd) {
+        if (cmd == null || this.dummyZeroCleared || this.dummyZero == null) {
+            return;
+        }
+        try (MemoryStack stack = stackPush()) {
+            this.dummyClearBatch[0] = this.dummyZero;
+            clearImagesToZero(cmd, stack, this.dummyClearBatch);
+            VulkanImage.batchTransitionToShaderRead(stack, cmd, this.dummyClearBatch);
+        }
+        this.dummyZeroCleared = true;
+    }
+
+    public boolean prepareParams(
             VkCommandBuffer cmd,
             int frameIndex,
-            MrtGbuffer gbuffer,
-            DirectLightManager directLight,
-            SvgfDenoiserManager svgf,
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
-            GiManager gi,
             RtAccelerationManager rtManager,
-            SharcRadianceCache sharcCache,
             FrameLightingContext ctx,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
+            Matrix4f prevUnjitteredVP,
+            Vector3f cameraDelta,
             double camX,
             double camY,
             double camZ,
@@ -317,27 +493,26 @@ public final class RtSpecularManager {
             float jitterDeltaY,
             boolean cameraCut
     ) {
+        this.preparedThisFrame = false;
         if (cmd == null) {
-            return;
+            return false;
         }
 
-        if (!this.dummyZeroCleared && this.dummyZero != null) {
-            try (MemoryStack stack = stackPush()) {
-                this.dummyClearBatch[0] = this.dummyZero;
-                clearImagesToZero(cmd, stack, this.dummyClearBatch);
-                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.dummyClearBatch);
-            }
-            this.dummyZeroCleared = true;
+        ensureDummyZeroCleared(cmd);
+
+        if (!isActive()
+                || this.hizP1Pipeline == null || this.hizP2Pipeline == null
+                || this.tileClassifyPipeline == null || this.tracePipeline == null
+                || this.denoisePipeline == null || this.paramsBuffers == null
+                || this.hizDepth == null || this.specTileList == null
+                || this.specTileFlags == null || this.specIndirectArgs == null
+                || shadowMap == null || voxelWorld == null || lightGrid == null) {
+            return false;
         }
 
-        if (!isActive() || this.tracePipeline == null || this.denoisePipeline == null || this.paramsBuffers == null
-                || gbuffer == null || directLight == null || svgf == null || shadowMap == null
-                || voxelWorld == null || lightGrid == null || gi == null) {
-            return;
-        }
         StorageBuffer paramsBuf = this.paramsBuffers.get(frameIndex);
         if (paramsBuf == null) {
-            return;
+            return false;
         }
 
         int dimMode = ctx != null ? ctx.dimMode : EnvironmentState.DIM_OVERWORLD;
@@ -353,18 +528,179 @@ public final class RtSpecularManager {
         }
 
         boolean validHistory = this.hasHistory && !cameraCut && !this.pendingHistoryClear;
-        int writePing = this.histPing;
-        int readPing = 1 - writePing;
+        this.pendingWritePing = this.histPing;
 
         writeParams(
                 paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager,
-                invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec,
+                invCurrMVP, currJitteredVP, prevUnjitteredVP, cameraDelta,
+                camX, camY, camZ, timeSec,
                 rainWetness, dimMode, validHistory, isUnderwater,
                 jitterDeltaX, jitterDeltaY, hasSkyLight, nightVision
         );
 
-        int gx = HybridResourceUtil.divUp(this.halfWidth, 8);
-        int gy = HybridResourceUtil.divUp(this.halfHeight, 8);
+        this.preparedThisFrame = true;
+        return true;
+    }
+
+    public void recordPreWindowAFill(VkCommandBuffer cmd) {
+        if (cmd == null || this.specIndirectArgs == null) {
+            return;
+        }
+        if (this.indirectArgsInitialized) {
+            try (MemoryStack stack = stackPush()) {
+                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                b.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.specIndirectArgs.getId())
+                        .offset(0L)
+                        .size(VK_WHOLE_SIZE);
+                VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                        .pBufferMemoryBarriers(b);
+                vkCmdPipelineBarrier2KHR(cmd, dep);
+            }
+        } else {
+            vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 4L, 8L, 1);
+            vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 12L, 4L, 0);
+            this.indirectArgsInitialized = true;
+        }
+        vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 0L, 4L, 0);
+    }
+
+    public void recordWindowAPreBarrier(MemoryStack stack, VkCommandBuffer cmd) {
+        if (cmd == null || this.specIndirectArgs == null || this.specTileList == null || this.specTileFlags == null) {
+            return;
+        }
+        VkBufferMemoryBarrier2KHR.Buffer barriers = VkBufferMemoryBarrier2KHR.calloc(3, stack);
+        barriers.get(0)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.specIndirectArgs.getId())
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+        barriers.get(1)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.specTileList.getId())
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+        barriers.get(2)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.specTileFlags.getId())
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+        VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                .pBufferMemoryBarriers(barriers);
+        vkCmdPipelineBarrier2KHR(cmd, dep);
+    }
+
+    public void dispatchWindowAPrep(VkCommandBuffer cmd, int frameIndex, MrtGbuffer gbuffer, VoxelWorldManager voxelWorld) {
+        if (!this.preparedThisFrame || cmd == null || this.paramsBuffers == null
+                || this.hizP1Pipeline == null || this.tileClassifyPipeline == null
+                || gbuffer == null || voxelWorld == null || this.hizDepth == null) {
+            return;
+        }
+        StorageBuffer paramsBuf = this.paramsBuffers.get(frameIndex);
+        if (paramsBuf == null) {
+            return;
+        }
+
+        // 1. Hi-Z build pass 1 (mips 0..3)
+        this.h1ParamsDesc.setBuffer(paramsBuf);
+        this.h1DepthDesc.setImage(gbuffer.getDepth());
+        this.h1OutMip0Desc.setImage(this.hizDepth);
+        this.h1OutMip1Desc.setImage(this.hizDepth);
+        this.h1OutMip2Desc.setImage(this.hizDepth);
+        this.h1OutMip3Desc.setImage(this.hizDepth);
+        this.hizP1Pipeline.dispatch(cmd, frameIndex, this.hizWidth / 8, this.hizHeight / 8, 1);
+
+        // 2. Specular active tile classification + indirect dispatch args
+        this.tcParamsDesc.setBuffer(paramsBuf);
+        this.tcDepthDesc.setImage(gbuffer.getDepth());
+        this.tcNormalDesc.setImage(gbuffer.getNormalMat());
+        this.tcAlbedoDesc.setImage(gbuffer.getAlbedo());
+        this.tcVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.tcTileListDesc.setBuffer(this.specTileList);
+        this.tcTileFlagsDesc.setBuffer(this.specTileFlags);
+        this.tcIndirectArgsDesc.setBuffer(this.specIndirectArgs);
+        this.tileClassifyPipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
+    }
+
+    public void dispatchWindowBPrep(VkCommandBuffer cmd, int frameIndex) {
+        if (!this.preparedThisFrame || cmd == null || this.paramsBuffers == null
+                || this.hizP2Pipeline == null || this.hizDepth == null) {
+            return;
+        }
+        StorageBuffer paramsBuf = this.paramsBuffers.get(frameIndex);
+        if (paramsBuf == null) {
+            return;
+        }
+
+        // Hi-Z build pass 2 (read mip 3, write mips 4..6)
+        this.h2ParamsDesc.setBuffer(paramsBuf);
+        this.h2InMip3Desc.setImage(this.hizDepth);
+        this.h2OutMip4Desc.setImage(this.hizDepth);
+        this.h2OutMip5Desc.setImage(this.hizDepth);
+        this.h2OutMip6Desc.setImage(this.hizDepth);
+        this.hizP2Pipeline.dispatch(cmd, frameIndex, this.hizWidth / 64, this.hizHeight / 64, 1);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            GiManager gi,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache
+    ) {
+        if (!isActive() || !this.preparedThisFrame) {
+            this.preparedThisFrame = false;
+            return;
+        }
+        if (cmd == null || this.tracePipeline == null || this.denoisePipeline == null || this.paramsBuffers == null
+                || gbuffer == null || directLight == null || svgf == null || shadowMap == null
+                || voxelWorld == null || lightGrid == null || gi == null
+                || this.hizDepth == null || this.specTileList == null
+                || this.specTileFlags == null || this.specIndirectArgs == null) {
+            this.preparedThisFrame = false;
+            return;
+        }
+        StorageBuffer paramsBuf = this.paramsBuffers.get(frameIndex);
+        if (paramsBuf == null) {
+            this.preparedThisFrame = false;
+            return;
+        }
+
+        int writePing = this.pendingWritePing;
+        int readPing = 1 - writePing;
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.RT_SPECULAR);
         Renderer.pushDebugSection("Hybrid_RtSpecular");
@@ -372,15 +708,57 @@ public final class RtSpecularManager {
             if (this.pendingHistoryClear) {
                 this.clearReadBatch[0] = this.specularHistory[0];
                 this.clearReadBatch[1] = this.specularHistory[1];
+                this.clearReadBatch[2] = this.specularMoments[0];
+                this.clearReadBatch[3] = this.specularMoments[1];
                 clearImagesToZero(cmd, stack, this.clearReadBatch);
                 VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
                 this.pendingHistoryClear = false;
             }
 
-            // 1. Half-res RT specular trace
+            // 1. Pre-trace barrier: specularRawHalf -> GENERAL, and Window A tile/indirect buffers -> read
             this.traceWriteBatch[0] = this.specularRawHalf;
             VulkanImage.batchTransitionToCompute(stack, cmd, null, this.traceWriteBatch);
 
+            VkBufferMemoryBarrier2KHR.Buffer bufBarriers = VkBufferMemoryBarrier2KHR.calloc(3, stack);
+            bufBarriers.get(0)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.specIndirectArgs.getId())
+                    .offset(0L)
+                    .size(VK_WHOLE_SIZE);
+            bufBarriers.get(1)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.specTileList.getId())
+                    .offset(0L)
+                    .size(VK_WHOLE_SIZE);
+            bufBarriers.get(2)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.specTileFlags.getId())
+                    .offset(0L)
+                    .size(VK_WHOLE_SIZE);
+            VkDependencyInfoKHR bufDep = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pBufferMemoryBarriers(bufBarriers);
+            vkCmdPipelineBarrier2KHR(cmd, bufDep);
+
+            // 2. Half-res hybrid specular trace (indirect dispatch over active 8x8 tiles)
             this.tParamsDesc.setBuffer(paramsBuf);
             this.tLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
             this.tLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
@@ -395,26 +773,33 @@ public final class RtSpecularManager {
             this.tVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.tIrcDesc.setImage(gi.getIrcReadImage());
             this.tOutSpecRawDesc.setImage(this.specularRawHalf);
+            this.tHizDepthDesc.setImage(this.hizDepth);
+            this.tVoxelSupermaskDesc.setImage(voxelWorld.getVoxelSupermask());
+            this.tTileListDesc.setBuffer(this.specTileList);
 
-            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
-            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
-            this.tTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+            if (this.pipelinesUseRt) {
+                long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+                long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+                this.tTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
 
-            StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-            this.tSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
-            this.tBlockAtlasDesc.setImage(resolveBlockAtlas(this.dummyZero));
+                StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
+                this.tSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+                this.tBlockAtlasDesc.setImage(resolveBlockAtlas(this.dummyZero));
 
-            StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
-            StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
-            this.tSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : lightGrid.getLightGridBuffer());
-            this.tSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : lightGrid.getLightGridBuffer());
+                StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
+                StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
+                this.tSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : lightGrid.getLightGridBuffer());
+                this.tSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : lightGrid.getLightGridBuffer());
+            }
 
-            this.tracePipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            this.tracePipeline.dispatchIndirect(cmd, frameIndex, this.specIndirectArgs.getId(), 0L);
 
-            // 2. Temporal + spatial specular denoise
+            // 3. Temporal + spatial specular denoise with moments
             this.denoiseReadBatch[0] = this.specularRawHalf;
             this.denoiseReadBatch[1] = this.specularHistory[readPing];
+            this.denoiseReadBatch[2] = this.specularMoments[readPing];
             this.denoiseWriteBatch[0] = this.specularHistory[writePing];
+            this.denoiseWriteBatch[1] = this.specularMoments[writePing];
             VulkanImage.batchTransitionToCompute(stack, cmd, this.denoiseReadBatch, this.denoiseWriteBatch);
 
             VulkanImage prevNormal = gbuffer.getPrevNormalMat();
@@ -426,14 +811,19 @@ public final class RtSpecularManager {
             this.dInSpecRawDesc.setImage(this.specularRawHalf);
             this.dInSpecHistDesc.setImage(this.specularHistory[readPing]);
             this.dOutSpecHistDesc.setImage(this.specularHistory[writePing]);
+            this.dInSpecMomentsDesc.setImage(this.specularMoments[readPing]);
+            this.dOutSpecMomentsDesc.setImage(this.specularMoments[writePing]);
+            this.dTileFlagsDesc.setBuffer(this.specTileFlags);
 
-            this.denoisePipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            this.denoisePipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
 
             this.finalReadBatch[0] = this.specularHistory[writePing];
+            this.finalReadBatch[1] = this.specularMoments[writePing];
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         } finally {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.RT_SPECULAR);
+            this.preparedThisFrame = false;
         }
 
         this.lastOutputPing = writePing;
@@ -450,6 +840,8 @@ public final class RtSpecularManager {
             RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
+            Matrix4f prevUnjitteredVP,
+            Vector3f cameraDelta,
             double camX,
             double camY,
             double camZ,
@@ -473,6 +865,11 @@ public final class RtSpecularManager {
         float modX = (float) (camX - Math.floor(camX / 1024.0) * 1024.0);
         float modY = (float) (camY - Math.floor(camY / 1024.0) * 1024.0);
         float modZ = (float) (camZ - Math.floor(camZ / 1024.0) * 1024.0);
+
+        int packedTileCounts = (this.tileCountX & 0xFFFF) | ((this.tileCountY & 0xFFFF) << 16);
+        float dx = cameraDelta != null ? cameraDelta.x : 0.0f;
+        float dy = cameraDelta != null ? cameraDelta.y : 0.0f;
+        float dz = cameraDelta != null ? cameraDelta.z : 0.0f;
 
         this.paramWriter.reset(paramsBuf)
                 // offset 0: invCurrMVP
@@ -519,6 +916,12 @@ public final class RtSpecularManager {
                 .putIVec4(this.renderWidth, this.renderHeight, this.halfWidth, this.halfHeight)
                 // offset 272: jitterDeltaAndEnv (.xy = jitterDelta, .z = hasSkyLight, .w = nightVision)
                 .putVec4(jitterDeltaX, jitterDeltaY, hasSkyLight ? 1.0f : 0.0f, nightVision)
+                // offset 288: prevUnjitteredVP
+                .putMat4(prevUnjitteredVP)
+                // offset 352: hizSizeAndFlags (hizW, hizH, mipCount, tileCountX | (tileCountY << 16))
+                .putIVec4(this.hizWidth, this.hizHeight, HIZ_MIP_COUNT, packedTileCounts)
+                // offset 368: cameraDeltaAndPad (.xyz = cameraDelta, .w = 1.0 indirect tile list active)
+                .putVec4(dx, dy, dz, 1.0f)
                 .finish(PARAMS_BYTES);
     }
 
@@ -590,16 +993,33 @@ public final class RtSpecularManager {
     }
 
     private void freeHalfTargets() {
+        this.hizDepth = HybridResourceUtil.freeImage(this.hizDepth);
         this.specularRawHalf = HybridResourceUtil.freeImage(this.specularRawHalf);
         for (int i = 0; i < 2; i++) {
             this.specularHistory[i] = HybridResourceUtil.freeImage(this.specularHistory[i]);
+            this.specularMoments[i] = HybridResourceUtil.freeImage(this.specularMoments[i]);
         }
+        if (this.specTileList != null) {
+            this.specTileList.scheduleFree();
+            this.specTileList = null;
+        }
+        if (this.specTileFlags != null) {
+            this.specTileFlags.scheduleFree();
+            this.specTileFlags = null;
+        }
+        if (this.specIndirectArgs != null) {
+            this.specIndirectArgs.scheduleFree();
+            this.specIndirectArgs = null;
+        }
+        this.indirectArgsInitialized = false;
+        this.preparedThisFrame = false;
     }
 
     public void cleanUp() {
-        this.tracePipeline = HybridResourceUtil.cleanUpPipeline(this.tracePipeline);
-        this.denoisePipeline = HybridResourceUtil.cleanUpPipeline(this.denoisePipeline);
+        cleanUpAllPipelines();
         this.pipelinesActive = false;
+        this.pipelinesUseRt = false;
+        this.pipelinesPosFetch = false;
         if (this.paramsBuffers != null) {
             this.paramsBuffers.free();
             this.paramsBuffers = null;

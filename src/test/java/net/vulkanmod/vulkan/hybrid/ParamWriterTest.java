@@ -107,8 +107,8 @@ class ParamWriterTest {
                     .putIVec4(1, 1, 0, 0)
                     .finish(PostProcessManager.PARAMS_BYTES);
 
-            // RtSpecularManager.PARAMS_BYTES = 288
-            assertEquals(288, RtSpecularManager.PARAMS_BYTES);
+            // RtSpecularManager.PARAMS_BYTES = 384
+            assertEquals(384, RtSpecularManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -122,6 +122,9 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putIVec4(1720, 720, 860, 360)
                     .putVec4(0, 0, 1, 0)
+                    .putMat4(id)
+                    .putIVec4(896, 384, 7, 0)
+                    .putVec4(0, 0, 0, 1)
                     .finish(RtSpecularManager.PARAMS_BYTES);
 
             // SharcRadianceCache.PARAMS_BYTES = 256

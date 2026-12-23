@@ -278,7 +278,15 @@ public final class HybridBenchmarkHelper {
         player.getAbilities().flying = true;
         player.onUpdateAbilities();
 
-        level.setWeatherParameters(12000, 0, false, false);
+        if (HybridConfig.TEST_RAIN > 0.01f) {
+            level.setWeatherParameters(0, 12000, true, false);
+            level.setRainLevel(HybridConfig.TEST_RAIN);
+        } else {
+            level.setWeatherParameters(12000, 0, false, false);
+            if (HybridConfig.TEST_RAIN >= 0.0f) {
+                level.setRainLevel(0.0f);
+            }
+        }
 
         switch (scene) {
             case "hall" -> setupHallScene(level, player);
