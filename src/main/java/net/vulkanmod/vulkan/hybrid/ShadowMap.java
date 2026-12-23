@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
+import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
 import net.vulkanmod.render.chunk.RenderSection;
@@ -161,6 +162,8 @@ public class ShadowMap {
     private boolean coloredClearedOnce = false;
     private boolean skyLightActive = true;
     private boolean clearedForNoSky = false;
+    private boolean bakedSkipFarAndColored = false;
+    private boolean bakedSkipNear = false;
     private int lastProxyCount = 0;
     private long lastProxyDataPtr = 0L;
 
@@ -182,26 +185,14 @@ public class ShadowMap {
 
     public void init() {
         this.resolution = Math.clamp(HybridConfig.SHADOW_RESOLUTION, 1024, 8192);
-        this.depthImage = VulkanImage.builder(this.resolution, this.resolution)
-                .setName("Hybrid ShadowMap")
-                .setFormat(DEPTH_FORMAT)
-                .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-                .setLinearFiltering(false)
-                .setClamp(true)
-                .createVulkanImage();
-
-        this.farDepthImage = VulkanImage.builder(FAR_RESOLUTION, FAR_RESOLUTION)
-                .setName("Hybrid ShadowMapFar")
-                .setFormat(DEPTH_FORMAT)
-                .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-                .setLinearFiltering(false)
-                .setClamp(true)
-                .createVulkanImage();
+        boolean skipNear = HybridConfig.skipNearShadowMap();
+        boolean skipFarColored = HybridConfig.skipFarAndColoredShadows();
 
         this.shadowSampler = SamplerManager.getSampler(true, false, 0, false, 0);
         this.atlasCutoutSampler = SamplerManager.getSampler(false, false, 0, false, 0);
-        this.depthImage.setSampler(this.shadowSampler);
-        this.farDepthImage.setSampler(this.shadowSampler);
+
+        this.depthImage = createNearDepthImage(skipNear);
+        this.farDepthImage = skipFarColored ? null : createFarDepthImage();
 
         PipelineConfig config = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_terrain")
@@ -262,13 +253,9 @@ public class ShadowMap {
                 this.proxyBufferDesc
         );
 
-        this.coloredShadowImage = VulkanImage.builder(COLORED_RESOLUTION, COLORED_RESOLUTION)
-                .setName("Hybrid ColoredShadowMap")
-                .setFormat(COLORED_FORMAT)
-                .setUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
+        this.coloredShadowImage = createColoredShadowImage(skipFarColored);
+        this.bakedSkipNear = skipNear;
+        this.bakedSkipFarAndColored = skipFarColored;
 
         PipelineConfig coloredConfig = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "shadow_colored")
@@ -326,8 +313,29 @@ public class ShadowMap {
 
         int levelMinY = level.getMinY();
         updateShadowMatrix(level, camX, camY, camZ, partialTick);
-        this.farCamOffset.set((float) (camX - this.farCamX), (float) (camY - this.farCamY), (float) (camZ - this.farCamZ));
-        boolean refreshFar = this.farDepthImage != null
+        if (this.bakedSkipNear) {
+            this.farActive = false;
+            this.hasColoredGlassInRange = false;
+            this.prevHasColoredGlass = false;
+            this.farCamOffset.zero();
+            int frameIndex = Renderer.getCurrentFrame();
+            int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+            StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
+            this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
+            this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
+            clearShadowImagesIfNeeded(false);
+            return;
+        }
+
+        if (this.bakedSkipFarAndColored) {
+            this.farActive = false;
+            this.hasColoredGlassInRange = false;
+            this.farCamOffset.zero();
+        } else {
+            this.farCamOffset.set((float) (camX - this.farCamX), (float) (camY - this.farCamY), (float) (camZ - this.farCamZ));
+        }
+        boolean refreshFar = !this.bakedSkipFarAndColored
+                && this.farDepthImage != null
                 && (!this.farInitialized
                     || this.shadowSunStepped
                     || (this.farFrameCounter & 3) == 0
@@ -366,7 +374,7 @@ public class ShadowMap {
                 this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
-                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width);
                     try {
                         drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex));
                     } finally {
@@ -384,7 +392,7 @@ public class ShadowMap {
 
             // Cascade 0 (Near, every frame, 4096^2, +-64m)
             gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                    DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, true);
+                    DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, !this.bakedSkipFarAndColored);
             int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
             StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
             this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
@@ -392,7 +400,7 @@ public class ShadowMap {
 
             try (MemoryStack stack = stackPush()) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.resolution);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
                 try {
                     drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
                     drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
@@ -405,15 +413,21 @@ public class ShadowMap {
                 }
                 transitionDepthToShaderRead(cmd, stack, this.depthImage);
 
-                boolean needColoredClear = this.hasColoredGlassInRange
-                        || this.prevHasColoredGlass
-                        || !this.coloredClearedOnce
-                        || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
-                if (needColoredClear) {
+                if (this.bakedSkipFarAndColored) {
+                    this.hasColoredGlassInRange = false;
+                }
+                boolean needColoredClear = this.bakedSkipFarAndColored
+                        ? (!this.coloredClearedOnce
+                            || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED))
+                        : (this.hasColoredGlassInRange
+                            || this.prevHasColoredGlass
+                            || !this.coloredClearedOnce
+                            || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED));
+                if (needColoredClear && this.coloredShadowImage != null) {
                     prevDyn = renderer.isDynamicRenderingActive();
                     beginColoredDynamicRendering(cmd, stack);
                     try {
-                        if (this.hasColoredGlassInRange) {
+                        if (!this.bakedSkipFarAndColored && this.hasColoredGlassInRange) {
                             drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
                         }
                     } finally {
@@ -426,7 +440,7 @@ public class ShadowMap {
                     transitionColoredToShaderRead(cmd, stack);
                     this.coloredClearedOnce = true;
                 }
-                this.prevHasColoredGlass = this.hasColoredGlassInRange;
+                this.prevHasColoredGlass = !this.bakedSkipFarAndColored && this.hasColoredGlassInRange;
             }
         } finally {
             Renderer.popDebugSection();
@@ -460,7 +474,8 @@ public class ShadowMap {
     }
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
-        boolean needDepthClear = forceDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED;
+        boolean needDepthClear = this.depthImage != null
+                && (forceDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         boolean needFarDepthClear = this.farDepthImage != null
                 && (forceDepthClear || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         boolean needColorClear = this.coloredShadowImage != null
@@ -475,7 +490,7 @@ public class ShadowMap {
         try (MemoryStack stack = stackPush()) {
             if (needDepthClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.resolution);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
                 try {
                     // Clear-only pass
                 } finally {
@@ -489,7 +504,7 @@ public class ShadowMap {
             }
             if (needFarDepthClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.farDepthImage, FAR_RESOLUTION);
+                beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width);
                 try {
                     // Clear-only pass
                 } finally {
@@ -1068,9 +1083,12 @@ public class ShadowMap {
         colorAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
         colorAttachment.clearValue().color().float32(0, 1.0f).float32(1, 1.0f).float32(2, 1.0f).float32(3, 1.0f);
 
+        int cw = this.coloredShadowImage.width;
+        int ch = this.coloredShadowImage.height;
+
         VkRect2D renderArea = VkRect2D.malloc(stack);
         renderArea.offset().set(0, 0);
-        renderArea.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
+        renderArea.extent().set(cw, ch);
 
         VkRenderingInfo renderingInfo = VkRenderingInfo.calloc(stack);
         renderingInfo.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
@@ -1089,16 +1107,16 @@ public class ShadowMap {
         try {
             VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
             viewport.x(0.0f);
-            viewport.y(COLORED_RESOLUTION);
-            viewport.width(COLORED_RESOLUTION);
-            viewport.height(-COLORED_RESOLUTION);
+            viewport.y(ch);
+            viewport.width(cw);
+            viewport.height(-ch);
             viewport.minDepth(0.0f);
             viewport.maxDepth(1.0f);
             vkCmdSetViewport(cmd, 0, viewport);
 
             VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
             scissor.offset().set(0, 0);
-            scissor.extent().set(COLORED_RESOLUTION, COLORED_RESOLUTION);
+            scissor.extent().set(cw, ch);
             vkCmdSetScissor(cmd, 0, scissor);
             needsCleanup = false;
         } finally {
@@ -1582,9 +1600,67 @@ public class ShadowMap {
         Arrays.fill(this.beBoundsCache, null);
     }
 
+    public void syncResourcesForRtMode() {
+        boolean wantSkipNear = HybridConfig.skipNearShadowMap();
+        boolean wantSkipFarColored = HybridConfig.skipFarAndColoredShadows();
+        if (this.shadowPipeline == null) {
+            this.bakedSkipNear = wantSkipNear;
+            this.bakedSkipFarAndColored = wantSkipFarColored;
+            return;
+        }
+        if (wantSkipNear == this.bakedSkipNear && wantSkipFarColored == this.bakedSkipFarAndColored) {
+            return;
+        }
+
+        if (wantSkipNear != this.bakedSkipNear || this.depthImage == null) {
+            if (this.depthImage != null) {
+                this.depthImage.free();
+                this.depthImage = null;
+            }
+            this.depthImage = createNearDepthImage(wantSkipNear);
+        }
+        if (wantSkipFarColored != this.bakedSkipFarAndColored || (!wantSkipFarColored && this.farDepthImage == null)) {
+            if (this.farDepthImage != null) {
+                this.farDepthImage.free();
+                this.farDepthImage = null;
+            }
+            if (!wantSkipFarColored) {
+                this.farDepthImage = createFarDepthImage();
+            }
+        }
+        if (wantSkipFarColored != this.bakedSkipFarAndColored || this.coloredShadowImage == null) {
+            if (this.coloredShadowImage != null) {
+                this.coloredShadowImage.free();
+                this.coloredShadowImage = null;
+            }
+            this.coloredShadowImage = createColoredShadowImage(wantSkipFarColored);
+        }
+
+        this.bakedSkipNear = wantSkipNear;
+        this.bakedSkipFarAndColored = wantSkipFarColored;
+        resetTracking();
+
+        String modeLabel = wantSkipNear
+                ? "FULL-RT skip"
+                : (wantSkipFarColored ? "HYBRID near-only" : "FULL CSM");
+        Initializer.LOGGER.info(
+                "[ShadowMap] Synced shadow resources for RT mode: {} (near={}x{}, far={}, colored={}x{})",
+                modeLabel,
+                this.depthImage != null ? this.depthImage.width : 0,
+                this.depthImage != null ? this.depthImage.height : 0,
+                this.farDepthImage != null ? (this.farDepthImage.width + "x" + this.farDepthImage.height) : "null",
+                this.coloredShadowImage != null ? this.coloredShadowImage.width : 0,
+                this.coloredShadowImage != null ? this.coloredShadowImage.height : 0
+        );
+    }
+
     public void resizeNearCascade(int newResolution) {
         int clamped = Math.clamp(newResolution, 1024, 8192);
         if (clamped == this.resolution && this.depthImage != null) {
+            return;
+        }
+        this.resolution = clamped;
+        if (this.bakedSkipNear) {
             return;
         }
         Vulkan.waitIdle();
@@ -1592,8 +1668,13 @@ public class ShadowMap {
             this.depthImage.free();
             this.depthImage = null;
         }
-        this.resolution = clamped;
-        this.depthImage = VulkanImage.builder(this.resolution, this.resolution)
+        this.depthImage = createNearDepthImage(false);
+        resetTracking();
+    }
+
+    private VulkanImage createNearDepthImage(boolean skipNear) {
+        int dim = skipNear ? 1 : this.resolution;
+        VulkanImage image = VulkanImage.builder(dim, dim)
                 .setName("Hybrid ShadowMap")
                 .setFormat(DEPTH_FORMAT)
                 .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
@@ -1601,9 +1682,34 @@ public class ShadowMap {
                 .setClamp(true)
                 .createVulkanImage();
         if (this.shadowSampler != VK_NULL_HANDLE) {
-            this.depthImage.setSampler(this.shadowSampler);
+            image.setSampler(this.shadowSampler);
         }
-        resetTracking();
+        return image;
+    }
+
+    private VulkanImage createFarDepthImage() {
+        VulkanImage image = VulkanImage.builder(FAR_RESOLUTION, FAR_RESOLUTION)
+                .setName("Hybrid ShadowMapFar")
+                .setFormat(DEPTH_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+        if (this.shadowSampler != VK_NULL_HANDLE) {
+            image.setSampler(this.shadowSampler);
+        }
+        return image;
+    }
+
+    private VulkanImage createColoredShadowImage(boolean skipFarColored) {
+        int dim = skipFarColored ? 1 : COLORED_RESOLUTION;
+        return VulkanImage.builder(dim, dim)
+                .setName("Hybrid ColoredShadowMap")
+                .setFormat(COLORED_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(true)
+                .setClamp(true)
+                .createVulkanImage();
     }
 
     public int getResolution() {

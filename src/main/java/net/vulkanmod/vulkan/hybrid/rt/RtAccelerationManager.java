@@ -288,6 +288,9 @@ public final class RtAccelerationManager {
         if (HybridConfig.useRtOmm()) {
             flags |= RtBufferUtil.RT_FLAG_USE_OMM;
         }
+        if (HybridConfig.isRtFullSun()) {
+            flags |= RtBufferUtil.RT_FLAG_FULL_SUN;
+        }
         return flags;
     }
 

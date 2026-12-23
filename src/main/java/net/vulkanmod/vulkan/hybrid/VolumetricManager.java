@@ -9,6 +9,7 @@ import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
@@ -16,6 +17,8 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
@@ -89,6 +92,8 @@ public class VolumetricManager {
     private ImageDescriptor fOutFroxelDesc;
     private ImageDescriptor fVoxelOccDesc;
     private ImageDescriptor fShadowFarDesc;
+    private AccelerationStructureDescriptor fTlasDesc;
+    private boolean froxelPipelineRtEnabled = false;
 
     private ComputePipeline froxelRaymarchPipeline;
     private StorageBufferDescriptor rParamsDesc;
@@ -208,22 +213,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.cNoiseDesc)
                 .build();
 
-        this.fParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.fShadowDesc = new ImageDescriptor(1, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fInFroxelDesc = new ImageDescriptor(2, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fOutFroxelDesc = new ImageDescriptor(3, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.fVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fShadowFarDesc = new ImageDescriptor(5, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-
-        this.froxelInjectPipeline = ComputePipeline.builder("froxel_inject")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
-                .addStorageBuffer(this.fParamsDesc)
-                .addImageDescriptor(this.fShadowDesc)
-                .addImageDescriptor(this.fInFroxelDesc)
-                .addImageDescriptor(this.fOutFroxelDesc)
-                .addImageDescriptor(this.fVoxelOccDesc)
-                .addImageDescriptor(this.fShadowFarDesc)
-                .build();
+        buildFroxelInjectPipeline();
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rInFroxelRawDesc = new ImageDescriptor(1, "sampler3D", "inFroxelRaw", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -266,6 +256,37 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mVoxelOccDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
+    }
+
+    private void buildFroxelInjectPipeline() {
+        this.froxelInjectPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelInjectPipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        this.froxelPipelineRtEnabled = useRt;
+
+        this.fParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.fShadowDesc = new ImageDescriptor(1, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fInFroxelDesc = new ImageDescriptor(2, "sampler3D", "inFroxelPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fOutFroxelDesc = new ImageDescriptor(3, "image3D", "outFroxelRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.fVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fShadowFarDesc = new ImageDescriptor(5, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("froxel_inject")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
+                .addStorageBuffer(this.fParamsDesc)
+                .addImageDescriptor(this.fShadowDesc)
+                .addImageDescriptor(this.fInFroxelDesc)
+                .addImageDescriptor(this.fOutFroxelDesc)
+                .addImageDescriptor(this.fVoxelOccDesc)
+                .addImageDescriptor(this.fShadowFarDesc);
+        if (useRt) {
+            this.fTlasDesc = new AccelerationStructureDescriptor(6, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addAccelerationStructure(this.fTlasDesc);
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+        } else {
+            this.fTlasDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+        }
+        this.froxelInjectPipeline = builder.build();
     }
 
     public void resize(int newRenderWidth, int newRenderHeight) {
@@ -408,7 +429,8 @@ public class VolumetricManager {
             VkCommandBuffer cmd,
             int frameIndex,
             ShadowMap shadowMap,
-            VoxelWorldManager voxelWorld
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null) {
@@ -421,6 +443,11 @@ public class VolumetricManager {
         this.fOutFroxelDesc.setImage(this.froxelRaw[this.ping]);
         this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
         this.fShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
+        if (this.fTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.fTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
 
         this.froxelInjectPipeline.dispatch(cmd, frameIndex, FROXEL_X / 8, FROXEL_Y / 8, FROXEL_Z / 4);
     }
@@ -439,6 +466,9 @@ public class VolumetricManager {
     }
 
     public void rebuildPipelinesForRt() {
+        if (this.froxelPipelineRtEnabled != HybridConfig.isRtActive()) {
+            buildFroxelInjectPipeline();
+        }
         if (this.blockFog != null) {
             this.blockFog.rebuildPipelinesForRt();
         }

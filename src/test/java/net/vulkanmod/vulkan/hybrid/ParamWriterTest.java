@@ -23,8 +23,8 @@ class ParamWriterTest {
             ParamWriter writer = new ParamWriter();
             Matrix4f id = new Matrix4f().identity();
 
-            // DirectLightManager.PARAMS_BYTES = 352
-            assertEquals(352, DirectLightManager.PARAMS_BYTES);
+            // DirectLightManager.PARAMS_BYTES = 368
+            assertEquals(368, DirectLightManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -39,10 +39,11 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putMat4(id)
                     .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
                     .finish(DirectLightManager.PARAMS_BYTES);
 
-            // GiManager.PARAMS_BYTES = 336
-            assertEquals(336, GiManager.PARAMS_BYTES);
+            // GiManager.PARAMS_BYTES = 352
+            assertEquals(352, GiManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -56,10 +57,11 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putIVec4(1720, 720, 860, 360)
                     .putIVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
                     .finish(GiManager.PARAMS_BYTES);
 
-            // VolumetricManager.PARAMS_BYTES = 528
-            assertEquals(528, VolumetricManager.PARAMS_BYTES);
+            // VolumetricManager.PARAMS_BYTES = 544
+            assertEquals(544, VolumetricManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -81,6 +83,7 @@ class ParamWriterTest {
                     .putVec4(40.0f, 0, 0, 0)
                     .putVec4(0, 0, 0, 0)
                     .putMat4(id)
+                    .putVec4(0, 0, 0, 0)
                     .putVec4(0, 0, 0, 0)
                     .finish(VolumetricManager.PARAMS_BYTES);
 

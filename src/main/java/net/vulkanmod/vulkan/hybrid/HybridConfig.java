@@ -415,6 +415,18 @@ public final class HybridConfig {
 		return ENABLED && DeviceManager.rayQuerySupported && RT_MODE != RtMode.OFF;
 	}
 
+	public static boolean isRtFullSun() {
+		return isRtActive() && RT_MODE == RtMode.FULL;
+	}
+
+	public static boolean skipFarAndColoredShadows() {
+		return isRtActive();
+	}
+
+	public static boolean skipNearShadowMap() {
+		return isRtFullSun();
+	}
+
 	public static boolean useRtPositionFetch() {
 		return isRtActive() && RT_POSITION_FETCH && DeviceManager.rtCapabilities.positionFetchSupported();
 	}

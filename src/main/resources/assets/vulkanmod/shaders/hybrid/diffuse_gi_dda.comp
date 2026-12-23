@@ -100,13 +100,16 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        float tMax = rtClipTMaxToTargetVoxel(startWin, rayDir, lightPosWin, totalDist - 0.05);
+        if (tMax <= 0.002) {
+            return vec3(1.0);
+        }
         vec3 startCamRel = startWin - params.voxelCamOffset.xyz;
         vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
-        float tMax = max(totalDist - 0.12, 0.01);
-        if (rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
-            return vec3(0.0);
-        }
-        return rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_LEAVES) ? vec3(0.45) : vec3(1.0);
+        return rtTraceVisibilityTuring(
+            voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, 0.002, tMax,
+            rtFlags & ~RT_FLAG_HAS_COLORED_GLASS,
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
     float targetDist = totalDist - 0.10;
@@ -284,6 +287,12 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
         return sky;
     }
 
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
+        return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
+    }
+#endif
+
     // Verify rays exiting the 128^3 voxel box against the shadow map so cave rays exiting the
     // sides (or distant cave walls near/past the 64m voxel boundary) never leak daytime sky.
     bool exitedTopOrOpenSky = (p.y >= 127.5) || (exitedBox && rayDir.y > 0.08);
@@ -418,7 +427,14 @@ vec3 traceDiffuseRay(
                     ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
                     : max(dot(surfN, sunDir), 0.0);
                 if (ndotl > 0.0) {
-                    float vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
+                    float vis;
+                    if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
+                        vis = rtIsOccludedOpaque(
+                            originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
+                            0.005, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                    } else {
+                        vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
+                    }
                     float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
                     directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
                 }

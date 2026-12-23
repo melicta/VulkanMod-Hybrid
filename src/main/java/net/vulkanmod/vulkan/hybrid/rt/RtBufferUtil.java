@@ -34,6 +34,7 @@ public final class RtBufferUtil {
     public static final int RT_FLAG_POSITION_FETCH = 1 << 1;
     public static final int RT_FLAG_HAS_COLORED_GLASS = 1 << 2;
     public static final int RT_FLAG_USE_OMM = 1 << 3;
+    public static final int RT_FLAG_FULL_SUN = 1 << 4;
 
     private RtBufferUtil() {}
 

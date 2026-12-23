@@ -162,6 +162,17 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     float rawNdotL = dot(N, sunDir);
     float ndotl = max(rawNdotL, 0.0);
     bool backlitFoliage = (matId == 2u || matId == 5u) && rawNdotL <= 0.0;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    vec3 toCam = -camRelPos / max(dist, 1e-4);
+    float camPull = clamp(0.015 + dist * 0.0005, 0.015, 0.045);
+    vec3 rtSunOrigTlas = camRelPos + (backlitFoliage ? sunDir : N) * 0.03 + toCam * camPull + params.tlasCamOffset.xyz;
+    if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
+        return rtEvalSunShadowTuring(
+            voxelOccupancy, voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0, rtFlags,
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, outColorTint);
+    }
+#endif
     float biasDist = (0.035 + 0.0003 * dist) * (1.25 - 0.55 * ndotl);
     vec3 biasedPos = camRelPos + (backlitFoliage ? sunDir : N) * biasDist;
     vec4 sc = params.shadowVP * vec4(biasedPos, 1.0);
@@ -169,6 +180,13 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
 
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+        if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+            return rtEvalSunShadowTuring(
+                voxelOccupancy, voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0, rtFlags,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, outColorTint);
+        }
+#endif
         return sampleShadowFar3x3(biasedPos, N, ndotl, skyLight, matId, fallback);
     }
 
@@ -264,12 +282,35 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     }
 
     float borderBlend = smoothstep(0.88, 1.0, edgeDist);
-    float borderTarget = (borderBlend > 0.001)
-            ? sampleShadowFar3x3(biasedPos, N, ndotl, skyLight, matId, fallback)
-            : vis;
-    if (params.renderSize.w != 0 && vis > 0.001) {
-        vec3 cTint = texture(coloredShadowMap, baseUV).rgb;
-        outColorTint = mix(cTint, vec3(1.0), borderBlend);
+    float borderTarget = vis;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        bool hasGlassTint = false;
+        if (borderBlend > 0.001) {
+            vec3 borderTint;
+            borderTarget = rtEvalSunShadowTuring(
+                voxelOccupancy, voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0, rtFlags,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, borderTint);
+            if (borderTarget > 0.001) {
+                outColorTint = borderTint;
+                hasGlassTint = true;
+            }
+        }
+        if (!hasGlassTint && vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+            outColorTint = rtEvalGlassSunTint(
+                voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+        }
+    } else
+#endif
+    {
+        borderTarget = (borderBlend > 0.001)
+                ? sampleShadowFar3x3(biasedPos, N, ndotl, skyLight, matId, fallback)
+                : vis;
+        if (params.renderSize.w != 0 && vis > 0.001) {
+            vec3 cTint = texture(coloredShadowMap, baseUV).rgb;
+            outColorTint = mix(cTint, vec3(1.0), borderBlend);
+        }
     }
     return mix(vis, borderTarget, borderBlend);
 }
@@ -294,10 +335,15 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
             return vec3(1.0);
         }
         vec3 rtDir = rayDelta / rayDist;
+        vec3 originWin = originCamRel + params.voxelCamOffset.xyz;
+        vec3 lightPosWin = lightPosCamRel + params.voxelCamOffset.xyz;
+        float tMax = rtClipTMaxToTargetVoxel(originWin, rtDir, lightPosWin, rayDist - 0.05);
+        if (tMax <= 0.001) {
+            return vec3(1.0);
+        }
         vec3 originTlas = originCamRel + params.tlasCamOffset.xyz;
-        float tMax = max(rayDist - 0.12, 0.005);
         return rtTraceVisibilityTuring(
-            voxelAlbedoEmit, originTlas, rtDir, 0.001, tMax,
+            voxelOccupancy, voxelAlbedoEmit, originTlas, rtDir, 0.001, tMax,
             rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
@@ -400,7 +446,9 @@ bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
         vec3 toCam = -startCamRel / max(camDist, 1e-4);
         float camPull = clamp(0.015 + camDist * 0.0005, 0.015, 0.045);
         vec3 originTlas = startCamRel + N * 0.025 + toCam * camPull + params.tlasCamOffset.xyz;
-        return rtIsOccludedOpaque(originTlas, sunDir, 0.001, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY);
+        return rtIsSolidOrOpaqueCutoutOccluded(
+            voxelOccupancy, originTlas, sunDir, 0.001, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
     ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));

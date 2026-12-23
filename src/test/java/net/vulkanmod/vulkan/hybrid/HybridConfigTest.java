@@ -1,6 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.config.Config;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -279,6 +280,7 @@ class HybridConfigTest {
         assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("off"));
         assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("false"));
         assertEquals(HybridConfig.RtMode.OFF, HybridConfig.RtMode.parse("none"));
+        assertEquals(HybridConfig.RtMode.FULL, HybridConfig.RtMode.parse("full"));
         assertEquals(HybridConfig.RtMode.FULL, HybridConfig.RtMode.parse("FULL"));
         assertEquals(HybridConfig.RtMode.FULL, HybridConfig.RtMode.parse("rt_sun"));
 
@@ -295,5 +297,51 @@ class HybridConfigTest {
         assertTrue(config.hybridRtPositionFetch);
         assertEquals("auto", config.hybridRtOmm);
         assertFalse(config.hybridRtAsyncBuild);
+    }
+
+    @Test
+    void rtShadowSkipHelpersTrackModeAndAvailability() {
+        boolean prevEnabled = HybridConfig.ENABLED;
+        boolean prevRayQuery = DeviceManager.rayQuerySupported;
+        HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
+        try {
+            HybridConfig.ENABLED = true;
+            DeviceManager.rayQuerySupported = true;
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
+            assertFalse(HybridConfig.isRtActive());
+            assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.skipFarAndColoredShadows());
+            assertFalse(HybridConfig.skipNearShadowMap());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
+            assertTrue(HybridConfig.isRtActive());
+            assertFalse(HybridConfig.isRtFullSun());
+            assertTrue(HybridConfig.skipFarAndColoredShadows());
+            assertFalse(HybridConfig.skipNearShadowMap());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.FULL;
+            assertTrue(HybridConfig.isRtActive());
+            assertTrue(HybridConfig.isRtFullSun());
+            assertTrue(HybridConfig.skipFarAndColoredShadows());
+            assertTrue(HybridConfig.skipNearShadowMap());
+
+            DeviceManager.rayQuerySupported = false;
+            assertFalse(HybridConfig.isRtActive());
+            assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.skipFarAndColoredShadows());
+            assertFalse(HybridConfig.skipNearShadowMap());
+
+            DeviceManager.rayQuerySupported = true;
+            HybridConfig.ENABLED = false;
+            assertFalse(HybridConfig.isRtActive());
+            assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.skipFarAndColoredShadows());
+            assertFalse(HybridConfig.skipNearShadowMap());
+        } finally {
+            HybridConfig.ENABLED = prevEnabled;
+            DeviceManager.rayQuerySupported = prevRayQuery;
+            HybridConfig.RT_MODE = prevMode;
+        }
     }
 }
