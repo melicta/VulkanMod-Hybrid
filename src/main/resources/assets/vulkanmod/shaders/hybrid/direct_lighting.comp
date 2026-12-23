@@ -284,10 +284,20 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, vec3 lightPosCamRel) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        vec3 originTlas = startCamRel + N * 0.06 + params.tlasCamOffset.xyz;
-        float tMax = max(totalDist - 0.12, 0.01);
+        float camDist = length(startCamRel);
+        vec3 toCam = -startCamRel / max(camDist, 1e-4);
+        float camPull = clamp(0.015 + camDist * 0.0005, 0.015, 0.045);
+        vec3 originCamRel = startCamRel + N * 0.025 + toCam * camPull;
+        vec3 rayDelta = lightPosCamRel - originCamRel;
+        float rayDist = length(rayDelta);
+        if (rayDist <= 0.15) {
+            return vec3(1.0);
+        }
+        vec3 rtDir = rayDelta / rayDist;
+        vec3 originTlas = originCamRel + params.tlasCamOffset.xyz;
+        float tMax = max(rayDist - 0.12, 0.005);
         return rtTraceVisibilityTuring(
-            voxelAlbedoEmit, originTlas, rayDir, 0.04, tMax,
+            voxelAlbedoEmit, originTlas, rtDir, 0.001, tMax,
             rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
@@ -386,8 +396,11 @@ bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        vec3 originTlas = startCamRel + N * 0.06 + params.tlasCamOffset.xyz;
-        return rtIsOccludedOpaque(originTlas, sunDir, 0.04, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY);
+        float camDist = length(startCamRel);
+        vec3 toCam = -startCamRel / max(camDist, 1e-4);
+        float camPull = clamp(0.015 + camDist * 0.0005, 0.015, 0.045);
+        vec3 originTlas = startCamRel + N * 0.025 + toCam * camPull + params.tlasCamOffset.xyz;
+        return rtIsOccludedOpaque(originTlas, sunDir, 0.001, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY);
     }
 #endif
     ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));

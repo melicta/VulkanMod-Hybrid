@@ -1,6 +1,18 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
+layout (binding = 7) uniform accelerationStructureEXT tlas;
+#define RT_META_BINDING 9
+#endif
 
+#include "hybrid/rt_common.glsl"
+#include "hybrid/rt_hit_fetch.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
@@ -65,6 +77,18 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
         return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 startCamRel = startWin - params.voxelCamOffset.xyz;
+        vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
+        float tMax = max(totalDist - 0.12, 0.01);
+        if (rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
+            return vec3(0.0);
+        }
+        return rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_LEAVES) ? vec3(0.45) : vec3(1.0);
+    }
+#endif
     float targetDist = totalDist - 0.10;
     ivec3 targetVoxel = ivec3(floor(lightPosWin));
 
@@ -222,40 +246,178 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     return selRad * ((wSum / selW) * energyScale * vis);
 }
 
-vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
-    vec3 invDir = safeInvDir(rayDir);
-    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, inout uint rng) {
     ivec3 originMod = params.voxelOriginMod.xyz;
-    ivec3 brickOriginMod = originMod >> 2;
-    ivec3 lastBrick = ivec3(-9999);
-    uint brickMask = 0u;
-
-    vec3 p = startWin + rayDir * 0.04;
-    vec3 hitNormal = -rayDir;
     vec3 rayTint = vec3(1.0);
+    vec3 p = startWin + rayDir * 0.04;
     bool exitedBox = false;
     bool didHit = false;
     vec3 hitP = p;
-    vec3 surfN = hitNormal;
+    vec3 surfN = -rayDir;
     ivec3 hitTexCoord = ivec3(0);
     uint hitVType = 0u;
 
-    for (int stepIdx = 0; stepIdx < 24; ++stepIdx) {
-        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
-            exitedBox = true;
-            break;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 startCamRel = startWin - params.voxelCamOffset.xyz;
+        vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
+        RtHitInfo hit;
+        bool didHitRt = rtTraceDetailedOpaque(originTlas, rayDir, 0.002, 48.0,
+                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
+        if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+            float glassT;
+            if (rtTraceClosestOpaque(originTlas, rayDir, 0.002, didHitRt ? hit.hitT : 48.0, RT_MASK_GLASS, glassT)) {
+                vec3 glassWin = startWin + rayDir * glassT;
+                if (all(greaterThanEqual(glassWin, vec3(0.0))) && all(lessThan(glassWin, vec3(128.0)))) {
+                    ivec3 gTc = (ivec3(floor(glassWin)) + originMod) & 127;
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, gTc, 0).rgb;
+                    rayTint *= mix(vec3(1.0), glassCol, 0.82);
+                }
+            }
         }
 
-        ivec3 vCoord = ivec3(floor(p));
-        ivec3 bCoord = vCoord >> 2;
-        if (bCoord != lastBrick) {
-            lastBrick = bCoord;
-            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        // Preserve O(1) water attenuation so sunlit submerged surfaces never leak full sunlight into air IRC cells.
+        if (isVoxelWaterOcc(startOcc)) {
+            rayTint *= vec3(0.45, 0.72, 0.84);
         }
 
-        if ((brickMask & 1u) == 0u) {
-            vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
-            vec3 tMax = (nextBrick - p) * invDir;
+        if (didHitRt) {
+            vec3 hitCamRel = startCamRel + rayDir * hit.hitT;
+            vec3 hitWin = hitCamRel + params.voxelCamOffset.xyz;
+            surfN = hit.normal;
+            vec3 midWin = mix(startWin, hitWin, 0.5);
+            if (all(greaterThanEqual(midWin, vec3(0.0))) && all(lessThan(midWin, vec3(128.0)))) {
+                uint midOcc = texelFetch(voxelOccupancy, (ivec3(floor(midWin)) + originMod) & 127, 0).r;
+                if (isVoxelWaterOcc(midOcc)) {
+                    rayTint *= vec3(0.45, 0.72, 0.84);
+                }
+            }
+            vec3 preHitWin = hitWin + surfN * 0.45;
+            if (all(greaterThanEqual(preHitWin, vec3(0.0))) && all(lessThan(preHitWin, vec3(128.0)))) {
+                uint preOcc = texelFetch(voxelOccupancy, (ivec3(floor(preHitWin)) + originMod) & 127, 0).r;
+                if (isVoxelWaterOcc(preOcc)) {
+                    rayTint *= vec3(0.45, 0.72, 0.84);
+                }
+            }
+            if (all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)))) {
+                vec3 sampleBlockWin = clamp(hitWin - surfN * 0.08, vec3(0.0), vec3(127.999));
+                vec4 ae = texelFetch(voxelAlbedoEmit, (ivec3(floor(sampleBlockWin)) + originMod) & 127, 0);
+                vec3 directSun = vec3(0.0);
+                if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
+                    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                    float ndotl = (hit.layer == 1u)
+                        ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                        : max(dot(surfN, sunDir), 0.0);
+                    if (ndotl > 0.0) {
+                        float vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, hitCamRel, surfN, 0.0, false);
+                        float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                        directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                    }
+                }
+                vec3 blockLight = evalLightGridDirect(hitWin + surfN * 0.05, surfN, hitCamRel, rng);
+                vec3 sampleWin = clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5));
+                vec3 prevBounce = (params.lightGridOriginCell.w != 0) ? (sampleIrcAirOnly(sampleWin, originMod) * 0.78) : vec3(0.0);
+                vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+                return (bounceReflectance(ae.rgb) * (directSun + blockLight + prevBounce) + emitGlow) * rayTint;
+            }
+            int dm = getDimMode();
+            if (dm == 1) return vec3(0.055, 0.016, 0.010) * rayTint;
+            if (dm == 2) return vec3(0.030, 0.024, 0.050) * rayTint;
+            return vec3(0.004, 0.005, 0.008) * rayTint;
+        }
+        p = startWin + rayDir * 48.0;
+        exitedBox = any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)));
+    } else
+#endif
+    {
+        vec3 invDir = safeInvDir(rayDir);
+        vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+        ivec3 brickOriginMod = originMod >> 2;
+        ivec3 lastBrick = ivec3(-9999);
+        uint brickMask = 0u;
+        vec3 hitNormal = -rayDir;
+
+        for (int stepIdx = 0; stepIdx < 24; ++stepIdx) {
+            if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+                exitedBox = true;
+                break;
+            }
+
+            ivec3 vCoord = ivec3(floor(p));
+            ivec3 bCoord = vCoord >> 2;
+            if (bCoord != lastBrick) {
+                lastBrick = bCoord;
+                brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+            }
+
+            if ((brickMask & 1u) == 0u) {
+                vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
+                vec3 tMax = (nextBrick - p) * invDir;
+                float dt = min(tMax.x, min(tMax.y, tMax.z));
+                if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+                    hitNormal = vec3(rayDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+                } else if (tMax.y <= tMax.z) {
+                    hitNormal = vec3(0.0, rayDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
+                } else {
+                    hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
+                }
+                p += rayDir * (max(dt, 0.001) + 1e-3);
+                continue;
+            }
+
+            if (vCoord != startVoxel) {
+                ivec3 texCoord = (vCoord + originMod) & 127;
+                uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
+                if (occ != 0u) {
+                    uint vType = (occ >> 28u) & 0xFu;
+                    if (vType == 7u) {
+                        vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                        rayTint *= mix(vec3(1.0), glassCol, 0.82);
+                    } else if (vType == 3u) {
+                        if (isVoxelWaterOcc(occ)) {
+                            // Attenuate IRC rays passing through water so sunlit submerged packed_ice keels
+                            // do not bounce 100% unattenuated sunlight into above-water air IRC cells.
+                            rayTint *= vec3(0.45, 0.72, 0.84);
+                            if (max(rayTint.r, max(rayTint.g, rayTint.b)) < 0.03) {
+                                break;
+                            }
+                        }
+                    } else {
+                        vec3 candHitP = p;
+                        vec3 candSurfN = hitNormal;
+                        bool subHit = true;
+                        if (vType == 5u || vType == 6u) {
+                            float subT;
+                            vec3 subN;
+                            subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
+                            if (subHit) {
+                                candHitP = p + rayDir * subT;
+                                candSurfN = subN;
+                            }
+                        } else if (vType == 8u) {
+                            float subT;
+                            vec3 subN;
+                            subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
+                            if (subHit) {
+                                candHitP = p + rayDir * subT;
+                                candSurfN = subN;
+                            }
+                        }
+                        if (subHit) {
+                            didHit = true;
+                            hitP = candHitP;
+                            surfN = candSurfN;
+                            hitTexCoord = texCoord;
+                            hitVType = vType;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            vec3 nextVoxel = vec3(vCoord) + dirStep;
+            vec3 tMax = (nextVoxel - p) * invDir;
             float dt = min(tMax.x, min(tMax.y, tMax.z));
             if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
                 hitNormal = vec3(rayDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
@@ -265,70 +427,7 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                 hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
             }
             p += rayDir * (max(dt, 0.001) + 1e-3);
-            continue;
         }
-
-        if (vCoord != startVoxel) {
-            ivec3 texCoord = (vCoord + originMod) & 127;
-            uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
-            if (occ != 0u) {
-                uint vType = (occ >> 28u) & 0xFu;
-                if (vType == 7u) {
-                    vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
-                    rayTint *= mix(vec3(1.0), glassCol, 0.82);
-                } else if (vType == 3u) {
-                    if (isVoxelWaterOcc(occ)) {
-                        // Attenuate IRC rays passing through water so sunlit submerged packed_ice keels
-                        // do not bounce 100% unattenuated sunlight into above-water air IRC cells.
-                        rayTint *= vec3(0.45, 0.72, 0.84);
-                        if (max(rayTint.r, max(rayTint.g, rayTint.b)) < 0.03) {
-                            break;
-                        }
-                    }
-                } else {
-                    vec3 candHitP = p;
-                    vec3 candSurfN = hitNormal;
-                    bool subHit = true;
-                    if (vType == 5u || vType == 6u) {
-                        float subT;
-                        vec3 subN;
-                        subHit = intersectSubVoxelAabb(p, invDir, vCoord, occ, hitNormal, subT, subN);
-                        if (subHit) {
-                            candHitP = p + rayDir * subT;
-                            candSurfN = subN;
-                        }
-                    } else if (vType == 8u) {
-                        float subT;
-                        vec3 subN;
-                        subHit = intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, hitNormal, subT, subN);
-                        if (subHit) {
-                            candHitP = p + rayDir * subT;
-                            candSurfN = subN;
-                        }
-                    }
-                    if (subHit) {
-                        didHit = true;
-                        hitP = candHitP;
-                        surfN = candSurfN;
-                        hitTexCoord = texCoord;
-                        hitVType = vType;
-                        break;
-                    }
-                }
-            }
-        }
-
-        vec3 nextVoxel = vec3(vCoord) + dirStep;
-        vec3 tMax = (nextVoxel - p) * invDir;
-        float dt = min(tMax.x, min(tMax.y, tMax.z));
-        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
-            hitNormal = vec3(rayDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
-        } else if (tMax.y <= tMax.z) {
-            hitNormal = vec3(0.0, rayDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
-        } else {
-            hitNormal = vec3(0.0, 0.0, rayDir.z >= 0.0 ? -1.0 : 1.0);
-        }
-        p += rayDir * (max(dt, 0.001) + 1e-3);
     }
 
     if (didHit) {
@@ -475,7 +574,7 @@ void main() {
     uint rng = hashUint(uint(vCoord.x) * 73856093u ^ uint(vCoord.y) * 19349663u ^ uint(vCoord.z) * 83492791u ^ uint(frameCounter) * 2654435761u);
     vec3 startWin = vec3(vCoord) + 0.5;
 
-    vec3 rad = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), rng);
+    vec3 rad = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), centerOcc, rng);
 
     float alpha = needsInit ? 1.0 : 0.06;
     vec3 prevSafe = sanitizeRgb(prevVal.rgb, 16.0);

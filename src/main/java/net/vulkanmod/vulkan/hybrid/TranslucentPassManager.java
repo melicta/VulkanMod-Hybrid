@@ -75,8 +75,10 @@ public class TranslucentPassManager {
     private GraphicsPipeline translucentPipeline;
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
+    private StorageBufferDescriptor sectionMetaDesc;
     private AccelerationStructureDescriptor tlasDesc;
     private boolean pipelineRtEnabled = false;
+    private boolean pipelinePosFetchEnabled = false;
     private long translucentAtlasSampler = 0L;
     private boolean warnedNoDualSrc = false;
 
@@ -159,16 +161,26 @@ public class TranslucentPassManager {
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         this.lightGridDesc = new StorageBufferDescriptor(10, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         boolean useRt = HybridConfig.isRtActive();
+        boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
         this.pipelineRtEnabled = useRt;
+        this.pipelinePosFetchEnabled = usePosFetch;
         List<AccelerationStructureDescriptor> asList = null;
         Map<String, String> defines;
+        StorageBufferDescriptor[] ssbos;
         if (useRt) {
             this.tlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT);
+            this.sectionMetaDesc = new StorageBufferDescriptor(18, "RtSectionMetaBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
             asList = List.of(this.tlasDesc);
-            defines = Map.of("HYBRID_USE_RT", "1");
+            defines = Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
+            );
+            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc};
         } else {
             this.tlasDesc = null;
-            defines = Map.of("HYBRID_USE_RT", "0");
+            this.sectionMetaDesc = null;
+            defines = Map.of("HYBRID_USE_RT", "0", "HYBRID_RT_POSITION_FETCH", "0");
+            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc};
         }
 
         this.translucentPipeline = PipelineManager.createHybridPipeline(
@@ -180,8 +192,7 @@ public class TranslucentPassManager {
                 MrtGbuffer.DEPTH_FORMAT,
                 asList,
                 defines,
-                this.lightsDesc,
-                this.lightGridDesc
+                ssbos
         );
         for (var desc : this.translucentPipeline.getImageDescriptors()) {
             if (desc.getBinding() == 5) {
@@ -191,7 +202,9 @@ public class TranslucentPassManager {
     }
 
     public void rebuildPipelineForRt() {
-        if (this.pipelineRtEnabled != HybridConfig.isRtActive()) {
+        boolean wantRt = HybridConfig.isRtActive();
+        boolean wantPosFetch = wantRt && HybridConfig.useRtPositionFetch();
+        if (this.pipelineRtEnabled != wantRt || this.pipelinePosFetchEnabled != wantPosFetch) {
             this.translucentPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentPipeline);
             createPipeline();
         }
@@ -346,6 +359,10 @@ public class TranslucentPassManager {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
             this.tlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
+        if (this.sectionMetaDesc != null) {
+            var metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
+            this.sectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
         }
 
         if (this.translucentAtlasSampler == 0L) {

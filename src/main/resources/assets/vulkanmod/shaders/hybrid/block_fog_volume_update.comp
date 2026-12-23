@@ -136,7 +136,7 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
         vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
         float tMax = max(totalDist - 0.08, 0.01);
         return rtTraceVisibilityTuring(
-            voxelAlbedoEmit, originTlas, rayDir, 0.02, tMax,
+            voxelAlbedoEmit, originTlas, rayDir, 0.001, tMax,
             rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif

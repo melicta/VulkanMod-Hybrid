@@ -98,6 +98,22 @@ class ShaderContractTest {
     }
 
     @Test
+    void rtHitFetchDefinesBdaContractsWithoutRayQueryParameterBug() throws IOException {
+        Path rtHitFetch = HYBRID_INCLUDES_DIR.resolve("rt_hit_fetch.glsl");
+        assertTrue(Files.isRegularFile(rtHitFetch), "Missing header: " + rtHitFetch);
+        String src = Files.readString(rtHitFetch);
+        assertTrue(src.contains("RtSectionVertexMeta"), "rt_hit_fetch.glsl must define RtSectionVertexMeta");
+        assertTrue(src.contains("RtTerrainVertexWords"), "rt_hit_fetch.glsl must define RtTerrainVertexWords");
+        assertTrue(src.contains("rtTraceDetailedOpaque"), "rt_hit_fetch.glsl must define rtTraceDetailedOpaque");
+        assertTrue(src.contains("rtSampleDistantSurface"), "rt_hit_fetch.glsl must define rtSampleDistantSurface");
+        assertTrue(src.contains("RT_META_BINDING"), "rt_hit_fetch.glsl must use RT_META_BINDING");
+        assertFalse(
+                Pattern.compile("\\b(bool|vec3|void|float)\\s+rt[A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
+                "rt_hit_fetch.glsl must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
+        );
+    }
+
+    @Test
     void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
         String src = Files.readString(PARAMS_GLSL);
         Map<String, Integer> expected = Map.of(

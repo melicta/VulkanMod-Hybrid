@@ -1,6 +1,18 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
+layout (binding = 15) uniform accelerationStructureEXT tlas;
+#define RT_META_BINDING 16
+#endif
 
+#include "hybrid/rt_common.glsl"
+#include "hybrid/rt_hit_fetch.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
@@ -38,6 +50,9 @@ layout (binding = 12) uniform sampler3D inIrc;
 
 layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outGiDiffuseHalf;
 layout (binding = 14) uniform sampler2D blockIrradiance;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+layout (binding = 17) uniform sampler2D blockAtlas;
+#endif
 
 const float SST_STEPS[6] = float[](0.12, 0.26, 0.46, 0.72, 1.05, 1.45);
 
@@ -82,6 +97,18 @@ vec3 traceWinVisibility(vec3 startWin, ivec3 startVoxel, vec3 lightPosWin) {
         return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 startCamRel = startWin - params.voxelCamOffset.xyz;
+        vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
+        float tMax = max(totalDist - 0.12, 0.01);
+        if (rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
+            return vec3(0.0);
+        }
+        return rtIsOccludedOpaque(originTlas, rayDir, 0.002, tMax, RT_MASK_LEAVES) ? vec3(0.45) : vec3(1.0);
+    }
+#endif
     float targetDist = totalDist - 0.10;
     ivec3 targetVoxel = ivec3(floor(lightPosWin));
 
@@ -287,7 +314,8 @@ vec3 traceDiffuseRay(
     float originBias = max(0.06, camDist * 0.0025);
     vec3 rayOrigin = camRelPos + N * originBias;
     vec3 rayDir = sampleCosineHemisphere(N, u1, u2);
-    if ((matId == 2u || matId == 5u) && subPick < 0.14) {
+    bool isBacklitFoliageRay = (matId == 2u || matId == 5u) && subPick < 0.14;
+    if (isBacklitFoliageRay) {
         rayDir = sampleCosineHemisphere(-N, u1, u2);
         rayOrigin = camRelPos - N * originBias;
     }
@@ -334,11 +362,114 @@ vec3 traceDiffuseRay(
         }
     }
 
-    // 2. 48-step Hierarchical Voxel DDA (cached supermask brick + voxelOccupancy + IRC)
+    // 2. Hybrid RT Core branch (Phase 2): hardware rayQuery with fast voxelAlbedoEmit inside +-64m
+    //    and BDA SectionVertexMetaBuffer distant hit-shading beyond +-64m up to 256m.
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    vec3 rayTint = vec3(1.0);
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 toCam = -camRelPos / max(camDist, 1e-4);
+        float camPull = clamp(0.015 + camDist * 0.0005, 0.015, 0.045);
+        vec3 rtOriginCamRel = isBacklitFoliageRay
+                ? rayOrigin
+                : (camRelPos + N * max(0.025, camDist * 0.0015) + toCam * camPull);
+        vec3 originTlas = rtOriginCamRel + params.tlasCamOffset.xyz;
+        RtHitInfo hit;
+        bool didHitRt = rtTraceDetailedOpaque(originTlas, rayDir, 0.001, 256.0,
+                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
+        if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+            float glassT;
+            if (rtTraceClosestOpaque(originTlas, rayDir, 0.001, didHitRt ? hit.hitT : 256.0, RT_MASK_GLASS, glassT)) {
+                vec3 glassWin = rtOriginCamRel + rayDir * glassT + params.voxelCamOffset.xyz;
+                if (all(greaterThanEqual(glassWin, vec3(0.0))) && all(lessThan(glassWin, vec3(128.0)))) {
+                    ivec3 gTc = (ivec3(floor(glassWin)) + originMod) & 127;
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, gTc, 0).rgb;
+                    rayTint *= mix(vec3(1.0), glassCol, 0.82);
+                }
+            }
+        }
+        if (!didHitRt) {
+            vec3 endWin = rtOriginCamRel + rayDir * 64.0 + params.voxelCamOffset.xyz;
+            return computeSkyGi(rayDir, endWin, true, skyLight) * rayTint;
+        }
+
+        vec3 hitCamRel = rtOriginCamRel + rayDir * hit.hitT;
+        vec3 hitWin = hitCamRel + params.voxelCamOffset.xyz;
+        vec3 surfN = hit.normal;
+        bool insideVoxelWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
+
+        if (insideVoxelWin) {
+            vec3 sampleBlockWin = clamp(hitWin - surfN * 0.08, vec3(0.0), vec3(127.999));
+            ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
+            vec4 ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
+            if (ae.r + ae.g + ae.b + ae.a < 1e-4) {
+                vec3 fbAlb;
+                float fbEmit;
+                uint fbMat;
+                if (rtSampleDistantSurface(hit, blockAtlas, fbAlb, fbEmit, fbMat)) {
+                    ae = vec4(fbAlb, fbEmit);
+                }
+            }
+            vec3 directSun = vec3(0.0);
+            if (getDimMode() == 0 && params.sunColorAndIntensity.w > 0.001) {
+                vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+                float ndotl = (hit.layer == 1u)
+                    ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                    : max(dot(surfN, sunDir), 0.0);
+                if (ndotl > 0.0) {
+                    float vis = isPointLitInShadowMap(shadowMap, params.shadowVP, getDimMode(), params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
+                    float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                }
+            }
+            vec3 blockLight = evalLightGridDirect(hitWin + surfN * 0.05, surfN, hitCamRel, rng);
+            vec3 sampleWin = clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5));
+            vec3 ircBounce = sampleIrcAirOnly(sampleWin, originMod) * 0.95;
+            vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+            return (bounceReflectance(ae.rgb) * (directSun + blockLight + ircBounce) + emitGlow) * rayTint;
+        }
+
+        // Distant hit (> +-64m): fetch vertex UV/color/emission via SectionVertexMetaBuffer BDA.
+        vec3 albedoLin = vec3(0.28, 0.32, 0.36);
+        float emitNorm = 0.0;
+        uint hitMatId = 1u;
+        rtSampleDistantSurface(hit, blockAtlas, albedoLin, emitNorm, hitMatId);
+
+        int dimMode = getDimMode();
+        vec3 directSun = vec3(0.0);
+        if (dimMode == 0 && params.sunColorAndIntensity.w > 0.001) {
+            vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+            float ndotl = (hit.layer == 1u)
+                ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                : max(dot(surfN, sunDir), 0.0);
+            if (ndotl > 0.0) {
+                bool sunOcc = rtIsOccludedOpaque(originTlas + rayDir * hit.hitT + surfN * 0.10, sunDir,
+                        0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
+                float vis = sunOcc ? 0.0 : 1.0;
+                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
+                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+            }
+        }
+        vec3 distAmb;
+        if (dimMode == 1) {
+            distAmb = vec3(0.055, 0.018, 0.012);
+        } else if (dimMode == 2) {
+            distAmb = vec3(0.030, 0.024, 0.050);
+        } else {
+            float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+            distAmb = mix(vec3(0.025, 0.038, 0.075), vec3(0.14, 0.20, 0.30), dayFactor)
+                    * (0.45 + 0.55 * max(surfN.y, 0.0));
+        }
+        vec3 emitGlow = albedoLin * (emitNorm * 2.5);
+        return (bounceReflectance(albedoLin) * (directSun + distAmb) + emitGlow) * rayTint;
+    }
+#endif
+
+    // 3. 48-step Hierarchical Voxel DDA fallback (cached supermask brick + voxelOccupancy + IRC)
     // Start immediately from 0.06 (NOT lastSstT=1.45) so adjacent walls 0.1..1.45m away are never skipped!
     vec3 invDir = safeInvDir(rayDir);
     vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
-    ivec3 originMod = params.voxelOriginMod.xyz;
     ivec3 brickOriginMod = originMod >> 2;
     ivec3 startVoxel = ivec3(floor(camRelPos - N * 0.02 + params.voxelCamOffset.xyz));
     ivec3 lastBrick = ivec3(-9999);
@@ -352,7 +483,6 @@ vec3 traceDiffuseRay(
     vec3 surfN = hitNormal;
     ivec3 hitTexCoord = ivec3(0);
     uint hitVType = 0u;
-    vec3 rayTint = vec3(1.0);
 
     for (int iter = 0; iter < 48; ++iter) {
         if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {

@@ -21,7 +21,7 @@
     vec4 farShadowCamOffset; \
     vec4 tlasCamOffset;
 
-// GiManager.PARAMS_BYTES = 336
+// GiManager.PARAMS_BYTES = 352
 #define HYBRID_GI_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 currJitteredVP; \
@@ -34,7 +34,8 @@
     ivec4 voxelOriginMod; \
     ivec4 lightGridOriginCell; \
     ivec4 renderAndGiSize; \
-    ivec4 originSecDelta;
+    ivec4 originSecDelta; \
+    vec4 tlasCamOffset;
 
 // VolumetricManager.PARAMS_BYTES = 544
 #define HYBRID_VOLUMETRIC_PARAMS_FIELDS \

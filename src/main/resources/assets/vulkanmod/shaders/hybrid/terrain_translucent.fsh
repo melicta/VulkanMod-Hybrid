@@ -2,10 +2,17 @@
 #extension GL_GOOGLE_include_directive : enable
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
 layout (binding = 17) uniform accelerationStructureEXT tlas;
+#define RT_META_BINDING 18
 #endif
 
 #include "hybrid/rt_common.glsl"
+#include "hybrid/rt_hit_fetch.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
@@ -101,21 +108,41 @@ vec3 traceWaterVoxelRefl(vec3 originCamRel, vec3 R, float dayFactor, float skyLi
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        float hitT;
-        if (rtTraceClosestOpaque(originCamRel + TranslucentTlasOffset4.xyz, R, 0.08, 192.0,
-                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hitT)) {
+        float origDist = length(originCamRel);
+        vec3 toCam = -originCamRel / max(origDist, 1e-4);
+        vec3 rtOrigCamRel = originCamRel + toCam * 0.015;
+        vec3 originTlas = rtOrigCamRel + TranslucentTlasOffset4.xyz;
+        RtHitInfo hit;
+        if (rtTraceDetailedOpaque(originTlas, R, 0.005, 192.0,
+                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit)) {
             voxelSkyVis = 0.0;
-            vec3 hitCamRel = originCamRel + R * hitT;
+            vec3 hitCamRel = rtOrigCamRel + R * hit.hitT;
             vec3 hitWin = hitCamRel + VoxelCamOffset.xyz;
             float amb = 0.055 * mix(0.12, 1.0, dayFactor) * smoothstep(0.0, 0.45, skyLight) + 0.008;
-            if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
-                ivec3 tc = (ivec3(floor(hitWin)) + ivec3(VoxelOriginMod.xyz)) & 127;
+            if (all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)))) {
+                vec3 sampleBlockWin = clamp(hitWin - hit.normal * 0.08, vec3(0.0), vec3(127.999));
+                ivec3 tc = (ivec3(floor(sampleBlockWin)) + ivec3(VoxelOriginMod.xyz)) & 127;
                 vec4 ae = texelFetch(VoxelAlbedoEmit, tc, 0);
-                vec3 irc = sampleIrcAir(hitCamRel, -R);
+                vec3 irc = sampleIrcAir(hitCamRel, hit.normal);
                 return ae.rgb * (amb + irc * 0.85) + ae.rgb * (ae.a * 1.4);
             }
-            // Distant off-screen terrain (>64m): soft horizon silhouette until Phase 2 BDA vertex table.
-            return vec3(0.28, 0.34, 0.42) * amb;
+            // Distant off-screen terrain (> +-64m): fetch atlas color & emission via BDA metadata table.
+            vec3 distAlb = vec3(0.28, 0.34, 0.42);
+            float distEmit = 0.0;
+            uint distMatId = 1u;
+            rtSampleDistantSurface(hit, Sampler0, distAlb, distEmit, distMatId);
+            vec3 distSun = vec3(0.0);
+            if (TranslucentEnvMeta4.z > 0.5 && SunColorAndElev.w > -0.15) {
+                vec3 sunDir = normalize(TranslucentSunDir4.xyz);
+                float ndotl = (hit.layer == 1u)
+                    ? (max(dot(hit.normal, sunDir), 0.0) * 0.80 + max(-dot(hit.normal, sunDir), 0.0) * 0.18)
+                    : max(dot(hit.normal, sunDir), 0.0);
+                if (ndotl > 0.0 && !rtIsOccludedOpaque(originTlas + R * hit.hitT + hit.normal * 0.10,
+                        sunDir, 0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY)) {
+                    distSun = SunColorAndElev.rgb * (ndotl * 0.45);
+                }
+            }
+            return distAlb * (amb + distSun) + distAlb * (distEmit * 1.4);
         }
         voxelSkyVis = 1.0;
         return vec3(0.0);
@@ -165,13 +192,19 @@ float traceWaterVoxelVis(vec3 startCamRel, vec3 targetCamRel) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        vec3 dir = delta / totalDist;
-        float tMax = max(totalDist - 0.12, 0.01);
-        vec3 originTlas = startCamRel + TranslucentTlasOffset4.xyz;
-        if (rtIsOccludedOpaque(originTlas, dir, 0.06, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
+        float origDist = length(startCamRel);
+        vec3 toCam = -startCamRel / max(origDist, 1e-4);
+        vec3 rtOrigCamRel = startCamRel + toCam * 0.015;
+        vec3 rayDelta = targetCamRel - rtOrigCamRel;
+        float rayDist = length(rayDelta);
+        if (rayDist <= 0.15) return 1.0;
+        vec3 dir = rayDelta / rayDist;
+        float tMax = max(rayDist - 0.12, 0.005);
+        vec3 originTlas = rtOrigCamRel + TranslucentTlasOffset4.xyz;
+        if (rtIsOccludedOpaque(originTlas, dir, 0.002, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
             return 0.0;
         }
-        return rtIsOccludedOpaque(originTlas, dir, 0.06, tMax, RT_MASK_LEAVES) ? 0.45 : 1.0;
+        return rtIsOccludedOpaque(originTlas, dir, 0.002, tMax, RT_MASK_LEAVES) ? 0.45 : 1.0;
     }
 #endif
     vec3 p = startCamRel + VoxelCamOffset.xyz;

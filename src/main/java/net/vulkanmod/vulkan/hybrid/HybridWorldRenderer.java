@@ -566,6 +566,9 @@ public class HybridWorldRenderer {
             if (this.directLightManager != null) {
                 this.directLightManager.rebuildPipelinesForRt();
             }
+            if (this.giManager != null) {
+                this.giManager.rebuildPipelinesForRt();
+            }
             if (this.volumetricManager != null) {
                 this.volumetricManager.rebuildPipelinesForRt();
             }
@@ -784,6 +787,7 @@ public class HybridWorldRenderer {
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
+                    this.rtAccelerationManager,
                     this.invCurrMVP,
                     this.currJitteredVP,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
@@ -840,7 +844,7 @@ public class HybridWorldRenderer {
                     this.directLightManager.dispatchTemporal(
                             cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
                     this.giManager.dispatchIrcUpdate(
-                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager);
+                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
                     this.volumetricManager.dispatchFroxelInject(
                             cmd, currentFrame, this.shadowMap, this.voxelWorldManager);
                     if (bfActive) {
@@ -909,6 +913,7 @@ public class HybridWorldRenderer {
                         this.shadowMap,
                         this.voxelWorldManager,
                         this.lightGridManager,
+                        this.rtAccelerationManager,
                         this.directLightManager.getSunIrradiance(),
                         this.directLightManager.getBlockIrradiance()
                 );

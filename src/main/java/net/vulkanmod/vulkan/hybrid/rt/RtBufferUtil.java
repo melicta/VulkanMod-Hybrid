@@ -28,6 +28,7 @@ public final class RtBufferUtil {
     public static final int MASK_LEAVES = 0x02;
     public static final int MASK_COLORED_GLASS = 0x04;
     public static final int MASK_ENTITY = 0x08;
+    public static final int ENTITY_INSTANCE_CUSTOM_INDEX = 0x00FFFFFF;
 
     public static final int RT_FLAG_ACTIVE = 1;
     public static final int RT_FLAG_POSITION_FETCH = 1 << 1;

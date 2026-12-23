@@ -205,7 +205,8 @@ public final class TlasBuilder {
                         case SectionBlasPool.LAYER_COLORED_GLASS -> RtBufferUtil.MASK_COLORED_GLASS;
                         default -> RtBufferUtil.MASK_SOLID;
                     };
-                    int slot = Math.max(0, blasPool.getEntrySlot(e));
+                    int rawSlot = blasPool.getEntrySlot(e);
+                    int slot = rawSlot >= 0 ? rawSlot : RtBufferUtil.ENTITY_INSTANCE_CUSTOM_INDEX;
 
                     float tx = (float) (secX * 16.0 - this.anchorX) + RtBufferUtil.SECTION_POS_OFFSET;
                     float ty = (float) (secY * 16.0 - this.anchorY) + RtBufferUtil.SECTION_POS_OFFSET;
@@ -244,7 +245,7 @@ public final class TlasBuilder {
                                 dstBase + (long) instanceCount * INSTANCE_SIZE,
                                 maxX - minX, maxY - minY, maxZ - minZ,
                                 minX, minY, minZ,
-                                0,
+                                RtBufferUtil.ENTITY_INSTANCE_CUSTOM_INDEX,
                                 RtBufferUtil.MASK_ENTITY,
                                 0,
                                 VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,

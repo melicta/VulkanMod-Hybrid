@@ -1,11 +1,16 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
@@ -13,6 +18,8 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
@@ -27,8 +34,8 @@ import static org.lwjgl.vulkan.VK10.*;
 public class GiManager {
 
     private static final int IRC_DIM = HybridConfig.VOXEL_VOLUME_DIM;
-    // 3 mat4 (192) + 5 vec4 (80) + 4 ivec4 (64) = 336 bytes
-    public static final int PARAMS_BYTES = 336;
+    // 3 mat4 (192) + 5 vec4 (80) + 4 ivec4 (64) + vec4 tlasCamOffset (16) = 352 bytes
+    public static final int PARAMS_BYTES = 352;
     private static final int PREFILTER_PARAMS_BYTES = 32;
 
     private int renderWidth;
@@ -54,6 +61,8 @@ public class GiManager {
     private ImageDescriptor iVoxelMaskDesc;
     private ImageDescriptor iShadowDesc;
     private ImageDescriptor iIoIrcDesc;
+    private AccelerationStructureDescriptor iTlasDesc;
+    private StorageBufferDescriptor iSectionMetaDesc;
 
     private ComputePipeline diffusePipeline;
     private StorageBufferDescriptor gParamsDesc;
@@ -71,6 +80,11 @@ public class GiManager {
     private ImageDescriptor gVoxelMaskDesc;
     private ImageDescriptor gIrcDesc;
     private ImageDescriptor gOutGiDesc;
+    private AccelerationStructureDescriptor gTlasDesc;
+    private StorageBufferDescriptor gSectionMetaDesc;
+    private ImageDescriptor gBlockAtlasDesc;
+    private boolean pipelinesRtEnabled = false;
+    private boolean pipelinesPosFetchEnabled = false;
 
     private ComputePipeline prefilterPipeline;
     private StorageBufferDescriptor pParamsDesc;
@@ -142,18 +156,7 @@ public class GiManager {
         this.iVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iShadowDesc = new ImageDescriptor(6, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iIoIrcDesc = new ImageDescriptor(8, "image3D", "ioIrc", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-
-        this.ircPipeline = ComputePipeline.builder("irc_update")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/irc_update.comp")
-                .addStorageBuffer(this.iParamsDesc)
-                .addStorageBuffer(this.iLightsDesc)
-                .addStorageBuffer(this.iLightGridDesc)
-                .addImageDescriptor(this.iVoxelOccDesc)
-                .addImageDescriptor(this.iVoxelAlbedoDesc)
-                .addImageDescriptor(this.iVoxelMaskDesc)
-                .addImageDescriptor(this.iShadowDesc)
-                .addImageDescriptor(this.iIoIrcDesc)
-                .build();
+        buildIrcPipeline();
 
         this.gParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.gLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -170,25 +173,7 @@ public class GiManager {
         this.gVoxelMaskDesc = new ImageDescriptor(11, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gIrcDesc = new ImageDescriptor(12, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gOutGiDesc = new ImageDescriptor(13, "image2D", "outGiDiffuseHalf", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-
-        this.diffusePipeline = ComputePipeline.builder("diffuse_gi_dda")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/diffuse_gi_dda.comp")
-                .addStorageBuffer(this.gParamsDesc)
-                .addStorageBuffer(this.gLightsDesc)
-                .addStorageBuffer(this.gLightGridDesc)
-                .addImageDescriptor(this.gDepthDesc)
-                .addImageDescriptor(this.gNormalDesc)
-                .addImageDescriptor(this.gAlbedoDesc)
-                .addImageDescriptor(this.gEmissiveDesc)
-                .addImageDescriptor(this.gDirectDesc)
-                .addImageDescriptor(this.gBlockDirectDesc)
-                .addImageDescriptor(this.gShadowDesc)
-                .addImageDescriptor(this.gVoxelOccDesc)
-                .addImageDescriptor(this.gVoxelAlbedoDesc)
-                .addImageDescriptor(this.gVoxelMaskDesc)
-                .addImageDescriptor(this.gIrcDesc)
-                .addImageDescriptor(this.gOutGiDesc)
-                .build();
+        buildDiffusePipeline();
 
         this.pParamsDesc = new StorageBufferDescriptor(0, "PrefilterParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.pDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -204,6 +189,91 @@ public class GiManager {
                 .addImageDescriptor(this.pInGiDesc)
                 .addImageDescriptor(this.pOutGiPrefDesc)
                 .build();
+    }
+
+    private void buildIrcPipeline() {
+        this.ircPipeline = HybridResourceUtil.cleanUpPipeline(this.ircPipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
+        this.pipelinesRtEnabled = useRt;
+        this.pipelinesPosFetchEnabled = usePosFetch;
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("irc_update")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/irc_update.comp")
+                .addStorageBuffer(this.iParamsDesc)
+                .addStorageBuffer(this.iLightsDesc)
+                .addStorageBuffer(this.iLightGridDesc)
+                .addImageDescriptor(this.iVoxelOccDesc)
+                .addImageDescriptor(this.iVoxelAlbedoDesc)
+                .addImageDescriptor(this.iVoxelMaskDesc)
+                .addImageDescriptor(this.iShadowDesc)
+                .addImageDescriptor(this.iIoIrcDesc);
+        if (useRt) {
+            this.iTlasDesc = new AccelerationStructureDescriptor(7, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.iSectionMetaDesc = new StorageBufferDescriptor(9, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addAccelerationStructure(this.iTlasDesc);
+            builder.addStorageBuffer(this.iSectionMetaDesc);
+            builder.setShaderDefines(Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
+            ));
+        } else {
+            this.iTlasDesc = null;
+            this.iSectionMetaDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0", "HYBRID_RT_POSITION_FETCH", "0"));
+        }
+        this.ircPipeline = builder.build();
+    }
+
+    private void buildDiffusePipeline() {
+        this.diffusePipeline = HybridResourceUtil.cleanUpPipeline(this.diffusePipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("diffuse_gi_dda")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/diffuse_gi_dda.comp")
+                .addStorageBuffer(this.gParamsDesc)
+                .addStorageBuffer(this.gLightsDesc)
+                .addStorageBuffer(this.gLightGridDesc)
+                .addImageDescriptor(this.gDepthDesc)
+                .addImageDescriptor(this.gNormalDesc)
+                .addImageDescriptor(this.gAlbedoDesc)
+                .addImageDescriptor(this.gEmissiveDesc)
+                .addImageDescriptor(this.gDirectDesc)
+                .addImageDescriptor(this.gBlockDirectDesc)
+                .addImageDescriptor(this.gShadowDesc)
+                .addImageDescriptor(this.gVoxelOccDesc)
+                .addImageDescriptor(this.gVoxelAlbedoDesc)
+                .addImageDescriptor(this.gVoxelMaskDesc)
+                .addImageDescriptor(this.gIrcDesc)
+                .addImageDescriptor(this.gOutGiDesc);
+        if (useRt) {
+            this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.gBlockAtlasDesc = new ImageDescriptor(17, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            builder.addAccelerationStructure(this.gTlasDesc);
+            builder.addStorageBuffer(this.gSectionMetaDesc);
+            builder.addImageDescriptor(this.gBlockAtlasDesc);
+            builder.setShaderDefines(Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
+            ));
+        } else {
+            this.gTlasDesc = null;
+            this.gSectionMetaDesc = null;
+            this.gBlockAtlasDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0", "HYBRID_RT_POSITION_FETCH", "0"));
+        }
+        this.diffusePipeline = builder.build();
+    }
+
+    public void rebuildPipelinesForRt() {
+        boolean wantRt = HybridConfig.isRtActive();
+        boolean wantPosFetch = wantRt && HybridConfig.useRtPositionFetch();
+        if (this.pipelinesRtEnabled != wantRt || this.pipelinesPosFetchEnabled != wantPosFetch) {
+            buildIrcPipeline();
+            buildDiffusePipeline();
+        }
     }
 
     public void resize(int newRenderWidth, int newRenderHeight) {
@@ -241,6 +311,7 @@ public class GiManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
             double camX, double camY, double camZ,
@@ -264,7 +335,7 @@ public class GiManager {
             this.hasIrcHistory = false;
         }
 
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager,
                 invCurrMVP, currJitteredVP, camX, camY, camZ, timeSec, dimMode, nightVisionScale);
 
         int dSecX = this.hasIrcHistory ? (voxelWorld.getOriginSecX() - this.prevOriginSecX) : 0;
@@ -283,7 +354,8 @@ public class GiManager {
             int frameIndex,
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -297,6 +369,15 @@ public class GiManager {
         this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.iShadowDesc.setImage(shadowMap.getDepthImage());
         this.iIoIrcDesc.setImage(this.ircVolume);
+        if (this.iTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.iTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
+        if (this.iSectionMetaDesc != null) {
+            StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
+            this.iSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+        }
 
         int ircGz = this.pendingIrcFullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
         this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
@@ -315,6 +396,7 @@ public class GiManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             VulkanImage directIrradiance,
             VulkanImage blockIrradiance
     ) {
@@ -342,6 +424,27 @@ public class GiManager {
         this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.gIrcDesc.setImage(this.ircVolume);
         this.gOutGiDesc.setImage(this.giDiffuseHalf);
+        if (this.gTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.gTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
+        if (this.gSectionMetaDesc != null) {
+            StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
+            this.gSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+        }
+        if (this.gBlockAtlasDesc != null) {
+            VulkanImage atlasImg = null;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.getTextureManager() != null) {
+                AbstractTexture atlasTex = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+                if (atlasTex != null && atlasTex.getTextureView() != null
+                        && atlasTex.getTextureView().texture() instanceof VkGpuTexture gpuTex) {
+                    atlasImg = gpuTex.getVulkanImage();
+                }
+            }
+            this.gBlockAtlasDesc.setImage(atlasImg != null ? atlasImg : gbuffer.getAlbedo());
+        }
 
         int giGx = HybridResourceUtil.divUp(this.giWidth, 8);
         int giGy = HybridResourceUtil.divUp(this.giHeight, 8);
@@ -383,6 +486,7 @@ public class GiManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Matrix4f currJitteredVP,
             double camX, double camY, double camZ,
@@ -439,6 +543,12 @@ public class GiManager {
                 .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
                 // offset 320: originSecDelta
                 .putIVec4(dSecX, dSecY, dSecZ, shadowMap.getResolution())
+                // offset 336: tlasCamOffset (xyz = currCam - tlasAnchor, w = float(rtFlags))
+                .putVec4(
+                        rtManager != null ? rtManager.getTlasCamOffsetX() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetY() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
+                        rtManager != null ? (float) rtManager.getRtFlags() : 0.0f)
                 .finish(PARAMS_BYTES);
     }
 
