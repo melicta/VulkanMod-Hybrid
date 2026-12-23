@@ -7,6 +7,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FogType;
@@ -189,6 +190,21 @@ public final class EnvironmentState {
             return 0.0f;
         }
         return Mth.clamp(level.getRainLevel(1.0f), 0.0f, 1.0f);
+    }
+
+    public static float getRainWetness(Level level, int dimMode, BlockPos pos) {
+        if (level == null || dimMode != DIM_OVERWORLD) {
+            return 0.0f;
+        }
+        float rain = Mth.clamp(level.getRainLevel(1.0f), 0.0f, 1.0f);
+        if (rain <= 0.001f) {
+            return 0.0f;
+        }
+        if (pos != null
+                && level.getBiome(pos).value().getPrecipitationAt(pos, level.getSeaLevel()) != Biome.Precipitation.RAIN) {
+            return 0.0f;
+        }
+        return rain;
     }
 
     public static float getNightVisionScale(Minecraft mc) {

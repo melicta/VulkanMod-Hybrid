@@ -49,7 +49,7 @@ public final class SectionBlasPool {
     public static final int INVALID_ENTRY = -1;
     private static final double COMPACT_RATIO_THRESHOLD = 0.90;
     private static final int MAX_PAGES = 64;
-    private static final int MAX_ASYNC_DEFERRED_DESTROYS = 256;
+    private static final int MAX_ASYNC_DEFERRED_DESTROYS = 512;
 
     private static final int AS_STORAGE_USAGE =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
@@ -166,6 +166,7 @@ public final class SectionBlasPool {
     private long[] asyncSlotTimelines;
     private long timelineSemaphore = VK_NULL_HANDLE;
     private long nextTimelineValue = 1L;
+    private long lastSubmittedTimelineValue = 0L;
     private long completedTimelineValue = 0L;
     private int framesNum = 0;
 
@@ -303,6 +304,8 @@ public final class SectionBlasPool {
     public void resetWorldState() {
         if (this.asyncEnabled) {
             waitAsyncQueueIdle();
+            pollAsyncTimeline();
+            drainAsyncDeferredDestroys();
         }
         for (int i = 0; i < this.activeEntryCount; i++) {
             int e = this.activeEntries[i];
@@ -317,7 +320,6 @@ public final class SectionBlasPool {
         }
         this.keyToEntry.clear();
         resetEntryArrays();
-        this.epoch++;
     }
 
     /**
@@ -592,6 +594,7 @@ public final class SectionBlasPool {
         for (int q = 0; q < MAX_PENDING_COMPACT; q++) {
             this.pcActive[q] = false;
         }
+        this.lastSubmittedTimelineValue = 0L;
         this.asyncEnabled = false;
     }
 
@@ -600,11 +603,14 @@ public final class SectionBlasPool {
             return;
         }
         int slot = frameIndex % this.framesNum;
-        if (this.completedTimelineValue < this.asyncSlotTimelines[slot]) {
+        boolean busy = this.completedTimelineValue < this.lastSubmittedTimelineValue
+                || this.completedTimelineValue < this.asyncSlotTimelines[slot]
+                || vkGetFenceStatus(DeviceManager.vkDevice, this.asyncFences[slot]) != VK_SUCCESS;
+        if (busy) {
             // Re-queue selected builds so they run once compute queue catches up.
             for (int i = 0; i < buildCount; i++) {
                 int e = this.selectedBuildIndices[i];
-                if (this.entryActive[e] && !this.entryQueuedDirty[e]) {
+                if (this.entryActive[e] && !this.entryQueuedDirty[e] && this.dirtyCount < this.dirtyEntries.length) {
                     this.entryQueuedDirty[e] = true;
                     this.dirtyEntries[this.dirtyCount++] = e;
                 }
@@ -645,6 +651,7 @@ public final class SectionBlasPool {
             int res = vkQueueSubmit(computeQueue.vkQueue(), submitInfo, fence);
             Vulkan.checkResult(res, "Failed to submit async RT BLAS build batch");
             this.asyncSlotTimelines[slot] = signalValue;
+            this.lastSubmittedTimelineValue = signalValue;
         }
     }
 
@@ -669,11 +676,11 @@ public final class SectionBlasPool {
                 int q = this.selectedCompactSlots[i];
                 long compactedSize = this.selectedCompactSizes[i];
                 int e = this.pcEntryIdx[q];
-                if (!this.entryActive[e] || this.entryGen[e] != this.pcGen[q]) {
+                long srcHandle = this.pcUncompactedHandle[q];
+                if (!this.entryActive[e] || this.entryGen[e] != this.pcGen[q] || this.entryAsHandle[e] != srcHandle) {
                     this.pcActive[q] = false;
                     continue;
                 }
-                long srcHandle = this.pcUncompactedHandle[q];
                 int srcPage = this.pcUncompactedPageIdx[q];
                 long srcOffset = this.pcUncompactedOffset[q];
                 long srcSize = this.pcUncompactedSize[q];
@@ -705,9 +712,9 @@ public final class SectionBlasPool {
 
                 // Replace entry handle safely
                 if (this.asyncEnabled && timelineValue > 0L) {
-                    // Keep old handle active until async copy completes; queue it for promotion.
+                    // Keep old handle active until async copy completes; promoteCompletedAsyncBuilds()
+                    // schedules destruction of the previous entryAsHandle once swapped.
                     replacePendingNewAs(e, dstHandle, dstAddr, dstPage, dstOffset, alignedCompactSize, timelineValue, this.entryGen[e]);
-                    scheduleDestroyAs(srcHandle, srcPage, srcOffset, srcSize, timelineValue);
                 } else {
                     this.entryAsHandle[e] = dstHandle;
                     this.entryAsDevAddr[e] = dstAddr;
@@ -969,7 +976,7 @@ public final class SectionBlasPool {
                 continue;
             }
             int e = this.pcEntryIdx[q];
-            if (!this.entryActive[e] || this.entryGen[e] != this.pcGen[q]) {
+            if (!this.entryActive[e] || this.entryGen[e] != this.pcGen[q] || this.entryAsHandle[e] != this.pcUncompactedHandle[q]) {
                 this.pcActive[q] = false;
                 continue;
             }
@@ -1193,11 +1200,18 @@ public final class SectionBlasPool {
                     return;
                 }
             }
-            // Ring full: drain oldest after flushing compute queue
+            // Ring full: drain completed async destroys after flushing compute queue, then defer behind graphics frames
             waitAsyncQueueIdle();
             pollAsyncTimeline();
             drainAsyncDeferredDestroys();
-            destroyAsImmediate(handle, pageIdx, offset, size);
+            scheduleGraphicsDeferredDestroy(handle, pageIdx, offset, size);
+            return;
+        }
+        scheduleGraphicsDeferredDestroy(handle, pageIdx, offset, size);
+    }
+
+    private void scheduleGraphicsDeferredDestroy(long handle, int pageIdx, long offset, long size) {
+        if (handle == VK_NULL_HANDLE) {
             return;
         }
         int expectedEpoch = this.epoch;
@@ -1214,7 +1228,7 @@ public final class SectionBlasPool {
     private void drainAsyncDeferredDestroys() {
         for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
             if (this.ddActive[i] && this.ddTimeline[i] <= this.completedTimelineValue) {
-                destroyAsImmediate(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
+                scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
                 this.ddHandle[i] = VK_NULL_HANDLE;
                 this.ddActive[i] = false;
             }
@@ -1375,6 +1389,7 @@ public final class SectionBlasPool {
                     "Failed to create async RT timeline semaphore");
             this.timelineSemaphore = pSem.get(0);
             this.nextTimelineValue = 1L;
+            this.lastSubmittedTimelineValue = 0L;
             this.completedTimelineValue = 0L;
         }
     }
@@ -1416,6 +1431,7 @@ public final class SectionBlasPool {
             vkDestroySemaphore(DeviceManager.vkDevice, this.timelineSemaphore, null);
             this.timelineSemaphore = VK_NULL_HANDLE;
         }
+        this.lastSubmittedTimelineValue = 0L;
     }
 
     private void resetEntryArrays() {

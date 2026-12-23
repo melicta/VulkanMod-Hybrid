@@ -269,6 +269,10 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.rtSharc",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtSharc
 	);
+	public static volatile boolean RT_RAIN_PUDDLES_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.rtRainPuddles",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtRainPuddles
+	);
 
 	public static final int MAT_SOLID = 1;
 	public static final int MAT_LEAVES = 2;
@@ -467,10 +471,65 @@ public final class HybridConfig {
 	}
 
 	public static void setRtMode(RtMode mode) {
+		RtMode prevMode = RT_MODE;
+		boolean prevOff = (prevMode == RtMode.OFF);
 		RtMode resolved = mode != null ? mode : RtMode.HYBRID;
 		RT_MODE = resolved;
 		if (Initializer.CONFIG != null) {
 			Initializer.CONFIG.hybridRtMode = resolved.name().toLowerCase(Locale.ROOT);
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			if (prevOff != (resolved == RtMode.OFF)) {
+				hwr.scheduleRtReinit();
+			} else if (resolved != prevMode) {
+				hwr.scheduleRtPipelineReinit();
+			}
+		}
+	}
+
+	public static void setRtRadiusChunks(int chunks) {
+		int clamped = Math.clamp(chunks, 6, 20);
+		RT_RADIUS_CHUNKS = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtRadius = clamped;
+		}
+	}
+
+	public static void setRtRainPuddlesEnabled(boolean enabled) {
+		RT_RAIN_PUDDLES_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtRainPuddles = enabled;
+		}
+	}
+
+	public static void setRtPositionFetch(boolean enabled) {
+		RT_POSITION_FETCH = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtPositionFetch = enabled;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtPipelineReinit();
+		}
+	}
+
+	public static void setRtOmmMode(RtOmmMode mode) {
+		RtOmmMode resolved = mode != null ? mode : RtOmmMode.AUTO;
+		RT_OMM_MODE = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtOmm = resolved.name().toLowerCase(Locale.ROOT);
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtReinit();
+		}
+	}
+
+	public static void setRtAsyncBuild(boolean enabled) {
+		RT_ASYNC_BUILD = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtAsyncBuild = enabled;
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
@@ -485,7 +544,7 @@ public final class HybridConfig {
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
-			hwr.scheduleRtReinit();
+			hwr.scheduleRtPipelineReinit();
 		}
 	}
 
@@ -496,14 +555,14 @@ public final class HybridConfig {
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
-			hwr.scheduleRtReinit();
+			hwr.scheduleRtPipelineReinit();
 		}
 	}
 
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -525,7 +584,8 @@ public final class HybridConfig {
 				RT_OMM_MODE.name(),
 				RT_ASYNC_BUILD,
 				RT_SPECULAR_ENABLED,
-				RT_SHARC_ENABLED
+				RT_SHARC_ENABLED,
+				RT_RAIN_PUDDLES_ENABLED
 			);
 		}
 	}

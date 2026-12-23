@@ -299,6 +299,52 @@ class HybridConfigTest {
         assertFalse(config.hybridRtAsyncBuild);
         assertTrue(config.hybridRtSpecular);
         assertTrue(config.hybridRtSharc);
+        assertTrue(config.hybridRtRainPuddles);
+    }
+
+    @Test
+    void rtOptionSettersClampAndUpdateRuntimeFields() {
+        int prevRadius = HybridConfig.RT_RADIUS_CHUNKS;
+        boolean prevPuddles = HybridConfig.RT_RAIN_PUDDLES_ENABLED;
+        boolean prevPosFetch = HybridConfig.RT_POSITION_FETCH;
+        HybridConfig.RtOmmMode prevOmm = HybridConfig.RT_OMM_MODE;
+        boolean prevAsync = HybridConfig.RT_ASYNC_BUILD;
+        try {
+            HybridConfig.setRtRadiusChunks(16);
+            assertEquals(16, HybridConfig.RT_RADIUS_CHUNKS);
+            HybridConfig.setRtRadiusChunks(2);
+            assertEquals(6, HybridConfig.RT_RADIUS_CHUNKS);
+            HybridConfig.setRtRadiusChunks(32);
+            assertEquals(20, HybridConfig.RT_RADIUS_CHUNKS);
+
+            HybridConfig.setRtRainPuddlesEnabled(false);
+            assertFalse(HybridConfig.RT_RAIN_PUDDLES_ENABLED);
+            HybridConfig.setRtRainPuddlesEnabled(true);
+            assertTrue(HybridConfig.RT_RAIN_PUDDLES_ENABLED);
+
+            HybridConfig.setRtPositionFetch(false);
+            assertFalse(HybridConfig.RT_POSITION_FETCH);
+            HybridConfig.setRtPositionFetch(true);
+            assertTrue(HybridConfig.RT_POSITION_FETCH);
+
+            HybridConfig.setRtOmmMode(HybridConfig.RtOmmMode.ON);
+            assertEquals(HybridConfig.RtOmmMode.ON, HybridConfig.RT_OMM_MODE);
+            HybridConfig.setRtOmmMode(HybridConfig.RtOmmMode.OFF);
+            assertEquals(HybridConfig.RtOmmMode.OFF, HybridConfig.RT_OMM_MODE);
+            HybridConfig.setRtOmmMode(null);
+            assertEquals(HybridConfig.RtOmmMode.AUTO, HybridConfig.RT_OMM_MODE);
+
+            HybridConfig.setRtAsyncBuild(true);
+            assertTrue(HybridConfig.RT_ASYNC_BUILD);
+            HybridConfig.setRtAsyncBuild(false);
+            assertFalse(HybridConfig.RT_ASYNC_BUILD);
+        } finally {
+            HybridConfig.RT_RADIUS_CHUNKS = prevRadius;
+            HybridConfig.RT_RAIN_PUDDLES_ENABLED = prevPuddles;
+            HybridConfig.RT_POSITION_FETCH = prevPosFetch;
+            HybridConfig.RT_OMM_MODE = prevOmm;
+            HybridConfig.RT_ASYNC_BUILD = prevAsync;
+        }
     }
 
     @Test

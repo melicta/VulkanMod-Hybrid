@@ -534,6 +534,109 @@ public abstract class Options {
 
         blockFogOption.setOnChange(blockFogCalibrationOption::updateActiveState);
 
+        final boolean rtCapable = DeviceManager.hybridSupported && DeviceManager.rayQuerySupported;
+
+        var rtModeOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.rtMode"),
+                HybridConfig.RtMode.values(),
+                HybridConfig::setRtMode,
+                () -> HybridConfig.RT_MODE)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case OFF -> "vulkanmod.options.hybrid.rtMode.off";
+                    case HYBRID -> "vulkanmod.options.hybrid.rtMode.hybrid";
+                    case FULL -> "vulkanmod.options.hybrid.rtMode.full";
+                }))
+                .setTooltip(v -> Component.translatable(DeviceManager.rayQuerySupported
+                        ? "vulkanmod.options.hybrid.rtMode.tooltip"
+                        : "vulkanmod.options.hybrid.rtMode.unsupported.tooltip"))
+                .setImpact(PerformanceImpact.HIGH)
+                .setActivationFn(() -> rtCapable);
+
+        var rtRadiusOption = new RangeOption(
+                Component.translatable("vulkanmod.options.hybrid.rtRadius"),
+                6, 20, 1,
+                v -> Component.literal(v + " chunks"),
+                HybridConfig::setRtRadiusChunks,
+                () -> Math.clamp(HybridConfig.RT_RADIUS_CHUNKS, 6, 20))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtRadius.tooltip"))
+                .setImpact(PerformanceImpact.HIGH)
+                .setActivationFn(() -> rtCapable && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
+
+        var rtSpecularOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtSpecular"),
+                HybridConfig::setRtSpecularEnabled,
+                () -> HybridConfig.RT_SPECULAR_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtSpecular.tooltip"))
+                .setImpact(PerformanceImpact.MEDIUM)
+                .setActivationFn(() -> rtCapable && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
+
+        var rtRainPuddlesOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtRainPuddles"),
+                HybridConfig::setRtRainPuddlesEnabled,
+                () -> HybridConfig.RT_RAIN_PUDDLES_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtRainPuddles.tooltip"))
+                .setImpact(PerformanceImpact.LOW)
+                .setActivationFn(() -> rtCapable
+                        && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF
+                        && rtSpecularOption.getNewValue());
+
+        var rtSharcOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtSharc"),
+                HybridConfig::setRtSharcEnabled,
+                () -> HybridConfig.RT_SHARC_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtSharc.tooltip"))
+                .setImpact(PerformanceImpact.MEDIUM)
+                .setActivationFn(() -> rtCapable && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
+
+        var rtPosFetchOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtPositionFetch"),
+                HybridConfig::setRtPositionFetch,
+                () -> HybridConfig.RT_POSITION_FETCH)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtPositionFetch.tooltip"))
+                .setImpact(PerformanceImpact.LOW)
+                .setActivationFn(() -> rtCapable
+                        && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF
+                        && DeviceManager.rtCapabilities.positionFetchSupported());
+
+        var rtOmmOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.rtOmm"),
+                HybridConfig.RtOmmMode.values(),
+                HybridConfig::setRtOmmMode,
+                () -> HybridConfig.RT_OMM_MODE)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case AUTO -> "vulkanmod.options.hybrid.rtOmm.auto";
+                    case ON -> "vulkanmod.options.hybrid.rtOmm.on";
+                    case OFF -> "vulkanmod.options.hybrid.rtOmm.off";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtOmm.tooltip"))
+                .setImpact(PerformanceImpact.MEDIUM)
+                .setActivationFn(() -> rtCapable
+                        && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF
+                        && DeviceManager.rtCapabilities.ommSupported());
+
+        var rtAsyncOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtAsyncBuild"),
+                HybridConfig::setRtAsyncBuild,
+                () -> HybridConfig.RT_ASYNC_BUILD)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtAsyncBuild.tooltip"))
+                .setImpact(PerformanceImpact.LOW)
+                .setActivationFn(() -> rtCapable
+                        && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF
+                        && DeviceManager.rtCapabilities.hasDedicatedComputeQueue()
+                        && DeviceManager.timelineSemaphoreEnabled);
+
+        rtModeOption.setOnChange(() -> {
+            rtRadiusOption.updateActiveState();
+            rtSpecularOption.updateActiveState();
+            rtRainPuddlesOption.updateActiveState();
+            rtSharcOption.updateActiveState();
+            rtPosFetchOption.updateActiveState();
+            rtOmmOption.updateActiveState();
+            rtAsyncOption.updateActiveState();
+        });
+
+        rtSpecularOption.setOnChange(rtRainPuddlesOption::updateActiveState);
+
         return new OptionBlock[]{
                 new OptionBlock("", new Option<?>[]{
                         new SwitchOption(Component.translatable("vulkanmod.options.hybrid.enabled"),
@@ -585,6 +688,16 @@ public abstract class Options {
                                 .setTranslator(v -> Component.literal(v.name()))
                                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.debugView.tooltip"))
                                 .setImpact(PerformanceImpact.LOW)
+                }),
+                new OptionBlock("", new Option<?>[]{
+                        rtModeOption,
+                        rtRadiusOption,
+                        rtSpecularOption,
+                        rtRainPuddlesOption,
+                        rtSharcOption,
+                        rtPosFetchOption,
+                        rtOmmOption,
+                        rtAsyncOption
                 })
         };
     }

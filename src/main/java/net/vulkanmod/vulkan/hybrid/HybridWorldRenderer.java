@@ -133,6 +133,7 @@ public class HybridWorldRenderer {
     private volatile boolean pendingUpscalerReinit = false;
     private volatile boolean pendingShadowResize = false;
     private volatile boolean pendingRtReinit = false;
+    private volatile boolean pendingRtPipelineReinit = false;
     private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
@@ -140,6 +141,8 @@ public class HybridWorldRenderer {
     private final BlockPos.MutableBlockPos eyeBlockPos = new BlockPos.MutableBlockPos();
     private float smoothEyeSkyLight = 1.0f;
     private boolean hasSmoothEyeSkyLight = false;
+    private float smoothRainWetness = 0.0f;
+    private boolean hasSmoothRainWetness = false;
     private boolean tonemapHudActive = false;
 
     public static void registerUniforms() {
@@ -355,6 +358,8 @@ public class HybridWorldRenderer {
         this.cameraDelta.zero();
         this.lastTimeNs = 0L;
         this.hasSmoothEyeSkyLight = false;
+        this.smoothRainWetness = 0.0f;
+        this.hasSmoothRainWetness = false;
     }
 
     public void scheduleRenderScaleResize() {
@@ -371,6 +376,10 @@ public class HybridWorldRenderer {
 
     public void scheduleRtReinit() {
         this.pendingRtReinit = true;
+    }
+
+    public void scheduleRtPipelineReinit() {
+        this.pendingRtPipelineReinit = true;
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -582,10 +591,12 @@ public class HybridWorldRenderer {
                 this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION);
             }
         }
-        if (this.pendingRtReinit) {
+        if (this.pendingRtReinit || this.pendingRtPipelineReinit) {
+            boolean fullRebuild = this.pendingRtReinit;
             this.pendingRtReinit = false;
+            this.pendingRtPipelineReinit = false;
             Vulkan.waitIdle();
-            if (this.rtAccelerationManager != null) {
+            if (fullRebuild && this.rtAccelerationManager != null) {
                 this.rtAccelerationManager.init(Renderer.getFramesNum());
             }
             if (this.sharcRadianceCache != null) {
@@ -609,12 +620,14 @@ public class HybridWorldRenderer {
             if (this.translucentPassManager != null) {
                 this.translucentPassManager.rebuildPipelineForRt();
             }
-            if (this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
+            if (fullRebuild && this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
                 Minecraft mcReinit = Minecraft.getInstance();
                 if (mcReinit != null && mcReinit.levelRenderer != null) {
                     mcReinit.levelRenderer.allChanged();
                 }
             }
+            this.hasPrevFrame = false;
+            this.frameWasFirst = true;
         }
 
         if (this.renderWidth <= 0 || this.renderHeight <= 0
@@ -803,6 +816,25 @@ public class HybridWorldRenderer {
             float alpha = 1.0f - (float) Math.exp(-dtSec * 6.0);
             this.smoothEyeSkyLight = Mth.lerp(alpha, this.smoothEyeSkyLight, targetEyeSky);
         }
+
+        if (!HybridConfig.RT_RAIN_PUDDLES_ENABLED || !HybridConfig.isRtSpecularActive()) {
+            this.smoothRainWetness = 0.0f;
+            this.hasSmoothRainWetness = false;
+        } else {
+            float targetRain = EnvironmentState.getRainWetness(level, this.frameContext.dimMode, this.eyeBlockPos);
+            if (cameraCut || !this.hasSmoothRainWetness || dtSec <= 0.0) {
+                this.smoothRainWetness = targetRain;
+                this.hasSmoothRainWetness = true;
+            } else {
+                float rate = (targetRain > this.smoothRainWetness) ? 0.14f : 0.08f;
+                float alpha = 1.0f - (float) Math.exp(-dtSec * rate);
+                this.smoothRainWetness = Mth.lerp(alpha, this.smoothRainWetness, targetRain);
+                if (this.smoothRainWetness < 1e-4f) {
+                    this.smoothRainWetness = 0.0f;
+                }
+            }
+        }
+        this.frameContext.rainWetness = this.smoothRainWetness;
 
         int currentFrame = Renderer.getCurrentFrame();
         float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;

@@ -285,7 +285,20 @@ void main() {
             if (!isUnderwater && fogMode < 2) {
                 float rainWetness = clamp(params.blockFogFrac.w, 0.0, 1.0);
                 vec2 wPosXZ = params.camWorldPosAndTime.xz + camRelPos.xz;
-                float skyLight = fract(nm.a) * (16.0 / 15.0);
+                float skyLight = unpackSkyLight(nm.a);
+                float dampFilm = 0.0;
+                float puddle = 0.0;
+                if (dimMode == 0 && rainWetness > 0.02) {
+                    evalRainWetness(matId, albedoLinear, N, skyLight, rainWetness, wPosXZ, dimMode, dampFilm, puddle);
+                    if (matId == 1u && (dampFilm > 0.001 || puddle > 0.001)) {
+                        float wetDark = mix(1.0, 0.76, dampFilm) * mix(1.0, 0.72, puddle);
+                        float luma = dot(diffuseHdr, vec3(0.2126, 0.7152, 0.0722));
+                        diffuseHdr = max(mix(vec3(luma), diffuseHdr, 1.0 + 0.16 * dampFilm), vec3(0.0)) * wetDark;
+                    } else if (matId == SPEC_MAT_POLISHED && (dampFilm > 0.001 || puddle > 0.001)) {
+                        float wetDark = mix(1.0, 0.90, dampFilm) * mix(1.0, 0.84, puddle);
+                        diffuseHdr *= wetDark;
+                    }
+                }
                 float specRoughness;
                 vec3 specF0;
                 float specMetallic;
@@ -295,7 +308,12 @@ void main() {
                     // Energy conservation: attenuate only diffuse on conductors, keep emissive untouched.
                     diffuseHdr *= (1.0 - specMetallic * 0.65);
                     vec4 specSample = sampleSpecularUpsampled(px, depth, N);
-                    vec3 F = evalFresnelSchlickRoughness(clamp(dot(N, -rayDir), 0.0, 1.0), specF0, specRoughness);
+                    vec3 specN = N;
+                    if ((matId == 1u || matId == SPEC_MAT_POLISHED) && puddle > 0.02) {
+                        vec3 rippleN = evalRainRippleNormal(wPosXZ, params.camWorldPosAndTime.w, rainWetness, puddle, worldDist);
+                        specN = normalize(mix(N, rippleN, smoothstep(0.02, 0.42, puddle)));
+                    }
+                    vec3 F = evalFresnelSchlickRoughness(clamp(dot(specN, -rayDir), 0.0, 1.0), specF0, specRoughness);
                     diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
                     float maxF = max(F.r, max(F.g, F.b));
                     specReactive = max(specSample.a, 0.20) * clamp(maxF * 1.4, 0.0, 0.80) * specWeight;

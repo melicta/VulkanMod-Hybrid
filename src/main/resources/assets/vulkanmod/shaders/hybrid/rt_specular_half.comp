@@ -209,6 +209,9 @@ void main() {
     float specWeight = 0.0;
     float bestWeight = -1.0;
     bool foundSpec = false;
+    uint winMatId = 0u;
+    vec3 winAlbLin = vec3(0.0);
+    vec2 winWorldXZ = vec2(0.0);
 
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
@@ -226,7 +229,7 @@ void main() {
             float candSky = unpackSkyLight(candNm.a);
             bool maybeSpec = (candMatId == SPEC_MAT_METAL)
                     || (candMatId == SPEC_MAT_POLISHED)
-                    || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.75 && candSky > 0.72);
+                    || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.92 && candSky > 0.62);
             if (!maybeSpec) {
                 continue;
             }
@@ -248,6 +251,9 @@ void main() {
                     F0 = cF0;
                     metallic = cM;
                     specWeight = cW;
+                    winMatId = candMatId;
+                    winAlbLin = candAlbLin;
+                    winWorldXZ = candWorldXZ;
                 }
             }
         }
@@ -264,6 +270,14 @@ void main() {
         return;
     }
     vec3 V = -camRelPos / camDist;
+
+    if ((winMatId == 1u || winMatId == SPEC_MAT_POLISHED) && dimMode == 0 && rainWetness > 0.02 && N.y > 0.92 && skyLight > 0.62) {
+        float dampFilm;
+        float puddle;
+        evalRainWetness(winMatId, winAlbLin, N, skyLight, rainWetness, winWorldXZ, dimMode, dampFilm, puddle);
+        vec3 rippleN = evalRainRippleNormal(winWorldXZ, params.camWorldPosAndTime.w, rainWetness, puddle, camDist);
+        N = normalize(mix(N, rippleN, smoothstep(0.02, 0.42, puddle)));
+    }
 
     int frameCounter = params.voxelOriginMod.w;
     uint rng = hashUint(uint(hPx.x) * 4099u ^ uint(hPx.y) * 9157u ^ uint(frameCounter) * 16381u ^ 0x517cc1b7u);
