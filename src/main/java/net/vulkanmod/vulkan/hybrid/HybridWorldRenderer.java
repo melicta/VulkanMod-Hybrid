@@ -124,6 +124,7 @@ public class HybridWorldRenderer {
     private CameraType prevCameraType = null;
     private boolean pendingLevelReset = true;
     private volatile boolean pendingRenderScaleResize = false;
+    private volatile boolean pendingUpscalerReinit = false;
     private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
@@ -334,6 +335,10 @@ public class HybridWorldRenderer {
         this.pendingRenderScaleResize = true;
     }
 
+    public void scheduleUpscalerReinit() {
+        this.pendingUpscalerReinit = true;
+    }
+
     public void recreateForFrames(int newFramesNum) {
         if (this.shadowMap != null) {
             this.shadowMap.recreateForFrames(newFramesNum);
@@ -429,7 +434,7 @@ public class HybridWorldRenderer {
     public void saveUnjitteredAndApplyJitter(Matrix4f proj) {
         this.currUnjitteredProj.set(proj);
 
-        if (HybridConfig.JITTER_ENABLED) {
+        if (HybridConfig.JITTER_ENABLED && HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE) {
             int haltonIdx = (this.frameCounter % HALTON_SEQUENCE_LENGTH) + 1;
             float jitterPxX = halton(haltonIdx, 2) - 0.5f;
             float jitterPxY = halton(haltonIdx, 3) - 0.5f;
@@ -516,6 +521,14 @@ public class HybridWorldRenderer {
             this.pendingRenderScaleResize = false;
             Vulkan.waitIdle();
             onResize(swapChain.getWidth(), swapChain.getHeight());
+        }
+        if (this.pendingUpscalerReinit) {
+            this.pendingUpscalerReinit = false;
+            if (this.upscalerManager != null) {
+                this.upscalerManager.reinitBackend();
+                this.hasPrevFrame = false;
+                this.frameWasFirst = true;
+            }
         }
 
         if (this.renderWidth <= 0 || this.renderHeight <= 0

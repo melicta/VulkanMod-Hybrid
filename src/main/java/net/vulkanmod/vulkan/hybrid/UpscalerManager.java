@@ -198,7 +198,21 @@ public class UpscalerManager {
         );
         if (this.nativeHandle != 0L) {
             this.activeMode = NativeUpscaler.getActiveMode(this.nativeHandle);
-            this.activeInfo = NativeUpscaler.getActiveInfo(this.nativeHandle);
+            String rawInfo = NativeUpscaler.getActiveInfo(this.nativeHandle);
+            if (this.activeMode == NativeUpscaler.MODE_FSR3) {
+                String label = rawInfo.startsWith("FSR") ? rawInfo : ("FSR " + rawInfo);
+                this.activeInfo = (requested == NativeUpscaler.MODE_DLSS)
+                        ? (label + " (DLSS fallback)")
+                        : label;
+                if (requested == NativeUpscaler.MODE_DLSS && !dlssPluginPath.isEmpty()) {
+                    String runtimeName = Platform.isWindows() ? "nvngx_dlss.dll" : "libnvidia-ngx-dlss.so.*";
+                    Initializer.LOGGER.warn(
+                            "[UpscalerManager] DLSS init fell back to FSR 3 (plugin={}, libDir={}). Make sure {} is placed in {} (or set -Dvulkanmod.hybrid.dlssLibDir / VULKANMOD_DLSS_LIB_DIR); check stderr for [DLSS] details.",
+                            dlssPluginPath, dlssLibDir, runtimeName, dlssLibDir);
+                }
+            } else {
+                this.activeInfo = rawInfo;
+            }
         } else {
             this.activeMode = NativeUpscaler.MODE_NONE;
             this.activeInfo = "BilinearFallback";
@@ -236,6 +250,14 @@ public class UpscalerManager {
             NativeUpscaler.destroyContext(this.nativeHandle);
             this.nativeHandle = 0L;
         }
+    }
+
+    public void reinitBackend() {
+        Vulkan.waitIdle();
+        freeTargets();
+        initNativeContext();
+        createTargets();
+        this.forceReset = true;
     }
 
     public void resize(int newRenderW, int newRenderH, int newDisplayW, int newDisplayH) {

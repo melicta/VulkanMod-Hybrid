@@ -256,9 +256,11 @@ public abstract class DeviceManager {
                     deviceVulkan12Features.shaderFloat16(true);
                 }
             }
+            boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
+                    || net.vulkanmod.vulkan.hybrid.NativeUpscaler.isDlssPluginDetected();
             bufferDeviceAddressEnabled = false;
             if (hybridSupported
-                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS
+                    && wantDlss
                     && device.availableFeatures12.bufferDeviceAddress()) {
                 deviceVulkan12Features.bufferDeviceAddress(true);
                 bufferDeviceAddressEnabled = true;
@@ -312,12 +314,10 @@ public abstract class DeviceManager {
                 enabledExtensions.add("VK_EXT_multi_draw");
             }
 
-            if (hybridSupported
-                    && net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE != net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.NONE) {
+            if (hybridSupported) {
                 if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                     enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
                 }
-                boolean wantDlss = net.vulkanmod.vulkan.hybrid.HybridConfig.UPSCALER_MODE == net.vulkanmod.vulkan.hybrid.HybridConfig.UpscalerMode.DLSS;
                 for (String ext : net.vulkanmod.vulkan.hybrid.NativeUpscaler.getRequiredDeviceExtensions(
                         Vulkan.getVkInstance(), physicalDevice, wantDlss)) {
                     if (device.hasExtension(ext)) {

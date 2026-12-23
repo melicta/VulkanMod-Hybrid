@@ -472,8 +472,8 @@ public abstract class Options {
         var upscalerOption = new CyclingOption<>(
                 Component.translatable("vulkanmod.options.hybrid.upscaler"),
                 HybridConfig.UpscalerMode.values(),
-                value -> config.hybridUpscaler = value.name().toLowerCase(Locale.ROOT),
-                () -> HybridConfig.UpscalerMode.parse(config.hybridUpscaler))
+                HybridConfig::setUpscalerMode,
+                () -> HybridConfig.UPSCALER_MODE)
                 .setTranslator(v -> Component.translatable(switch (v) {
                     case FSR3 -> "vulkanmod.options.hybrid.upscaler.fsr3";
                     case DLSS -> "vulkanmod.options.hybrid.upscaler.dlss";
@@ -489,10 +489,10 @@ public abstract class Options {
         var dlssPresetOption = new CyclingOption<>(
                 Component.translatable("vulkanmod.options.hybrid.dlssPreset"),
                 new String[]{"auto", "c", "e", "f", "j", "k"},
-                value -> config.hybridDlssPreset = value,
+                HybridConfig::setDlssPreset,
                 () -> {
-                    String current = config.hybridDlssPreset != null
-                            ? config.hybridDlssPreset.trim().toLowerCase(Locale.ROOT)
+                    String current = HybridConfig.DLSS_PRESET != null
+                            ? HybridConfig.DLSS_PRESET.trim().toLowerCase(Locale.ROOT)
                             : "auto";
                     return switch (current) {
                         case "c", "e", "f", "j", "k" -> current;

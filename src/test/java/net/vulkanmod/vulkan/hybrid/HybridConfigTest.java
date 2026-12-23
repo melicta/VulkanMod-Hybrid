@@ -230,4 +230,26 @@ class HybridConfigTest {
             HybridConfig.ENABLED = prev;
         }
     }
+
+    @Test
+    void setUpscalerModeAndDlssPresetUpdateRuntimeFields() {
+        HybridConfig.UpscalerMode prevMode = HybridConfig.UPSCALER_MODE;
+        String prevPreset = HybridConfig.DLSS_PRESET;
+        try {
+            HybridConfig.setUpscalerMode(HybridConfig.UpscalerMode.DLSS);
+            assertEquals(HybridConfig.UpscalerMode.DLSS, HybridConfig.UPSCALER_MODE);
+            HybridConfig.setUpscalerMode(HybridConfig.UpscalerMode.NONE);
+            assertEquals(HybridConfig.UpscalerMode.NONE, HybridConfig.UPSCALER_MODE);
+            HybridConfig.setUpscalerMode(null);
+            assertEquals(HybridConfig.UpscalerMode.FSR3, HybridConfig.UPSCALER_MODE);
+
+            HybridConfig.setDlssPreset("K");
+            assertEquals("k", HybridConfig.DLSS_PRESET);
+            HybridConfig.setDlssPreset("  ");
+            assertEquals("auto", HybridConfig.DLSS_PRESET);
+        } finally {
+            HybridConfig.UPSCALER_MODE = prevMode;
+            HybridConfig.DLSS_PRESET = prevPreset;
+        }
+    }
 }

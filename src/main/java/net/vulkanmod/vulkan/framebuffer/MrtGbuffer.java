@@ -2,7 +2,7 @@ package net.vulkanmod.vulkan.framebuffer;
 
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.device.DeviceManager;
-import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.NativeUpscaler;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRDynamicRendering;
@@ -64,7 +64,7 @@ public class MrtGbuffer {
         // Omit STORAGE_BIT on gAlbedo/gNormalMat/gEmissive (only sampled via COMBINED_IMAGE_SAMPLER)
         // so the GPU can enable lossless framebuffer color compression (DCC).
         // Keep STORAGE_BIT on gMotion only when a native upscaler (FSR3/DLSS) may access it in GENERAL.
-        boolean motionNeedsStorage = HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE;
+        boolean motionNeedsStorage = NativeUpscaler.isLoaded();
         this.gAlbedo = createColorAttachment("G-Buffer Albedo", ALBEDO_FORMAT, false);
         this.gNormalMat[0] = createColorAttachment("G-Buffer NormalMat_0", NORMAL_MAT_FORMAT, false);
         this.gNormalMat[1] = createColorAttachment("G-Buffer NormalMat_1", NORMAL_MAT_FORMAT, false);

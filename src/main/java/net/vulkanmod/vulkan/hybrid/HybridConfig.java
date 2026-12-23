@@ -78,14 +78,14 @@ public final class HybridConfig {
 			"LIT"
 		)
 	);
-	public static final UpscalerMode UPSCALER_MODE = UpscalerMode.parse(
+	public static volatile UpscalerMode UPSCALER_MODE = UpscalerMode.parse(
 		resolveString(
 			"vulkanmod.hybrid.upscaler",
 			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridUpscaler : "fsr3",
 			"fsr3"
 		)
 	);
-	public static final String DLSS_PRESET = resolveString(
+	public static volatile String DLSS_PRESET = resolveString(
 		"vulkanmod.hybrid.dlssPreset",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDlssPreset : "auto",
 		"auto"
@@ -250,6 +250,32 @@ public final class HybridConfig {
 			renderer.scheduleHybridToggle(effective);
 		} else {
 			ENABLED = effective;
+		}
+	}
+
+	public static void setUpscalerMode(UpscalerMode mode) {
+		UpscalerMode resolved = mode != null ? mode : UpscalerMode.FSR3;
+		UPSCALER_MODE = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridUpscaler = resolved.name().toLowerCase(Locale.ROOT);
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleUpscalerReinit();
+		}
+	}
+
+	public static void setDlssPreset(String preset) {
+		String normalized = (preset != null && !preset.isBlank())
+			? preset.trim().toLowerCase(Locale.ROOT)
+			: "auto";
+		DLSS_PRESET = normalized;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridDlssPreset = normalized;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null && UPSCALER_MODE == UpscalerMode.DLSS) {
+			hwr.scheduleUpscalerReinit();
 		}
 	}
 
@@ -432,9 +458,6 @@ public final class HybridConfig {
 	private static boolean parseJitterEnabled(Config cfg) {
 		if (System.getProperty("vulkanmod.hybrid.jitter") != null) {
 			return Boolean.getBoolean("vulkanmod.hybrid.jitter");
-		}
-		if (UPSCALER_MODE == UpscalerMode.NONE) {
-			return false;
 		}
 		return cfg == null || cfg.hybridJitter;
 	}
