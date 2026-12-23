@@ -2,8 +2,13 @@ package net.vulkanmod.vulkan.hybrid;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FogType;
 import net.vulkanmod.vulkan.VRenderSystem;
 
@@ -23,6 +28,9 @@ public final class EnvironmentState {
     public static final int FOG_POWDER_SNOW = 3;
     public static final int FOG_BLINDNESS = 4;
     public static final int FOG_DARKNESS = 5;
+
+    private static final int[] WATER_PROBE_OFF_X = {0, 4, -4, 0, 0};
+    private static final int[] WATER_PROBE_OFF_Z = {0, 0, 0, 4, -4};
 
     private EnvironmentState() {
     }
@@ -74,6 +82,106 @@ public final class EnvironmentState {
             return FOG_WATER;
         }
         return FOG_NONE;
+    }
+
+    public static boolean isCameraInWater(Minecraft mc) {
+        return mc != null
+                && mc.gameRenderer != null
+                && mc.gameRenderer.getMainCamera() != null
+                && mc.gameRenderer.getMainCamera().getFluidInCamera() == FogType.WATER;
+    }
+
+    /**
+     * Finds the world-space Y coordinate of the water surface above the camera without any
+     * per-frame heap allocation.
+     *
+     * <p>Scans upward from the camera block through water. If the center column hits an open
+     * non-solid, non-ice block directly above water, returns {@code topWaterY + 8/9} immediately.
+     * Otherwise (ice/frosted ice or solid overhang), probes 4 nearby columns ({@code ±4} in X/Z)
+     * that also contain water at {@code cy}, preferring the highest open surface, then the
+     * highest ice surface ({@code iceY + 8/9}), else the sealed ceiling ({@code topWaterY + 1.0}).
+     */
+    public static float findWaterSurfaceY(
+            Level level, double camX, double camY, double camZ, BlockPos.MutableBlockPos mPos) {
+        if (level == null) {
+            return (float) camY;
+        }
+        int cx = Mth.floor(camX);
+        int cy = Mth.floor(camY);
+        int cz = Mth.floor(camZ);
+        int maxY = Math.min(cy + 96, level.getMaxY());
+
+        boolean hasOpen = false;
+        float bestOpenY = -Float.MAX_VALUE;
+        boolean hasIce = false;
+        float bestIceY = -Float.MAX_VALUE;
+        boolean hasSealed = false;
+        float bestSealedY = -Float.MAX_VALUE;
+
+        for (int i = 0; i < WATER_PROBE_OFF_X.length; i++) {
+            int px = cx + WATER_PROBE_OFF_X[i];
+            int pz = cz + WATER_PROBE_OFF_Z[i];
+            if (i > 0) {
+                mPos.set(px, cy, pz);
+                if (!level.getFluidState(mPos).is(FluidTags.WATER)) {
+                    continue;
+                }
+            }
+
+            int topWaterY = cy;
+            boolean foundCap = false;
+            for (int y = cy; y <= maxY; y++) {
+                mPos.set(px, y, pz);
+                BlockState state = level.getBlockState(mPos);
+                if (state.getFluidState().is(FluidTags.WATER)) {
+                    topWaterY = y;
+                    continue;
+                }
+                foundCap = true;
+                boolean isIce = state.is(Blocks.ICE) || state.is(Blocks.FROSTED_ICE);
+                if (!isIce && !state.isSolidRender()) {
+                    float openY = topWaterY + 0.8888889f;
+                    if (i == 0) {
+                        return openY;
+                    }
+                    if (!hasOpen || openY > bestOpenY) {
+                        hasOpen = true;
+                        bestOpenY = openY;
+                    }
+                } else if (isIce) {
+                    float iceY = y + 0.8888889f;
+                    if (!hasIce || iceY > bestIceY) {
+                        hasIce = true;
+                        bestIceY = iceY;
+                    }
+                } else {
+                    float sealedY = topWaterY + 1.0f;
+                    if (!hasSealed || sealedY > bestSealedY) {
+                        hasSealed = true;
+                        bestSealedY = sealedY;
+                    }
+                }
+                break;
+            }
+            if (!foundCap) {
+                float sealedY = topWaterY + 1.0f;
+                if (!hasSealed || sealedY > bestSealedY) {
+                    hasSealed = true;
+                    bestSealedY = sealedY;
+                }
+            }
+        }
+
+        if (hasOpen) {
+            return bestOpenY;
+        }
+        if (hasIce) {
+            return bestIceY;
+        }
+        if (hasSealed) {
+            return bestSealedY;
+        }
+        return (float) camY;
     }
 
     public static float getNightVisionScale(Minecraft mc) {

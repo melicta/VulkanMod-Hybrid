@@ -18,7 +18,9 @@ import net.vulkanmod.render.chunk.cull.QuadFacing;
 import net.vulkanmod.render.chunk.graph.GraphDirections;
 import net.vulkanmod.render.chunk.util.Util;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import org.joml.Vector3d;
 
 import java.util.Collection;
@@ -316,6 +318,12 @@ public class RenderSection {
 
             DrawParametersBuffer.resetParameters(ptr);
         }
+
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        if (rt != null && rt.isActive()) {
+            rt.onSectionReset(this.chunkArea.index, this.inAreaIndex, renderType);
+        }
     }
 
     public void setChunkArea(ChunkArea chunkArea) {
@@ -413,10 +421,16 @@ public class RenderSection {
             return;
 
         long basePtr = this.chunkArea.getDrawBuffers().getDrawParamsPtr();
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        boolean rtActive = rt != null && rt.isActive();
         for (TerrainRenderType renderType : TerrainRenderType.VALUES) {
             for (QuadFacing facing : QuadFacing.VALUES) {
                 long ptr = DrawParametersBuffer.getParamsPtr(basePtr, this.inAreaIndex, renderType.ordinal(), facing.ordinal());
                 DrawParametersBuffer.resetParameters(ptr);
+            }
+            if (rtActive) {
+                rt.onSectionReset(this.chunkArea.index, this.inAreaIndex, renderType);
             }
         }
     }

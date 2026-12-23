@@ -9,7 +9,8 @@ float curveSkyLight(float s) {
 }
 
 float evalSkyGate(float skyLight) {
-    return smoothstep(0.04, 0.35, clamp(skyLight, 0.0, 1.0));
+    float s = clamp(skyLight, 0.0, 1.0);
+    return pow(smoothstep(0.14, 0.88, s), 1.35);
 }
 
 float fresnelPow5(float ndotv) {
@@ -167,66 +168,108 @@ vec3 evalWaterSkyAndClouds(
     return sky * skyGate;
 }
 
-// Fast clip-space linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
+// Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
+// Continues marching past foreground occluders instead of terminating on the first failed thickness check.
 vec4 traceWaterSSR(
     sampler2D gDepthTex, sampler2D hdrOpaqueBgTex, mat4 mvp, mat4 invCurrMVP,
     vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0
 ) {
     vec4 clip0 = mvp * vec4(originCamRel, 1.0);
+    if (clip0.w <= 0.05) {
+        return vec4(0.0);
+    }
     vec4 clipDir = mvp * vec4(R, 0.0);
-    float stepLen = max(0.10, surfDist * 0.016);
-    float tPrev = 0.0;
-    float tCurr = stepLen * (0.45 + 0.55 * ignHash(fragCoord));
+    float tFar = 220.0;
+    if (clipDir.w < -1e-5) {
+        tFar = min(tFar, (0.15 - clip0.w) / clipDir.w);
+        if (tFar <= 0.05) {
+            return vec4(0.0);
+        }
+    }
+    vec4 clipEnd = clip0 + clipDir * tFar;
+    float invW0 = 1.0 / clip0.w;
+    float invW1 = 1.0 / clipEnd.w;
+    float z0 = clip0.z * invW0;
+    float z1 = clipEnd.z * invW1;
+    vec2 uvStart = vec2(clip0.x * invW0 * 0.5 + 0.5, 0.5 - clip0.y * invW0 * 0.5);
+    vec2 uvEnd = vec2(clipEnd.x * invW1 * 0.5 + 0.5, 0.5 - clipEnd.y * invW1 * 0.5);
+    vec2 duv = uvEnd - uvStart;
+    if (dot(duv, duv) < 1e-8) {
+        return vec4(0.0);
+    }
 
-    for (int i = 0; i < 20; ++i) {
-        vec4 c = clip0 + clipDir * tCurr;
-        if (c.w <= 0.05) {
-            return vec4(0.0);
+    float sMax = 1.0;
+    if (duv.x > 1e-6) sMax = min(sMax, (0.999 - uvStart.x) / duv.x);
+    else if (duv.x < -1e-6) sMax = min(sMax, (0.001 - uvStart.x) / duv.x);
+    if (duv.y > 1e-6) sMax = min(sMax, (0.999 - uvStart.y) / duv.y);
+    else if (duv.y < -1e-6) sMax = min(sMax, (0.001 - uvStart.y) / duv.y);
+    if (sMax <= 1e-4) {
+        return vec4(0.0);
+    }
+
+    const int STEPS = 28;
+    float jitter = ignHash(fragCoord);
+    float sPrev = 0.0;
+    float tPrev = 0.0;
+    int refineBudget = 3;
+
+    for (int i = 0; i < STEPS; ++i) {
+        float u = (float(i) + 0.35 + 0.65 * jitter) / float(STEPS);
+        float sCurr = sMax * (u * u * 0.65 + u * 0.35);
+        vec2 suv = uvStart + duv * sCurr;
+        float rayZ = mix(z0, z1, sCurr);
+        if (rayZ <= 0.0 || rayZ >= 0.999999) {
+            break;
         }
-        vec3 ndc = c.xyz / c.w;
-        vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (suv.x <= 0.001 || suv.x >= 0.999 || suv.y <= 0.001 || suv.y >= 0.999 || ndc.z <= 0.0 || ndc.z >= 0.999999) {
-            return vec4(0.0);
-        }
+        float invW = mix(invW0, invW1, sCurr);
+        float tCurr = (sCurr * tFar * invW1) / max(invW, 1e-6);
         float sceneD = textureLod(gDepthTex, suv, 0.0).r;
-        if (sceneD < 0.999999 && ndc.z >= sceneD) {
-            float lo = tPrev;
-            float hi = tCurr;
-            vec2 hitUV = suv;
-            float hitD = sceneD;
-            for (int b = 0; b < 4; ++b) {
-                float mid = 0.5 * (lo + hi);
-                vec4 cm = clip0 + clipDir * mid;
-                if (cm.w <= 0.05) {
-                    hi = mid;
-                    continue;
+        if (sceneD < 0.999999 && rayZ >= sceneD) {
+            float stepWorld = max(tCurr - tPrev, 0.25);
+            float rayDistC = length(originCamRel + R * tCurr);
+            float sceneDistC = length(reconstructCamRelPos(invCurrMVP, suv, sceneD));
+            float coarseTol = max(1.2, min(tCurr * 0.28 + stepWorld * 1.1, 14.0));
+            if ((rayDistC - sceneDistC) <= coarseTol && refineBudget > 0) {
+                refineBudget--;
+                float lo = sPrev;
+                float hi = sCurr;
+                vec2 hitUV = suv;
+                float hitD = sceneD;
+                for (int b = 0; b < 5; ++b) {
+                    float mid = 0.5 * (lo + hi);
+                    vec2 uvm = uvStart + duv * mid;
+                    float zm = mix(z0, z1, mid);
+                    float dm = textureLod(gDepthTex, clamp(uvm, vec2(0.001), vec2(0.999)), 0.0).r;
+                    if (dm < 0.999999 && zm >= dm) {
+                        hi = mid;
+                        hitUV = uvm;
+                        hitD = dm;
+                    } else {
+                        lo = mid;
+                    }
                 }
-                vec3 nm = cm.xyz / cm.w;
-                vec2 uvm = vec2(nm.x * 0.5 + 0.5, 0.5 - nm.y * 0.5);
-                float dm = textureLod(gDepthTex, clamp(uvm, vec2(0.001), vec2(0.999)), 0.0).r;
-                if (dm < 0.999999 && nm.z >= dm) {
-                    hi = mid;
-                    hitUV = uvm;
-                    hitD = dm;
-                } else {
-                    lo = mid;
+                if (dot(hitUV - uv0, hitUV - uv0) >= 2.5e-7) {
+                    float invWHit = mix(invW0, invW1, hi);
+                    float tHit = (hi * tFar * invW1) / max(invWHit, 1e-6);
+                    float rayDist = length(originCamRel + R * tHit);
+                    float sceneDist = length(reconstructCamRelPos(invCurrMVP, hitUV, hitD));
+                    float thicknessTol = max(0.35, min(tHit * 0.14 + stepWorld * 0.25, 3.5));
+                    if (rayDist >= sceneDist - 0.18 && (rayDist - sceneDist) < thicknessTol) {
+                        float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
+                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge));
+                    }
+                    // Fallback: if sPrev was behind a foreground occluder, check if coarse endpoint sCurr itself is a tight hit
+                    float fineTolC = max(0.35, min(tCurr * 0.14 + stepWorld * 0.25, 3.5));
+                    if (dot(suv - uv0, suv - uv0) >= 2.5e-7 && rayDistC >= sceneDistC - 0.18 && (rayDistC - sceneDistC) < fineTolC) {
+                        float edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
+                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge));
+                    }
                 }
             }
-            if (dot(hitUV - uv0, hitUV - uv0) < 1e-6) {
-                return vec4(0.0);
-            }
-            float rayDist = length(originCamRel + R * hi);
-            float sceneDist = length(reconstructCamRelPos(invCurrMVP, hitUV, hitD));
-            float thicknessTol = max(0.20, min(hi * 0.085, 0.75));
-            if (rayDist >= sceneDist - 0.12 && (rayDist - sceneDist) < thicknessTol) {
-                float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
-                return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge));
-            }
-            return vec4(0.0);
+            // Never abort on foreground occluders / failed thickness: continue marching!
         }
+        sPrev = sCurr;
         tPrev = tCurr;
-        stepLen *= 1.20;
-        tCurr += stepLen;
     }
     return vec4(0.0);
 }

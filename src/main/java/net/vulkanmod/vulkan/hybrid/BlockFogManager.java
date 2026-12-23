@@ -1,8 +1,10 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
@@ -12,6 +14,8 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfoKHR;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
+
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
@@ -75,6 +79,8 @@ public class BlockFogManager {
     private ImageDescriptor uVolumeDesc;
     private ImageDescriptor uMetaDesc;
     private StorageBufferDescriptor uEmissiveFogDesc;
+    private AccelerationStructureDescriptor uTlasDesc;
+    private boolean updatePipelineRtEnabled = false;
 
     private ComputePipeline marchPipeline;
     private StorageBufferDescriptor mParamsDesc;
@@ -162,19 +168,7 @@ public class BlockFogManager {
         this.uVolumeDesc = new ImageDescriptor(6, "image3D", "blockFogVolume", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.uMetaDesc = new ImageDescriptor(7, "uimage3D", "blockFogMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.uEmissiveFogDesc = new StorageBufferDescriptor(8, "EmissiveFogBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-
-        this.updatePipeline = ComputePipeline.builder("block_fog_volume_update")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_volume_update.comp")
-                .addStorageBuffer(this.uParamsDesc)
-                .addStorageBuffer(this.uLightsDesc)
-                .addStorageBuffer(this.uLightGridDesc)
-                .addImageDescriptor(this.uVoxelOccDesc)
-                .addImageDescriptor(this.uVoxelMaskDesc)
-                .addImageDescriptor(this.uVoxelAlbedoDesc)
-                .addImageDescriptor(this.uVolumeDesc)
-                .addImageDescriptor(this.uMetaDesc)
-                .addStorageBuffer(this.uEmissiveFogDesc)
-                .build();
+        buildUpdatePipeline();
 
         this.mParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.mDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -192,6 +186,39 @@ public class BlockFogManager {
                 .addImageDescriptor(this.mShadowDesc)
                 .addImageDescriptor(this.mVoxelOccDesc)
                 .build();
+    }
+
+    private void buildUpdatePipeline() {
+        this.updatePipeline = HybridResourceUtil.cleanUpPipeline(this.updatePipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        this.updatePipelineRtEnabled = useRt;
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("block_fog_volume_update")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_volume_update.comp")
+                .addStorageBuffer(this.uParamsDesc)
+                .addStorageBuffer(this.uLightsDesc)
+                .addStorageBuffer(this.uLightGridDesc)
+                .addImageDescriptor(this.uVoxelOccDesc)
+                .addImageDescriptor(this.uVoxelMaskDesc)
+                .addImageDescriptor(this.uVoxelAlbedoDesc)
+                .addImageDescriptor(this.uVolumeDesc)
+                .addImageDescriptor(this.uMetaDesc)
+                .addStorageBuffer(this.uEmissiveFogDesc);
+        if (useRt) {
+            this.uTlasDesc = new AccelerationStructureDescriptor(9, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addAccelerationStructure(this.uTlasDesc);
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+        } else {
+            this.uTlasDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+        }
+        this.updatePipeline = builder.build();
+    }
+
+    public void rebuildPipelinesForRt() {
+        if (this.updatePipelineRtEnabled != HybridConfig.isRtActive()) {
+            buildUpdatePipeline();
+        }
     }
 
     public void resize(int renderWidth, int renderHeight) {
@@ -299,7 +326,8 @@ public class BlockFogManager {
             int frameIndex,
             StorageBuffer paramsBuf,
             VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager
     ) {
         if (!isVolumeActive() || paramsBuf == null || voxelWorld == null || lightGrid == null) {
             return;
@@ -313,6 +341,11 @@ public class BlockFogManager {
         this.uVolumeDesc.setImage(this.volume);
         this.uMetaDesc.setImage(this.meta);
         this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
+        if (this.uTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.uTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
 
         // Compact 1/16 world-anchored dispatch over 64x32x32 2x2x4-cell blocks (65,536 threads).
         this.updatePipeline.dispatch(cmd, frameIndex,

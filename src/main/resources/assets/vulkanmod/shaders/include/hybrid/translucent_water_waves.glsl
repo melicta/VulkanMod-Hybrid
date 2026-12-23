@@ -40,9 +40,13 @@ vec2 ridgeShapeGrad(float n, float m) {
 // with distance-based octave band-limiting to eliminate noisy distant ripples.
 vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, float surfDist, bool isUnderwater) {
     float wt = timeSec * 0.32;
-    bool isHoriz = (abs(rawN.y) > 0.5) || isUnderwater;
-    float waveAmp = isHoriz ? 0.38 : 0.24;
-    float flatWeight = mix(0.07, 0.22, smoothstep(20.0, 90.0, surfDist));
+    bool isHoriz = (abs(rawN.y) > 0.5);
+    float ndotvGeo = max(dot(rawN, V), 0.0);
+    float effDist = surfDist / max(ndotvGeo, 0.14);
+    float waveAmp = isHoriz ? (isUnderwater ? 0.30 : 0.38) : 0.24;
+    float flatWeight = isUnderwater
+        ? mix(0.14, 0.42, smoothstep(10.0, 65.0, effDist))
+        : mix(0.07, 0.22, smoothstep(20.0, 90.0, surfDist));
 
     if (!isHoriz) {
         // Vertical flowing waterfall face: calm downward-scrolling anisotropic ripples in face tangent space.
@@ -59,8 +63,8 @@ vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, f
         return normalize(Nw + rawN * (flatWeight / (max(dot(rawN, V), 0.0) + 0.001)));
     }
 
-    float hiFade = smoothstep(38.0, 8.0, surfDist);
-    float midFade = smoothstep(75.0, 18.0, surfDist);
+    float hiFade = smoothstep(38.0, 8.0, effDist);
+    float midFade = smoothstep(75.0, 18.0, effDist);
 
     // Horizontal water (top, floating bottom, or underwater underside):
     // 6 anisotropic sheared octaves with rounded ridge sharpening on the two swell octaves.
@@ -129,7 +133,7 @@ vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, f
     }
 
     float signY = (rawN.y >= 0.0) ? 1.0 : -1.0;
-    vec3 Nw = normalize(vec3(-grad.x * waveAmp, signY, -grad.y * waveAmp));
+    vec3 Nw = normalize(vec3(-signY * grad.x * waveAmp, signY, -signY * grad.y * waveAmp));
     // Grazing-angle horizon flattening (IterationT Water_FS.glsl:186): prevents inverted rays & aliasing.
     return normalize(Nw + rawN * (flatWeight / (max(dot(rawN, V), 0.0) + 0.001)));
 }

@@ -60,6 +60,7 @@ public final class FrameLightingContext {
     public float renderDistanceBlocks = 256.0f;
     public float eyeSkyLight;
     public boolean isUnderwater;
+    public float waterSurfaceY;
     public boolean hasSkyLight;
     public boolean hasColoredShadow;
     public boolean farCascadeActive;
@@ -138,6 +139,7 @@ public final class FrameLightingContext {
         this.renderDistanceBlocks = 256.0f;
         this.eyeSkyLight = 0.0f;
         this.isUnderwater = false;
+        this.waterSurfaceY = 0.0f;
         this.hasSkyLight = false;
         this.hasColoredShadow = false;
         this.farCascadeActive = false;
@@ -159,6 +161,6 @@ public final class FrameLightingContext {
                 ? (mc.options.getEffectiveRenderDistance() * 16.0f)
                 : 256.0f;
         this.hasSkyLight = (level != null && this.dimMode == EnvironmentState.DIM_OVERWORLD);
-        this.isUnderwater = (this.fogMode == EnvironmentState.FOG_WATER);
+        this.isUnderwater = EnvironmentState.isCameraInWater(mc);
     }
 }

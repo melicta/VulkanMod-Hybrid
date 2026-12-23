@@ -1,14 +1,18 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.vulkan.VkCommandBuffer;
+
+import java.util.Map;
 
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -19,8 +23,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class DirectLightManager {
 
-    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 352 bytes
-    public static final int PARAMS_BYTES = 352;
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) = 368 bytes
+    public static final int PARAMS_BYTES = 368;
 
     private int width;
     private int height;
@@ -68,6 +72,8 @@ public class DirectLightManager {
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
     private ImageDescriptor dShadowFarDesc;
+    private AccelerationStructureDescriptor dTlasDesc;
+    private boolean directPipelineRtEnabled = false;
 
     private int currPing = 0;
     private int lastPrevPing = 1;
@@ -156,8 +162,15 @@ public class DirectLightManager {
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dShadowFarDesc = new ImageDescriptor(16, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        buildDirectPipeline();
+    }
 
-        this.directPipeline = ComputePipeline.builder("direct_lighting")
+    private void buildDirectPipeline() {
+        this.directPipeline = HybridResourceUtil.cleanUpPipeline(this.directPipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        this.directPipelineRtEnabled = useRt;
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("direct_lighting")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/direct_lighting.comp")
                 .addStorageBuffer(this.dParamsDesc)
                 .addImageDescriptor(this.dDepthDesc)
@@ -174,8 +187,22 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutSunDesc)
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
-                .addImageDescriptor(this.dShadowFarDesc)
-                .build();
+                .addImageDescriptor(this.dShadowFarDesc);
+        if (useRt) {
+            this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addAccelerationStructure(this.dTlasDesc);
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+        } else {
+            this.dTlasDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+        }
+        this.directPipeline = builder.build();
+    }
+
+    public void rebuildPipelinesForRt() {
+        if (this.directPipelineRtEnabled != HybridConfig.isRtActive()) {
+            buildDirectPipeline();
+        }
     }
 
     public void resize(int newWidth, int newHeight) {
@@ -207,6 +234,7 @@ public class DirectLightManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
@@ -218,7 +246,7 @@ public class DirectLightManager {
                 || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return false;
         }
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager,
                 invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
         return true;
     }
@@ -260,7 +288,8 @@ public class DirectLightManager {
             int frameIndex,
             MrtGbuffer gbuffer,
             ShadowMap shadowMap,
-            VoxelWorldManager voxelWorld
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
@@ -285,6 +314,11 @@ public class DirectLightManager {
         this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
         this.dShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
+        if (this.dTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.dTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
 
         this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
     }
@@ -309,6 +343,7 @@ public class DirectLightManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
@@ -371,6 +406,12 @@ public class DirectLightManager {
                 .putMat4(shadowMap.getFarShadowVPMatrix())
                 // offset 336: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
                 .putVec4(farOff.x, farOff.y, farOff.z, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f)
+                // offset 352: tlasCamOffset (xyz = currCam - tlasAnchor, w = float(rtFlags))
+                .putVec4(
+                        rtManager != null ? rtManager.getTlasCamOffsetX() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetY() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
+                        rtManager != null ? (float) rtManager.getRtFlags() : 0.0f)
                 .finish(PARAMS_BYTES);
     }
 

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
 #include "hybrid/params.glsl"
 
 // View-aligned froxel fog: sun god-rays, ambient sky haze and the height density
@@ -139,6 +140,7 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
 }
 
 shared vec3 sRayDir[8][8];
+shared float sCamUwSky;
 
 void main() {
     ivec3 fCoord = ivec3(gl_GlobalInvocationID.xyz);
@@ -147,6 +149,12 @@ void main() {
     if (lid.z == 0u) {
         vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
         sRayDir[lid.y][lid.x] = reconstructSkyRay(params.invCurrMVP, uv);
+        if (lid.x == 0u && lid.y == 0u) {
+            float camEyeSky = clamp(params.blockFogParams.w, 0.0, 1.0);
+            sCamUwSky = ((params.fogParams.w > 0.5 || ((params.voxelOriginMod.w >> 4) & 0xF) == 1) && (params.voxelOriginMod.w & 0xF) == 0)
+                    ? evalCeilingSkyFactor(vec3(0.0), camEyeSky, params.camWorldPosAndTime.y, false)
+                    : camEyeSky;
+        }
     }
     barrier();
 
@@ -196,24 +204,38 @@ void main() {
         if (dimMode == 0) {
             float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
             vec3 vp = camRelPos + params.voxelCamOffset.xyz;
-            bool inAirAboveWater = false;
+            bool inWater = false;
             ivec3 vc = ivec3(floor(vp));
             if (all(greaterThanEqual(vc, ivec3(0))) && all(lessThan(vc, ivec3(128)))) {
                 ivec3 tc = (vc + params.voxelOriginMod.xyz) & 127;
                 uint occ = texelFetch(voxelOccupancy, tc, 0).r;
-                inAirAboveWater = (occ == 0u || (occ >> 28u) == 2u);
+                if (isVoxelWaterOcc(occ)) {
+                    inWater = true;
+                } else if (occ != 0u) {
+                    vec3 vpBack = vp - rayDir * 0.85;
+                    ivec3 vb = ivec3(floor(vpBack));
+                    if (all(greaterThanEqual(vb, ivec3(0))) && all(lessThan(vb, ivec3(128)))) {
+                        uint occB = texelFetch(voxelOccupancy, (vb + params.voxelOriginMod.xyz) & 127, 0).r;
+                        inWater = isVoxelWaterOcc(occB);
+                    }
+                }
+            } else {
+                // Outside 128^3 voxel window (>56..64m): compare world Y against CPU-resolved water surface.
+                float waterSurfaceY = params.voxelCamOffset.w;
+                inWater = (worldY <= waterSurfaceY);
             }
+            bool inAirAboveWater = !inWater;
             sunInscatter = vec3(0.0);
             if (inAirAboveWater) {
                 // Stop drowning shoreline trees/bridges above the water surface in underwater fog.
                 density = 0.0010;
                 ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.18, 0.28, 0.45), dayFactor) * 0.25;
             } else {
-                // Use 3D ceiling probe instead of eyeSkyLight (which drops to 0 at ~15m depth in open ocean).
-                float uwSky = evalCeilingSkyFactor(camRelPos, 1.0, worldY, false);
+                float eyeSky = clamp(params.blockFogParams.w, 0.0, 1.0);
+                float uwSky = evalCeilingSkyFactor(camRelPos, max(eyeSky, sCamUwSky), worldY, false);
                 density = 0.022;
                 float vertGrad = clamp(rayDir.y, -1.0, 1.0) * 0.35 + 0.65;
-                ambientFog = mix(vec3(0.002, 0.015, 0.036), vec3(0.0055, 0.048, 0.098), dayFactor) * vertGrad * mix(0.03, 1.0, uwSky);
+                ambientFog = mix(vec3(0.002, 0.015, 0.036), vec3(0.0055, 0.048, 0.098), dayFactor) * vertGrad * mix(0.002, 1.0, uwSky);
             }
         } else if (dimMode == 1) {
             density = 0.025;

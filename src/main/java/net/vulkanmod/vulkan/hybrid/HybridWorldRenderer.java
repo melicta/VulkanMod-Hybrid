@@ -17,6 +17,7 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
@@ -81,6 +82,7 @@ public class HybridWorldRenderer {
     private ShadowMap shadowMap;
     private VoxelWorldManager voxelWorldManager;
     private LightGridManager lightGridManager;
+    private RtAccelerationManager rtAccelerationManager;
     private DirectLightManager directLightManager;
     private GiManager giManager;
     private SvgfDenoiserManager svgfDenoiserManager;
@@ -126,6 +128,7 @@ public class HybridWorldRenderer {
     private volatile boolean pendingRenderScaleResize = false;
     private volatile boolean pendingUpscalerReinit = false;
     private volatile boolean pendingShadowResize = false;
+    private volatile boolean pendingRtReinit = false;
     private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
@@ -180,6 +183,9 @@ public class HybridWorldRenderer {
 
         this.lightGridManager = new LightGridManager();
         this.lightGridManager.init(Renderer.getFramesNum());
+
+        this.rtAccelerationManager = new RtAccelerationManager();
+        this.rtAccelerationManager.init(Renderer.getFramesNum());
 
         this.directLightManager = new DirectLightManager();
         this.directLightManager.init(this.renderWidth, this.renderHeight, Renderer.getFramesNum());
@@ -299,6 +305,9 @@ public class HybridWorldRenderer {
         if (this.lightGridManager != null) {
             this.lightGridManager.resetTracking();
         }
+        if (this.rtAccelerationManager != null) {
+            this.rtAccelerationManager.resetWorldState();
+        }
         if (this.directLightManager != null) {
             this.directLightManager.resetHistory();
         }
@@ -344,6 +353,10 @@ public class HybridWorldRenderer {
         this.pendingShadowResize = true;
     }
 
+    public void scheduleRtReinit() {
+        this.pendingRtReinit = true;
+    }
+
     public void recreateForFrames(int newFramesNum) {
         if (this.shadowMap != null) {
             this.shadowMap.recreateForFrames(newFramesNum);
@@ -353,6 +366,9 @@ public class HybridWorldRenderer {
         }
         if (this.lightGridManager != null) {
             this.lightGridManager.recreateForFrames(newFramesNum);
+        }
+        if (this.rtAccelerationManager != null) {
+            this.rtAccelerationManager.recreateForFrames(newFramesNum);
         }
         if (this.directLightManager != null) {
             this.directLightManager.recreateForFrames(newFramesNum);
@@ -541,6 +557,28 @@ public class HybridWorldRenderer {
                 this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION);
             }
         }
+        if (this.pendingRtReinit) {
+            this.pendingRtReinit = false;
+            Vulkan.waitIdle();
+            if (this.rtAccelerationManager != null) {
+                this.rtAccelerationManager.init(Renderer.getFramesNum());
+            }
+            if (this.directLightManager != null) {
+                this.directLightManager.rebuildPipelinesForRt();
+            }
+            if (this.volumetricManager != null) {
+                this.volumetricManager.rebuildPipelinesForRt();
+            }
+            if (this.translucentPassManager != null) {
+                this.translucentPassManager.rebuildPipelineForRt();
+            }
+            if (this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
+                Minecraft mcReinit = Minecraft.getInstance();
+                if (mcReinit != null && mcReinit.levelRenderer != null) {
+                    mcReinit.levelRenderer.allChanged();
+                }
+            }
+        }
 
         if (this.renderWidth <= 0 || this.renderHeight <= 0
                 || this.displayWidth <= 0 || this.displayHeight <= 0) {
@@ -559,6 +597,9 @@ public class HybridWorldRenderer {
 
         if (this.shadowMap != null) {
             this.shadowMap.render(level, camX, camY, camZ, partialTick);
+        }
+        if (this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
+            this.rtAccelerationManager.update(cmd, frameIndex, level, camX, camY, camZ, this.shadowMap);
         }
 
         renderer.setHybridWorldPassActive(true);
@@ -579,7 +620,8 @@ public class HybridWorldRenderer {
             MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr, (float) (camX - vx));
             MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 4L, (float) (camY - vy));
             MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 8L, (float) (camZ - vz));
-            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 12L, 0.0f);
+            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 12L,
+                    this.frameContext != null ? this.frameContext.waterSurfaceY : (float) camY);
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr, (float) (vx & 127));
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 4L, (float) (vy & 127));
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 8L, (float) (vz & 127));
@@ -685,6 +727,13 @@ public class HybridWorldRenderer {
 
         ClientLevel level = mc != null ? mc.level : null;
         this.frameContext.populateEnvironment(mc, level);
+        if (this.frameContext.isUnderwater && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD && level != null) {
+            this.frameContext.waterSurfaceY = EnvironmentState.findWaterSurfaceY(
+                    level, this.pendingCamX, this.pendingCamY, this.pendingCamZ, this.eyeBlockPos);
+        } else {
+            this.frameContext.waterSurfaceY = (float) this.pendingCamY;
+        }
+        MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 12L, this.frameContext.waterSurfaceY);
         if (this.giManager != null) {
             this.giManager.setFrameContext(this.frameContext);
         }
@@ -724,6 +773,7 @@ public class HybridWorldRenderer {
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
+                    this.rtAccelerationManager,
                     this.invCurrMVP,
                     this.cameraDelta,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
@@ -745,6 +795,7 @@ public class HybridWorldRenderer {
                     this.shadowMap,
                     this.voxelWorldManager,
                     this.lightGridManager,
+                    this.rtAccelerationManager,
                     this.invCurrMVP,
                     this.prevUnjitteredVP,
                     this.cameraDelta,
@@ -794,7 +845,7 @@ public class HybridWorldRenderer {
                             cmd, currentFrame, this.shadowMap, this.voxelWorldManager);
                     if (bfActive) {
                         this.volumetricManager.dispatchBlockFogVolumeUpdate(
-                                cmd, currentFrame, this.voxelWorldManager, this.lightGridManager);
+                                cmd, currentFrame, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
                     }
                     this.volumetricManager.dispatchCloudHalfres(cmd, currentFrame, this.mrtGbuffer);
 
@@ -818,7 +869,7 @@ public class HybridWorldRenderer {
                             this.windowBReadBatch, this.windowBWriteBatch, null, true);
 
                     this.directLightManager.dispatchDirectLighting(
-                            cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
+                            cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager);
                     this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
                     if (bfMarchActive) {
                         this.volumetricManager.dispatchBlockFogHalfMarch(cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
@@ -883,6 +934,7 @@ public class HybridWorldRenderer {
                             this.mrtGbuffer,
                             this.directLightManager,
                             this.svgfDenoiserManager,
+                            this.voxelWorldManager,
                             this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null
                     );
                 }
@@ -916,6 +968,7 @@ public class HybridWorldRenderer {
                     this.shadowMap,
                     this.giManager,
                     this.lightGridManager,
+                    this.rtAccelerationManager,
                     this.currModelView,
                     this.currJitteredProj,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
@@ -1113,6 +1166,10 @@ public class HybridWorldRenderer {
             this.lightGridManager.cleanUp();
             this.lightGridManager = null;
         }
+        if (this.rtAccelerationManager != null) {
+            this.rtAccelerationManager.cleanUp();
+            this.rtAccelerationManager = null;
+        }
         if (this.voxelWorldManager != null) {
             this.voxelWorldManager.cleanUp();
             this.voxelWorldManager = null;
@@ -1198,6 +1255,10 @@ public class HybridWorldRenderer {
 
     public LightGridManager getLightGridManager() {
         return this.lightGridManager;
+    }
+
+    public RtAccelerationManager getRtAccelerationManager() {
+        return this.rtAccelerationManager;
     }
 
     public int getWorldFrameCounter() {

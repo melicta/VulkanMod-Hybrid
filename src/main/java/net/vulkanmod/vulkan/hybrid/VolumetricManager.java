@@ -6,6 +6,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
@@ -42,8 +43,8 @@ public class VolumetricManager {
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
-    // + far shadow cascade: mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) = 528 bytes
-    public static final int PARAMS_BYTES = 528;
+    // + far shadow cascade: mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) = 544 bytes
+    public static final int PARAMS_BYTES = 544;
 
     private int renderWidth;
     private int renderHeight;
@@ -106,6 +107,7 @@ public class VolumetricManager {
     private ImageDescriptor mCloudDesc;
     private ImageDescriptor mFroxelAccumDesc;
     private ImageDescriptor mBlockFogDesc;
+    private ImageDescriptor mVoxelOccDesc;
     private ImageDescriptor mOutHdrDesc;
 
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
@@ -245,6 +247,7 @@ public class VolumetricManager {
         this.mCloudDesc = new ImageDescriptor(8, "sampler2D", "cloudHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mFroxelAccumDesc = new ImageDescriptor(9, "sampler3D", "froxelAccum", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mBlockFogDesc = new ImageDescriptor(11, "sampler2D", "blockFogHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mVoxelOccDesc = new ImageDescriptor(12, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -260,6 +263,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mCloudDesc)
                 .addImageDescriptor(this.mFroxelAccumDesc)
                 .addImageDescriptor(this.mBlockFogDesc)
+                .addImageDescriptor(this.mVoxelOccDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -313,6 +317,7 @@ public class VolumetricManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Matrix4f prevUnjitteredVP,
             Vector3f cameraDelta,
@@ -356,7 +361,9 @@ public class VolumetricManager {
                     : 256.0f;
         }
         boolean hasSkyLight = (dimMode == EnvironmentState.DIM_OVERWORLD);
-        boolean isUnderwater = (fogMode == EnvironmentState.FOG_WATER);
+        boolean isUnderwater = (this.frameContext != null)
+                ? this.frameContext.isUnderwater
+                : EnvironmentState.isCameraInWater(mc);
         boolean cloudsEnabled = hasSkyLight && (mc == null || mc.options == null || mc.options.getCloudsType() != CloudStatus.OFF);
 
         if (cameraCut || isUnderwater != this.prevUnderwater
@@ -373,7 +380,7 @@ public class VolumetricManager {
 
         updateCameraCells(camX, camY, camZ);
 
-        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid,
+        writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager,
                 invCurrMVP, prevUnjitteredVP, cameraDelta,
                 camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled,
                 nightVisionScale, eyeSkyLight, renderDistanceBlocks, envR, envG, envB);
@@ -422,11 +429,18 @@ public class VolumetricManager {
             VkCommandBuffer cmd,
             int frameIndex,
             VoxelWorldManager voxelWorld,
-            LightGridManager lightGrid
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockFog != null && this.blockFog.isVolumeActive() && paramsBuf != null) {
-            this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid);
+            this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid, rtManager);
+        }
+    }
+
+    public void rebuildPipelinesForRt() {
+        if (this.blockFog != null) {
+            this.blockFog.rebuildPipelinesForRt();
         }
     }
 
@@ -487,10 +501,11 @@ public class VolumetricManager {
             MrtGbuffer gbuffer,
             DirectLightManager directLight,
             SvgfDenoiserManager svgf,
+            VoxelWorldManager voxelWorld,
             VulkanImage depthR32f
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
-        if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null) {
+        if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null || voxelWorld == null) {
             return;
         }
 
@@ -520,6 +535,7 @@ public class VolumetricManager {
             this.mCloudDesc.setImage(outCloud);
             this.mFroxelAccumDesc.setImage(this.froxelAccum);
             this.mBlockFogDesc.setImage(blockFogHalf);
+            this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -550,6 +566,7 @@ public class VolumetricManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
             Matrix4f prevUnjitteredVP,
             Vector3f cameraDelta,
@@ -604,12 +621,12 @@ public class VolumetricManager {
                 .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
                 // offset 320: froxelSize + frameCounter
                 .putIVec4(FROXEL_X, FROXEL_Y, FROXEL_Z, this.frameCounter)
-                // offset 336: voxelCamOffset
+                // offset 336: voxelCamOffset (w = waterSurfaceY)
                 .putVec4(
                         (float) (camX - voxelWorld.getOriginBlockX()),
                         (float) (camY - voxelWorld.getOriginBlockY()),
                         (float) (camZ - voxelWorld.getOriginBlockZ()),
-                        0.0f)
+                        this.frameContext != null ? this.frameContext.waterSurfaceY : (float) camY)
                 // offset 352: voxelOriginMod (w = packed dimMode | (fogMode << 4) | (cloudsEnabled ? 0x100 : 0))
                 .putIVec4(
                         voxelWorld.getOriginBlockX() & 127,
@@ -638,6 +655,12 @@ public class VolumetricManager {
                 .putMat4(shadowMap.getFarShadowVPMatrix())
                 // offset 512: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)
                 .putVec4(farOff.x, farOff.y, farOff.z, shadowMap.isFarCascadeActive() ? 1.0f : 0.0f)
+                // offset 528: tlasCamOffset (xyz = currCam - tlasAnchor, w = float(rtFlags))
+                .putVec4(
+                        rtManager != null ? rtManager.getTlasCamOffsetX() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetY() : 0.0f,
+                        rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
+                        rtManager != null ? (float) rtManager.getRtFlags() : 0.0f)
                 .finish(PARAMS_BYTES);
     }
 

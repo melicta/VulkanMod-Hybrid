@@ -81,25 +81,30 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 
 | Buffer (size) | Offset | Field | Meaning |
 | --- | --- | --- | --- |
-| `DirectLightParams` (`352 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
-| `DirectLightParams` (`352 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
-| `DirectLightParams` (`352 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
-| `DirectLightParams` (`352 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
-| `DirectLightParams` (`352 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `DirectLightParams` (`368 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
+| `DirectLightParams` (`368 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
+| `DirectLightParams` (`368 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
+| `DirectLightParams` (`368 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
+| `DirectLightParams` (`368 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `DirectLightParams` (`368 B`) | `352` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
 | `GiParams` (`336 B`) | `268` | `worldPhase.w` | `dimMode + clamp(nightVisionScale, 0, 1) * 0.5` |
 | `GiParams` (`336 B`) | `320` | `originSecDelta` | Toroidal voxel section origin shift |
-| `VolumetricParams` (`528 B`) | `364` | `voxelOriginMod.w` | `dimMode \| (fogMode << 4) \| (cloudsEnabled ? 0x100 : 0)` |
-| `VolumetricParams` (`528 B`) | `416` | `blockFogParams.x` | `BLOCK_FOG_CALIBRATION` (default `40.0`) |
-| `VolumetricParams` (`528 B`) | `428` | `blockFogParams.w` | `eyeSkyLight` |
-| `VolumetricParams` (`528 B`) | `432` | `envFogColorAndStrength` | `.rgb = shaderFogColor`, `.w = nightVisionScale` |
-| `VolumetricParams` (`528 B`) | `448` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
-| `VolumetricParams` (`528 B`) | `512` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `VolumetricParams` (`544 B`) | `348` | `voxelCamOffset.w` | `waterSurfaceY` (CPU-resolved world-space water surface Y) |
+| `VolumetricParams` (`544 B`) | `364` | `voxelOriginMod.w` | `dimMode \| (fogMode << 4) \| (cloudsEnabled ? 0x100 : 0)` |
+| `VolumetricParams` (`544 B`) | `416` | `blockFogParams.x` | `BLOCK_FOG_CALIBRATION` (default `40.0`) |
+| `VolumetricParams` (`544 B`) | `428` | `blockFogParams.w` | `eyeSkyLight` |
+| `VolumetricParams` (`544 B`) | `432` | `envFogColorAndStrength` | `.rgb = shaderFogColor`, `.w = nightVisionScale` |
+| `VolumetricParams` (`544 B`) | `448` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
+| `VolumetricParams` (`544 B`) | `512` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `VolumetricParams` (`544 B`) | `528` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
 | `PostProcessParams` / `UpscalerParams` (`48 B`) | `32..44` | `swapchainFlags` | `ivec4(isSrgbSwapchain, hasSkyLight, dimMode, 0)` (split ownership: `UpscalerManager` for `upscale_fallback.comp`, `PostProcessManager` for `exposure_adapt.comp` / `tonemap_present.fsh`) |
+| `TranslucentUB` | — | `VoxelCamOffset.w` | `waterSurfaceY` (CPU-resolved world-space water surface Y) |
 | `TranslucentUB` | — | `TranslucentSunDir4.w` | `isUnderwater` (Snell's window) |
 | `TranslucentUB` | — | `TranslucentRenderSize4.w` | `eyeSkyLight` |
 | `TranslucentUB` | — | `TranslucentEnvFog4` | `(rgb, nightVisionScale)` |
 | `TranslucentUB` | — | `TranslucentEnvMeta4` | `(dimMode, fogMode, hasSkyLight, renderDistBlocks)` |
 | `TranslucentUB` | — | `TranslucentBlockFog4` | `(blockFogAnchor.xyz, calibration)` (`0` when inactive) |
+| `TranslucentUB` | — | `TranslucentTlasOffset4` | `(tlasCamOffset.xyz, float(rtFlags))` |
 
 ## 5. Math, Shadow, Voxel, Dimension & Vulkan Pitfalls
 

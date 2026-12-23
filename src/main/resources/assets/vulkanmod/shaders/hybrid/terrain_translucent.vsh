@@ -19,6 +19,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentEnvFog4;    // rgb = envFogColor (sRGB), w = nightVisionScale
     vec4 TranslucentEnvMeta4;   // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = renderDistBlocks
     vec4 TranslucentBlockFog4;  // xyz = blockFogAnchor, w = calibration (0 when inactive)
+    vec4 TranslucentTlasOffset4;// xyz = tlasCamOffset, w = float(rtFlags)
 };
 
 layout (binding = 2) uniform SectionData {

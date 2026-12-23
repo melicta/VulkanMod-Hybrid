@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/params.glsl"
 
@@ -21,8 +22,18 @@ layout (binding = 7, r32f) uniform writeonly image2D outDepthR32f;
 layout (binding = 8) uniform sampler2D cloudHalf;
 layout (binding = 9) uniform sampler3D froxelAccum;
 layout (binding = 11) uniform sampler2D blockFogHalf;
+layout (binding = 12) uniform usampler3D voxelOccupancy;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
+
+bool isVoxelWaterComposite(vec3 camRelPos, bool fallbackUnderwater) {
+    vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        return fallbackUnderwater;
+    }
+    ivec3 tc = (ivec3(floor(p)) + params.voxelOriginMod.xyz) & 127;
+    return isVoxelWaterOcc(texelFetch(voxelOccupancy, tc, 0).r);
+}
 
 // Must match MARCH_RANGE in block_fog_march.comp: half-res alpha stores
 // min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
@@ -142,6 +153,7 @@ void main() {
     vec3 rayDir;
     float fogSliceW;
     float worldDist = 0.0;
+    float waterDist = 0.0;
     float cylDist = 0.0;
     uint matId = 0u;
     bool isSky = (depth >= 0.999999);
@@ -152,6 +164,7 @@ void main() {
     float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
     vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
+    bool surfaceInWater = isUnderwater;
 
     vec3 dimBackdrop = getDimBackdrop(dimMode, envFogLin);
 
@@ -226,11 +239,23 @@ void main() {
 
         vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
         worldDist = length(camRelPos);
+        waterDist = worldDist;
         cylDist = max(length(camRelPos.xz), abs(camRelPos.y));
         rayDir = camRelPos / max(worldDist, 1e-4);
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
 
-        if (isUnderwater && dimMode == 0 && matId != 0u) {
+        if (isUnderwater && dimMode == 0) {
+            float waterSurfaceY = params.voxelCamOffset.w;
+            vec3 probePos = camRelPos - rayDir * min(0.30, worldDist * 0.5);
+            float probeWorldY = params.camWorldPosAndTime.y + probePos.y;
+            surfaceInWater = isVoxelWaterComposite(probePos, probeWorldY <= waterSurfaceY);
+            if (!surfaceInWater && rayDir.y > 1e-4) {
+                float tExit = max(waterSurfaceY - params.camWorldPosAndTime.y, 0.0) / rayDir.y;
+                waterDist = min(worldDist, tExit);
+            }
+        }
+
+        if (isUnderwater && dimMode == 0 && matId != 0u && surfaceInWater) {
             float sunL = dot(sun, vec3(0.2126, 0.7152, 0.0722));
             if (sunL > 0.002) {
                 vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
@@ -254,7 +279,8 @@ void main() {
         } else if (fogMode == 5) {
             hdr *= exp(-0.20 * worldDist);
         } else if (isUnderwater) {
-            vec3 waterAbs = pow(vec3(0.10, 0.56, 0.94), vec3(worldDist * 0.045));
+            float absDist = (dimMode == 0) ? waterDist : worldDist;
+            vec3 waterAbs = pow(vec3(0.10, 0.56, 0.94), vec3(absDist * 0.045));
             hdr *= waterAbs;
         }
     }
@@ -279,16 +305,18 @@ void main() {
             float t = exp(-max(worldDist - 6.0, 0.0) * 0.16);
             hdr = mix(vec3(0.004, 0.005, 0.008), hdr, t);
         } else if (isUnderwater) {
-            float tailBlend = smoothstep(24.0, 48.0, worldDist);
+            float absDist = (dimMode == 0) ? waterDist : worldDist;
+            float tailBlend = smoothstep(24.0, 48.0, absDist);
             if (tailBlend > 0.0) {
                 vec3 abyss;
                 if (dimMode == 0) {
                     float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-                    abyss = vec3(0.005, 0.044, 0.092) * mix(0.20, 1.0, dayFactor) * mix(0.12, 1.0, smoothstep(0.02, 0.35, eyeSkyLight));
+                    float uwAbyssSky = max(smoothstep(0.02, 0.35, eyeSkyLight), smoothstep(0.002, 0.015, fog.b));
+                    abyss = vec3(0.005, 0.044, 0.092) * mix(0.20, 1.0, dayFactor) * mix(0.002, 1.0, uwAbyssSky);
                 } else {
                     abyss = dimBackdrop * 0.45;
                 }
-                float tailTrans = exp(-max(worldDist - 24.0, 0.0) * 0.035);
+                float tailTrans = exp(-max(absDist - 24.0, 0.0) * 0.035);
                 hdr = mix(hdr, mix(abyss, hdr, tailTrans), tailBlend);
             }
         } else if (dimMode == 1 || dimMode == 2) {

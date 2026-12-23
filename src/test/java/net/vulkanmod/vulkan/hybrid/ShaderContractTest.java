@@ -83,6 +83,21 @@ class ShaderContractTest {
     }
 
     @Test
+    void rtCommonDefinesMaskConstantsWithoutRayQueryParameterBug() throws IOException {
+        Path rtCommon = HYBRID_INCLUDES_DIR.resolve("rt_common.glsl");
+        assertTrue(Files.isRegularFile(rtCommon), "Missing header: " + rtCommon);
+        String src = Files.readString(rtCommon);
+        assertTrue(src.contains("RT_MASK_SOLID"), "rt_common.glsl must define RT_MASK_SOLID");
+        assertTrue(src.contains("RT_MASK_LEAVES"), "rt_common.glsl must define RT_MASK_LEAVES");
+        assertTrue(src.contains("RT_MASK_GLASS"), "rt_common.glsl must define RT_MASK_GLASS");
+        assertTrue(src.contains("RT_MASK_ENTITY"), "rt_common.glsl must define RT_MASK_ENTITY");
+        assertFalse(
+                Pattern.compile("\\b(bool|vec3|void|float)\\s+rt[A-Za-z0-9_]*\\s*\\([^)]*accelerationStructureEXT").matcher(src).find(),
+                "rt_common.glsl must reference global tlas instead of passing accelerationStructureEXT as a parameter"
+        );
+    }
+
+    @Test
     void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
         String src = Files.readString(PARAMS_GLSL);
         Map<String, Integer> expected = Map.of(

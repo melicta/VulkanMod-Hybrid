@@ -12,6 +12,9 @@ import net.vulkanmod.render.chunk.util.StaticQueue;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
@@ -171,6 +174,26 @@ public class DrawBuffers {
 
         updateUniformData(section);
 
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        if (rt != null && rt.isActive()) {
+            VoxelSectionData vox = section.getVoxelSectionData();
+            boolean hasColoredGlass = vox != null && vox.hasColoredGlass;
+            if (doUpload && segment != null && areaBuffer != null) {
+                var gpuBuf = areaBuffer.getBuffer();
+                rt.onSectionUploaded(
+                        this.index, section.inAreaIndex,
+                        section.xOffset() >> 4, section.yOffset() >> 4, section.zOffset() >> 4,
+                        renderType,
+                        gpuBuf.getId(), gpuBuf.getDeviceAddress(), gpuBuf.getBufferSize(),
+                        segment.offset / vertexSize, size / vertexSize,
+                        hasColoredGlass, buffer
+                );
+            } else {
+                rt.onSectionReset(this.index, section.inAreaIndex, renderType);
+            }
+        }
+
         buffer.release();
     }
 
@@ -215,7 +238,11 @@ public class DrawBuffers {
         };
 
         return this.vertexBuffers.computeIfAbsent(
-                renderType, renderType1 -> new AreaBuffer(AreaBuffer.Usage.VERTEX, initialSize, vertexSize));
+                renderType, renderType1 -> {
+                    AreaBuffer ab = new AreaBuffer(AreaBuffer.Usage.VERTEX, initialSize, vertexSize);
+                    ab.setRtOwner(this.index, renderType1);
+                    return ab;
+                });
     }
 
     public AreaBuffer getAreaBuffer(TerrainRenderType r) {
@@ -683,6 +710,12 @@ public class DrawBuffers {
 
         if (!this.allocated)
             return;
+
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        if (rt != null && rt.isActive()) {
+            rt.onChunkAreaReleased(this.index);
+        }
 
         this.vertexBuffers.values().forEach(AreaBuffer::freeBuffer);
         this.vertexBuffers.clear();

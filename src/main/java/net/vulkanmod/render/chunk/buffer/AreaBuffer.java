@@ -3,6 +3,9 @@ package net.vulkanmod.render.chunk.buffer;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceOpenHashMap;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.chunk.util.Util;
+import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.*;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
@@ -28,6 +31,8 @@ public class AreaBuffer {
 
     int size, used = 0;
     int segments = 0;
+    private int rtOwnerAreaIndex = -1;
+    private TerrainRenderType rtOwnerRenderType;
 
     public AreaBuffer(Usage usage, int elementCount, int elementSize) {
         this.usage = usage.usage;
@@ -186,6 +191,14 @@ public class AreaBuffer {
         this.buffer.scheduleFree();
         this.buffer = dst;
 
+        if (this.rtOwnerAreaIndex >= 0 && this.rtOwnerRenderType != null && this.usage == Usage.VERTEX.usage) {
+            HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+            RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+            if (rt != null && rt.isActive()) {
+                rt.onAreaBufferReallocated(this.rtOwnerAreaIndex, this.rtOwnerRenderType, dst.getId(), dst.getDeviceAddress(), dst.getBufferSize());
+            }
+        }
+
         if (last.isFree()) {
             last.size += increment;
         }
@@ -315,6 +328,15 @@ public class AreaBuffer {
 
     public long getId() {
         return this.buffer.getId();
+    }
+
+    public Buffer getBuffer() {
+        return this.buffer;
+    }
+
+    public void setRtOwner(int areaIndex, TerrainRenderType renderType) {
+        this.rtOwnerAreaIndex = areaIndex;
+        this.rtOwnerRenderType = renderType;
     }
 
     public void freeBuffer() {

@@ -4,7 +4,7 @@
 // Canonical std430 SSBO parameter block field definitions.
 // Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
 
-// DirectLightManager.PARAMS_BYTES = 352
+// DirectLightManager.PARAMS_BYTES = 368
 #define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -18,7 +18,8 @@
     ivec4 renderSize; \
     ivec4 prevLightGridOriginDelta; \
     mat4 shadowVP_far; \
-    vec4 farShadowCamOffset;
+    vec4 farShadowCamOffset; \
+    vec4 tlasCamOffset;
 
 // GiManager.PARAMS_BYTES = 336
 #define HYBRID_GI_PARAMS_FIELDS \
@@ -35,7 +36,7 @@
     ivec4 renderAndGiSize; \
     ivec4 originSecDelta;
 
-// VolumetricManager.PARAMS_BYTES = 528
+// VolumetricManager.PARAMS_BYTES = 544
 #define HYBRID_VOLUMETRIC_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 prevUnjitteredVP; \
@@ -57,7 +58,8 @@
     vec4 blockFogParams; \
     vec4 envFogColorAndStrength; \
     mat4 shadowVP_far; \
-    vec4 farShadowCamOffset;
+    vec4 farShadowCamOffset; \
+    vec4 tlasCamOffset;
 
 // SvgfDenoiserManager.PARAMS_BYTES = 128
 #define HYBRID_SVGF_PARAMS_FIELDS \

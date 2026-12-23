@@ -17,15 +17,20 @@ import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
 import net.vulkanmod.vulkan.shader.Uniforms;
+import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.SamplerManager;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.MappedBuffer;
+
+import java.util.List;
+import java.util.Map;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
@@ -58,6 +63,7 @@ public class TranslucentPassManager {
     private static final MappedBuffer envFog4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer envMeta4Buffer = new MappedBuffer(4 * Float.BYTES);
     private static final MappedBuffer blockFog4Buffer = new MappedBuffer(4 * Float.BYTES);
+    private static final MappedBuffer tlasOffset4Buffer = new MappedBuffer(4 * Float.BYTES);
     private final float[] envFogRgbScratch = new float[3];
     private final VulkanImage[] sampledBarrierBatch = new VulkanImage[10];
     private FrameLightingContext frameContext;
@@ -69,6 +75,8 @@ public class TranslucentPassManager {
     private GraphicsPipeline translucentPipeline;
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
+    private AccelerationStructureDescriptor tlasDesc;
+    private boolean pipelineRtEnabled = false;
     private long translucentAtlasSampler = 0L;
     private boolean warnedNoDualSrc = false;
 
@@ -83,6 +91,7 @@ public class TranslucentPassManager {
         Uniforms.vec4f_uniformMap.put("TranslucentEnvFog4", () -> envFog4Buffer);
         Uniforms.vec4f_uniformMap.put("TranslucentEnvMeta4", () -> envMeta4Buffer);
         Uniforms.vec4f_uniformMap.put("TranslucentBlockFog4", () -> blockFog4Buffer);
+        Uniforms.vec4f_uniformMap.put("TranslucentTlasOffset4", () -> tlasOffset4Buffer);
     }
 
     public void init(int renderWidth, int renderHeight) {
@@ -129,6 +138,7 @@ public class TranslucentPassManager {
                         .addUniform("vec4", "TranslucentEnvFog4")
                         .addUniform("vec4", "TranslucentEnvMeta4")
                         .addUniform("vec4", "TranslucentBlockFog4")
+                        .addUniform("vec4", "TranslucentTlasOffset4")
                         .build())
                 .addUB(PipelineConfigs.TERRAIN_UB2)
                 .setPushConstants(PipelineConfigs.TERRAIN_PC)
@@ -148,6 +158,18 @@ public class TranslucentPassManager {
 
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         this.lightGridDesc = new StorageBufferDescriptor(10, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+        boolean useRt = HybridConfig.isRtActive();
+        this.pipelineRtEnabled = useRt;
+        List<AccelerationStructureDescriptor> asList = null;
+        Map<String, String> defines;
+        if (useRt) {
+            this.tlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT);
+            asList = List.of(this.tlasDesc);
+            defines = Map.of("HYBRID_USE_RT", "1");
+        } else {
+            this.tlasDesc = null;
+            defines = Map.of("HYBRID_USE_RT", "0");
+        }
 
         this.translucentPipeline = PipelineManager.createHybridPipeline(
                 "terrain_translucent",
@@ -156,6 +178,8 @@ public class TranslucentPassManager {
                 PipelineManager.getTerrainVertexFormat(),
                 new int[]{VK_FORMAT_R16G16B16A16_SFLOAT},
                 MrtGbuffer.DEPTH_FORMAT,
+                asList,
+                defines,
                 this.lightsDesc,
                 this.lightGridDesc
         );
@@ -163,6 +187,13 @@ public class TranslucentPassManager {
             if (desc.getBinding() == 5) {
                 desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             }
+        }
+    }
+
+    public void rebuildPipelineForRt() {
+        if (this.pipelineRtEnabled != HybridConfig.isRtActive()) {
+            this.translucentPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentPipeline);
+            createPipeline();
         }
     }
 
@@ -195,6 +226,7 @@ public class TranslucentPassManager {
             ShadowMap shadowMap,
             GiManager giManager,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             Matrix4f modelView,
             Matrix4f projection,
             double camX, double camY, double camZ,
@@ -220,7 +252,7 @@ public class TranslucentPassManager {
         }
 
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
-        updateUniformBuffers(shadowMap, hasColoredShadow, camX, camY, camZ, timeSec, eyeSkyLight,
+        updateUniformBuffers(shadowMap, hasColoredShadow, rtManager, camX, camY, camZ, timeSec, eyeSkyLight,
                 blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive);
 
         Renderer renderer = Renderer.getInstance();
@@ -250,7 +282,7 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, cloudNoise3D, voxelWorld, shadowMap, giManager, lightGrid, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, cloudNoise3D, voxelWorld, shadowMap, giManager, lightGrid, rtManager, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -304,11 +336,17 @@ public class TranslucentPassManager {
             ShadowMap shadowMap,
             GiManager giManager,
             LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
             com.mojang.blaze3d.textures.GpuTextureView atlasTexView,
             VulkanImage atlasImg
     ) {
         this.lightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.lightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
+        if (this.tlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            this.tlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
 
         if (this.translucentAtlasSampler == 0L) {
             this.translucentAtlasSampler = SamplerManager.getSampler(true, false, 0, false, 0);
@@ -456,7 +494,7 @@ public class TranslucentPassManager {
     }
 
     private void updateUniformBuffers(
-            ShadowMap shadowMap, boolean hasColoredGlass,
+            ShadowMap shadowMap, boolean hasColoredGlass, RtAccelerationManager rtManager,
             double camX, double camY, double camZ, float timeSec, float eyeSkyLight,
             float blockFogAnchorX, float blockFogAnchorY, float blockFogAnchorZ, boolean blockFogVolumeActive
     ) {
@@ -504,7 +542,9 @@ public class TranslucentPassManager {
                     : 256.0f;
         }
         boolean hasSkyLight = (dimMode == EnvironmentState.DIM_OVERWORLD);
-        boolean isUnderwater = (fogMode == EnvironmentState.FOG_WATER);
+        boolean isUnderwater = (this.frameContext != null)
+                ? this.frameContext.isUnderwater
+                : EnvironmentState.isCameraInWater(Minecraft.getInstance());
 
         // Preserve Round 7.8 Snell's window flag in TranslucentSunDir4.w
         putVec4(sunDir4Buffer, sunX, sunY, sunZ, isUnderwater ? 1.0f : 0.0f);
@@ -534,6 +574,12 @@ public class TranslucentPassManager {
                 blockFogAnchorY,
                 blockFogAnchorZ,
                 blockFogVolumeActive ? HybridConfig.BLOCK_FOG_CALIBRATION : 0.0f);
+
+        putVec4(tlasOffset4Buffer,
+                rtManager != null ? rtManager.getTlasCamOffsetX() : 0.0f,
+                rtManager != null ? rtManager.getTlasCamOffsetY() : 0.0f,
+                rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
+                rtManager != null ? (float) rtManager.getRtFlags() : 0.0f);
     }
 
     private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {

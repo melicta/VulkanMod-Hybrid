@@ -276,7 +276,16 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, inout uint rng) {
                 if (vType == 7u) {
                     vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
                     rayTint *= mix(vec3(1.0), glassCol, 0.82);
-                } else if (vType != 3u) { // Skip water/transparent so light transmits cleanly
+                } else if (vType == 3u) {
+                    if (isVoxelWaterOcc(occ)) {
+                        // Attenuate IRC rays passing through water so sunlit submerged packed_ice keels
+                        // do not bounce 100% unattenuated sunlight into above-water air IRC cells.
+                        rayTint *= vec3(0.45, 0.72, 0.84);
+                        if (max(rayTint.r, max(rayTint.g, rayTint.b)) < 0.03) {
+                            break;
+                        }
+                    }
+                } else {
                     vec3 candHitP = p;
                     vec3 candSurfN = hitNormal;
                     bool subHit = true;
