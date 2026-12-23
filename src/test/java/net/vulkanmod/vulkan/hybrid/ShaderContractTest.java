@@ -147,6 +147,14 @@ class ShaderContractTest {
             );
         }
 
+        for (String name : List.of("rain_streak.fsh", "rain_splash_drop.fsh", "rain_splash_jet.fsh", "rain_sim.comp")) {
+            String src = Files.readString(HYBRID_SHADERS_DIR.resolve(name));
+            assertFalse(
+                    Pattern.compile("\\b(bool|vec3|void|float|uvec2)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
+                    name + " must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
+            );
+        }
+
         for (String name : List.of("rt_specular_half.comp", "specular_denoise.comp")) {
             String src = Files.readString(HYBRID_SHADERS_DIR.resolve(name));
             int sanitizeIdx = src.indexOf("sanitizeRgb(");
@@ -167,7 +175,8 @@ class ShaderContractTest {
                 "HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES,
                 "HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES,
                 "HYBRID_SPECULAR_PARAMS_FIELDS", RtSpecularManager.PARAMS_BYTES,
-                "HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES
+                "HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES,
+                "HYBRID_RAIN_PARAMS_FIELDS", RainParticleManager.PARAMS_BYTES
         );
 
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {

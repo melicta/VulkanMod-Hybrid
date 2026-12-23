@@ -62,8 +62,18 @@ public final class HybridBenchmarkHelper {
     private static volatile float targetYaw = 0.0f;
     private static volatile float targetPitch = 5.0f;
     private static volatile long lockedDayTime = 3500L;
+    private static volatile float activeSceneRain = -1.0f;
+    private static volatile float activeSceneThunder = -1.0f;
 
     private HybridBenchmarkHelper() {
+    }
+
+    public static float getActiveSceneRain() {
+        return activeSceneRain;
+    }
+
+    public static float getActiveSceneThunder() {
+        return activeSceneThunder;
     }
 
     public static void reset() {
@@ -75,6 +85,8 @@ public final class HybridBenchmarkHelper {
         deathRespawnTick = 0;
         sceneBuilt = false;
         statsReset = false;
+        activeSceneRain = -1.0f;
+        activeSceneThunder = -1.0f;
         restoreOptionsIfSaved();
     }
 
@@ -218,10 +230,21 @@ public final class HybridBenchmarkHelper {
         if (sceneBuilt) {
             float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
             float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
-            clientPlayer.setPos(targetX, targetY, targetZ);
-            clientPlayer.xo = targetX;
-            clientPlayer.yo = targetY;
-            clientPlayer.zo = targetZ;
+            double px = targetX;
+            double py = targetY;
+            double pz = targetZ;
+            if ("rain_motion".equals(HybridConfig.BENCH_SCENE) && hybrid != null) {
+                float t = hybrid.getWorldFrameCounter() * 0.035f;
+                px = targetX + Math.sin(t) * 4.5;
+                pz = targetZ + Math.cos(t * 0.5) * 1.8 - 1.8;
+                if (Float.isNaN(HybridConfig.TEST_YAW)) {
+                    yaw = targetYaw + (float) (Math.sin(t) * 28.0);
+                }
+            }
+            clientPlayer.setPos(px, py, pz);
+            clientPlayer.xo = px;
+            clientPlayer.yo = py;
+            clientPlayer.zo = pz;
             clientPlayer.setDeltaMovement(0.0, 0.0, 0.0);
             clientPlayer.setYRot(yaw);
             clientPlayer.yRotO = yaw;
@@ -278,13 +301,21 @@ public final class HybridBenchmarkHelper {
         player.getAbilities().flying = true;
         player.onUpdateAbilities();
 
-        if (HybridConfig.TEST_RAIN > 0.01f) {
-            level.setWeatherParameters(0, 12000, true, false);
-            level.setRainLevel(HybridConfig.TEST_RAIN);
-        } else {
+        boolean isRainScene = scene.startsWith("rain_");
+        if (HybridConfig.TEST_RAIN > 0.01f || HybridConfig.TEST_THUNDER > 0.01f) {
+            boolean thunder = HybridConfig.TEST_THUNDER > 0.01f;
+            level.setWeatherParameters(0, 12000, true, thunder);
+            level.setRainLevel(HybridConfig.TEST_RAIN > 0.01f ? HybridConfig.TEST_RAIN : 1.0f);
+            level.setThunderLevel(thunder ? HybridConfig.TEST_THUNDER : 0.0f);
+        } else if (!isRainScene) {
+            activeSceneRain = -1.0f;
+            activeSceneThunder = -1.0f;
             level.setWeatherParameters(12000, 0, false, false);
             if (HybridConfig.TEST_RAIN >= 0.0f) {
                 level.setRainLevel(0.0f);
+            }
+            if (HybridConfig.TEST_THUNDER >= 0.0f) {
+                level.setThunderLevel(0.0f);
             }
         }
 
@@ -300,6 +331,11 @@ public final class HybridBenchmarkHelper {
             case "night" -> setupNightScene(level, player);
             case "forest" -> setupForestScene(level, player);
             case "day" -> setupDayScene(level, player);
+            case "rain_normal" -> setupRainCourtyardScene(level, 0.65f, 0.0f, false, 4500L);
+            case "rain_heavy" -> setupRainCourtyardScene(level, 1.0f, 0.0f, false, 5000L);
+            case "rain_storm" -> setupRainCourtyardScene(level, 1.0f, 1.0f, false, 6000L);
+            case "rain_shelter" -> setupRainCourtyardScene(level, 1.0f, 0.85f, true, 5200L);
+            case "rain_motion" -> setupRainCourtyardScene(level, 1.0f, 0.85f, false, 5200L);
             default -> setupDayScene(level, player);
         }
 
@@ -820,6 +856,126 @@ public final class HybridBenchmarkHelper {
         level.setBlock(new BlockPos(x, y + 1, z), cobble, 2);
         level.setBlock(new BlockPos(x, y + 2, z), lightBlock, 2);
         level.setBlock(new BlockPos(x, y + 3, z), lightBlock, 2);
+    }
+
+    private static void setupRainCourtyardScene(ServerLevel level, float rainLevel, float thunderLevel,
+                                                boolean shelterCamera, long dayTime) {
+        final int minX = -18, maxX = 18;
+        final int minZ = -18, maxZ = 18;
+        final int floorY = 120;
+
+        for (int cz = -2; cz <= 2; cz++) {
+            for (int cx = -2; cx <= 2; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        float effRain = HybridConfig.TEST_RAIN >= 0.0f ? HybridConfig.TEST_RAIN : rainLevel;
+        float effThunder = HybridConfig.TEST_THUNDER >= 0.0f ? HybridConfig.TEST_THUNDER : thunderLevel;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        level.setWeatherParameters(0, 12000, effRain > 0.01f, effThunder > 0.01f);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stoneBrick = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState cobble = Blocks.COBBLESTONE.defaultBlockState();
+        BlockState darkStone = Blocks.DEEPSLATE_TILES.defaultBlockState();
+        BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState log = Blocks.OAK_LOG.defaultBlockState();
+        BlockState leaves = Blocks.OAK_LEAVES.defaultBlockState();
+        BlockState lantern = Blocks.LANTERN.defaultBlockState();
+        BlockState glow = Blocks.GLOWSTONE.defaultBlockState();
+
+        // Clear sky column above courtyard and build base floor + shallow water pool.
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                boolean inner = Math.abs(x) <= 13 && Math.abs(z) <= 13;
+                boolean isPool = (x >= -4 && x <= 4 && z >= 2 && z <= 9);
+                boolean border = (Math.abs(x) == 13 || Math.abs(z) == 13) && inner;
+                for (int y = floorY; y <= floorY + 18; y++) {
+                    level.setBlock(pos.set(x, y, z), air, 2);
+                }
+                if (isPool) {
+                    level.setBlock(pos.set(x, floorY - 2, z), darkStone, 2);
+                    level.setBlock(pos.set(x, floorY - 1, z), water, 2);
+                } else if (border) {
+                    level.setBlock(pos.set(x, floorY - 1, z), darkStone, 2);
+                } else if (inner) {
+                    level.setBlock(pos.set(x, floorY - 1, z), ((x + z) & 1) == 0 ? stoneBrick : cobble, 2);
+                } else {
+                    level.setBlock(pos.set(x, floorY - 1, z), grass, 2);
+                }
+            }
+        }
+
+        // Open-front stone pavilion & wide porch overhang (south side: z = -12..-5).
+        for (int z = -12; z <= -5; z++) {
+            for (int x = -6; x <= 6; x++) {
+                level.setBlock(pos.set(x, floorY + 4, z), darkStone, 2);
+                boolean backWall = (z == -12 && Math.abs(x) <= 6);
+                boolean sideWall = (Math.abs(x) == 6 && z <= -7);
+                if (backWall || sideWall) {
+                    for (int y = floorY; y <= floorY + 3; y++) {
+                        level.setBlock(pos.set(x, y, z), stoneBrick, 2);
+                    }
+                }
+            }
+        }
+        // Corner pillars at porch edge
+        for (int y = floorY; y <= floorY + 3; y++) {
+            level.setBlock(pos.set(-6, y, -5), stoneBrick, 2);
+            level.setBlock(pos.set(6, y, -5), stoneBrick, 2);
+        }
+
+        // Two oak trees framing the courtyard for under-tree occlusion & depth layering.
+        int[][] trees = {{-10, 5}, {10, 6}, {-8, 12}, {9, 13}};
+        for (int[] tree : trees) {
+            int tx = tree[0], tz = tree[1];
+            for (int y = floorY; y <= floorY + 5; y++) {
+                level.setBlock(pos.set(tx, y, tz), log, 2);
+            }
+            for (int dy = 4; dy <= 7; dy++) {
+                int r = (dy == 7) ? 1 : (dy == 6 ? 2 : 3);
+                for (int dz = -r; dz <= r; dz++) {
+                    for (int dx = -r; dx <= r; dx++) {
+                        if (dx * dx + dz * dz <= r * r + 1) {
+                            level.setBlock(pos.set(tx + dx, floorY + dy, tz + dz), leaves, 2);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Warm lantern posts around pool and pavilion so LightGrid rain illumination pops.
+        int[][] posts = {{-5, 1}, {5, 1}, {-5, 10}, {5, 10}, {-4, -4}, {4, -4}};
+        for (int[] p : posts) {
+            level.setBlock(pos.set(p[0], floorY, p[1]), cobble, 2);
+            level.setBlock(pos.set(p[0], floorY + 1, p[1]), cobble, 2);
+            level.setBlock(pos.set(p[0], floorY + 2, p[1]), lantern, 2);
+        }
+        // Subtle recessed warm glowstone inside pavilion back wall
+        level.setBlock(pos.set(0, floorY + 2, -12), glow, 2);
+
+        if (shelterCamera) {
+            // Stand well inside the pavilion looking straight out across the rainy courtyard & trees.
+            targetX = 0.5;
+            targetY = floorY + 1.9;
+            targetZ = -9.5;
+            targetYaw = 0.0f;
+            targetPitch = 4.0f;
+        } else {
+            // Open courtyard view framing rain against dark trees, stone walls, water pool & lanterns.
+            targetX = 0.5;
+            targetY = floorY + 2.4;
+            targetZ = -4.2;
+            targetYaw = 0.0f;
+            targetPitch = 6.0f;
+        }
+        lockedDayTime = dayTime;
     }
 
     private static void setupForestScene(ServerLevel level, ServerPlayer player) {

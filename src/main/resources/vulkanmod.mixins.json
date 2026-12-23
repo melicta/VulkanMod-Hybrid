@@ -50,6 +50,7 @@
     "render.RenderSystemMixin",
     "render.RenderTypeM",
     "render.SkyRendererMixin",
+    "render.WeatherEffectRendererMixin",
     "render.biome.BiomeManagerM",
     "render.block.BakedQuadM",
     "render.buffer.VertexFormatMixin",

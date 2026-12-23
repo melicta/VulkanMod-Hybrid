@@ -107,4 +107,32 @@
     ivec4 lightGridOriginCell; \
     ivec4 renderSize;
 
+// RainParticleManager.PARAMS_BYTES = 592
+#define HYBRID_RAIN_PARAMS_FIELDS \
+    mat4 currJitteredVP; \
+    mat4 shadowVP; \
+    vec4 camWorldPosAndTime; \
+    vec4 camDeltaAndDt; \
+    vec4 camVelAndShutter; \
+    vec4 eyeCamRelAndFov; \
+    vec4 camRightAndNear; \
+    vec4 camForwardAndRain; \
+    vec4 windBaseAndStorm; \
+    vec4 weatherRatesAndTurb; \
+    vec4 sunDirAndElev; \
+    vec4 sunColorAndIntensity; \
+    vec4 voxelCamOffset; \
+    vec4 lightGridCamOffset; \
+    vec4 envFogColorAndStrength; \
+    ivec4 voxelOriginMod; \
+    ivec4 lightGridOriginCell; \
+    ivec4 heightmapOriginAndSize; \
+    ivec4 renderAndPoolSize; \
+    ivec4 flagsAndFrame; \
+    mat4 shadowVP_far; \
+    vec4 farShadowCamOffset; \
+    vec4 tlasCamOffset; \
+    mat4 currUnjitteredVP; \
+    vec4 displaySizeAndJitter;
+
 #endif

@@ -16,8 +16,11 @@ class ParamWriterTest {
     @Test
     void exactManagerParamBlockSizesPassAndMismatchThrows() {
         int maxBytes = Math.max(
-                VolumetricManager.PARAMS_BYTES,
-                Math.max(DirectLightManager.PARAMS_BYTES, GiManager.PARAMS_BYTES)
+                RainParticleManager.PARAMS_BYTES,
+                Math.max(
+                        VolumetricManager.PARAMS_BYTES,
+                        Math.max(DirectLightManager.PARAMS_BYTES, GiManager.PARAMS_BYTES)
+                )
         );
         ByteBuffer buf = MemoryUtil.memAlloc(maxBytes);
         try {
@@ -141,6 +144,36 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putIVec4(1720, 720, 64, 64)
                     .finish(SharcRadianceCache.PARAMS_BYTES);
+
+            // RainParticleManager.PARAMS_BYTES = 592
+            assertEquals(592, RainParticleManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0.016f)
+                    .putVec4(0, 0, 0, 0.0125f)
+                    .putVec4(0, 0, 0, 0.7f)
+                    .putVec4(1, 0, 0, 0.05f)
+                    .putVec4(0, 0, -1, 1.0f)
+                    .putVec4(2, 1, 1, 0.5f)
+                    .putVec4(14, 2.3f, 0.7f, 0.5f)
+                    .putVec4(0, 1, 0, 0.5f)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0.5f, 0.6f, 0.7f, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 128, 1)
+                    .putIVec4(1720, 720, 16384, 4096)
+                    .putIVec4(0, 1, 1, 255)
+                    .putMat4(id)
+                    .putVec4(0, 0, 0, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putMat4(id)
+                    .putVec4(3440, 1440, 0, 0)
+                    .finish(RainParticleManager.PARAMS_BYTES);
 
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES - 4));

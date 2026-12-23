@@ -57,6 +57,8 @@ public final class FrameLightingContext {
     public int fogMode;
     public float nightVisionScale;
     public float rainWetness;
+    public float rainLevel;
+    public float thunderLevel;
     public final float[] envFogRgb = new float[3];
     public float renderDistanceBlocks = 256.0f;
     public float eyeSkyLight;
@@ -135,6 +137,8 @@ public final class FrameLightingContext {
         this.fogMode = EnvironmentState.FOG_NONE;
         this.nightVisionScale = 0.0f;
         this.rainWetness = 0.0f;
+        this.rainLevel = 0.0f;
+        this.thunderLevel = 0.0f;
         this.envFogRgb[0] = 0.0f;
         this.envFogRgb[1] = 0.0f;
         this.envFogRgb[2] = 0.0f;
@@ -159,6 +163,8 @@ public final class FrameLightingContext {
         this.fogMode = EnvironmentState.getFogMode(mc);
         this.nightVisionScale = EnvironmentState.getNightVisionScale(mc);
         this.rainWetness = EnvironmentState.getRainWetness(level, this.dimMode);
+        this.rainLevel = EnvironmentState.getRainLevel(level, this.dimMode, 1.0f);
+        this.thunderLevel = EnvironmentState.getThunderLevel(level, this.dimMode, 1.0f);
         EnvironmentState.readEnvFogColor(this.dimMode, this.envFogRgb);
         this.renderDistanceBlocks = (mc != null && mc.options != null)
                 ? (mc.options.getEffectiveRenderDistance() * 16.0f)

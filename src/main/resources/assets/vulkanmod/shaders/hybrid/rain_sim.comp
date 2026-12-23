@@ -1,0 +1,823 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/params.glsl"
+#include "hybrid/common.glsl"
+#include "hybrid/atmosphere.glsl"
+#include "hybrid/voxel_geom.glsl"
+#include "hybrid/rain_common.glsl"
+#include "hybrid/rain_ripples.glsl"
+#include "hybrid/specular_common.glsl"
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform SimPush {
+    ivec4 mode; // x=0: rain drops (+ ripple record + spawn splashes), x=1: update & dual-compact splashes
+} simPush;
+
+struct EmissiveLight {
+    vec4 posAndRadius;
+    vec4 colorAndPower;
+};
+
+struct DrawCmd {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout (binding = 0, std430) readonly buffer RainParamsBuf {
+    HYBRID_RAIN_PARAMS_FIELDS
+} params;
+
+layout (binding = 1, std430) buffer RainParticlesBuf {
+    RainParticle rainParticles[];
+};
+
+layout (binding = 2, std430) buffer SplashParticlesBuf {
+    SplashEvent splashParticles[];
+};
+
+layout (binding = 3, std430) writeonly buffer VisibleRainIndicesBuf {
+    uint visibleRainIndices[];
+};
+
+layout (binding = 4, std430) writeonly buffer VisibleSplashDropIndicesBuf {
+    uint visibleSplashDropIndices[];
+};
+
+layout (binding = 5, std430) buffer IndirectArgsBuf {
+    DrawCmd rainCmd;
+    DrawCmd splashDropCmd;
+    DrawCmd splashJetCmd;
+    uvec4 counters; // .x = splashRingCursor
+} indirectArgs;
+
+layout (binding = 6) uniform usampler3D uVoxelOccupancy;
+
+layout (binding = 7, std430) readonly buffer PrecipHeightmapBuf {
+    int cells[];
+} precipHm;
+
+layout (binding = 8) uniform sampler2D gDepth;
+
+layout (binding = 9, std430) buffer RainRippleGridBuf {
+    uint rainRippleCursor[RAIN_RIPPLE_CELL_COUNT];
+    RainRippleSlot rainRippleSlots[RAIN_RIPPLE_SLOT_COUNT];
+};
+
+layout (binding = 10, std430) writeonly buffer VisibleSplashJetIndicesBuf {
+    uint visibleSplashJetIndices[];
+};
+
+layout (binding = 11) uniform sampler3D uVoxelAlbedoEmit;
+layout (binding = 12) uniform sampler2D ShadowMap;
+layout (binding = 13) uniform sampler3D InIrc;
+
+layout (binding = 14, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 15, std430) readonly buffer LightGridBuf {
+    uint cells[];
+} lightGrid;
+
+// Sample precipitation heightmap at camera-relative XZ.
+// Packed int: low 16 bits = signed surfaceTopY, high 16 bits = flags (bit 0 = allowsRain, bit 1 = isWater).
+ivec2 samplePrecipHeightmap(vec2 posCamRelXZ, out bool inBounds) {
+    int hmSize = params.heightmapOriginAndSize.z;
+    vec2 hmF = posCamRelXZ + vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w);
+    ivec2 hmCoord = ivec2(floor(hmF));
+    if (hmCoord.x < 0 || hmCoord.y < 0 || hmCoord.x >= hmSize || hmCoord.y >= hmSize) {
+        inBounds = false;
+        return ivec2(-32768, 1);
+    }
+    inBounds = true;
+    int packed = precipHm.cells[hmCoord.y * hmSize + hmCoord.x];
+    int surfaceY = (packed << 16) >> 16;
+    int flags = (packed >> 16) & 0xFFFF;
+    return ivec2(surfaceY, flags);
+}
+
+// Inspect a single voxel cell at voxel-window coordinate `winPos` and decode its true top offset [0..1].
+// Handles water, leaves, 1/16 sub-voxel AABBs (slabs/snow/carpets/fences), and 2x2x2 octants (stairs).
+bool inspectVoxelColumnTop(
+    vec3 winPos,
+    bool checkHeight,
+    out bool hitIsWater,
+    out uint hitVtype,
+    out float outTopY,
+    out ivec3 outVoxelTc
+) {
+    hitIsWater = false;
+    hitVtype = 0u;
+    outTopY = 1.0;
+    outVoxelTc = ivec3(0);
+    if (any(lessThan(winPos, vec3(1.0))) || any(greaterThanEqual(winPos, vec3(127.0)))) {
+        return false;
+    }
+    ivec3 tc = (ivec3(floor(winPos)) + params.voxelOriginMod.xyz) & 127;
+    uint occ = texelFetch(uVoxelOccupancy, tc, 0).r;
+    if (occ == 0u) {
+        return false;
+    }
+    uint vtype = occ >> 28u;
+    hitVtype = vtype;
+    outVoxelTc = tc;
+    if (vtype == 3u) {
+        if (isVoxelWaterOcc(occ)) {
+            hitIsWater = true;
+            outTopY = 0.885;
+            return !checkHeight || (fract(winPos.y) <= outTopY + 0.02);
+        }
+        return false;
+    }
+    if (vtype == 5u || vtype == 6u) {
+        float bminX = float(occ & 0xFu) / 16.0;
+        float bminZ = float((occ >> 8u) & 0xFu) / 16.0;
+        float bmaxX = float(((occ >> 12u) & 0xFu) + 1u) / 16.0;
+        float topY = float(((occ >> 16u) & 0xFu) + 1u) / 16.0;
+        float bmaxZ = float(((occ >> 20u) & 0xFu) + 1u) / 16.0;
+        vec2 lxz = fract(winPos.xz);
+        if (lxz.x < bminX - 0.02 || lxz.x > bmaxX + 0.02 || lxz.y < bminZ - 0.02 || lxz.y > bmaxZ + 0.02) {
+            return false;
+        }
+        outTopY = topY;
+        return !checkHeight || (fract(winPos.y) <= outTopY + 0.02);
+    }
+    if (vtype == 8u) {
+        uint mask = occ & 0xFFu;
+        vec2 lxz = clamp(fract(winPos.xz), 0.0, 0.99999) * 2.0;
+        int ox = int(floor(lxz.x));
+        int oz = int(floor(lxz.y));
+        uint topBit = uint(ox | 2 | (oz << 2));
+        uint botBit = uint(ox | (oz << 2));
+        if (((mask >> topBit) & 1u) != 0u) {
+            outTopY = 1.0;
+        } else if (((mask >> botBit) & 1u) != 0u) {
+            outTopY = 0.5;
+        } else {
+            return false;
+        }
+        return !checkHeight || (fract(winPos.y) <= outTopY + 0.02);
+    }
+    return (vtype >= 1u && vtype <= 7u);
+}
+
+bool sampleVoxelRainBlock(
+    vec3 posCamRel,
+    out bool hitIsWater,
+    out uint hitVtype,
+    out float outTopY,
+    out ivec3 outVoxelTc
+) {
+    return inspectVoxelColumnTop(posCamRel + params.voxelCamOffset.xyz, true, hitIsWater, hitVtype, outTopY, outVoxelTc);
+}
+
+bool isInClipFrustum(vec3 posCamRel, float pad, out vec2 outUv, out float outNdcZ, out float outClipW) {
+    vec4 clip = params.currJitteredVP * vec4(posCamRel, 1.0);
+    outClipW = clip.w;
+    if (clip.w <= 0.20) {
+        outUv = vec2(-1.0);
+        outNdcZ = 1.0;
+        return false;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    outNdcZ = ndc.z;
+    outUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return abs(ndc.x) <= pad && abs(ndc.y) <= pad && ndc.z >= -0.05 && ndc.z <= 1.0;
+}
+
+bool isActiveInLodShell(uint id, uint lod, uint activeTotal) {
+    uint shellBegin, shellCount;
+    float weight;
+    if (lod == 0u) {
+        shellBegin = RAIN_LOD0_BEGIN;
+        shellCount = RAIN_LOD0_COUNT;
+        weight = 0.34375; // 11264 / 32768
+    } else if (lod == 1u) {
+        shellBegin = RAIN_LOD1_BEGIN;
+        shellCount = RAIN_LOD1_COUNT;
+        weight = 0.40625; // 13312 / 32768
+    } else {
+        shellBegin = RAIN_LOD2_BEGIN;
+        shellCount = RAIN_LOD2_COUNT;
+        weight = 0.25;    // 8192 / 32768
+    }
+    uint localIdx = id - shellBegin;
+    uint activeInShell = min(shellCount, uint(ceil(float(activeTotal) * weight)));
+    return localIdx < activeInShell;
+}
+
+vec2 rainShellCenterXZ(uint lod) {
+    if (lod == 0u) {
+        vec2 fwd = params.camForwardAndRain.xz;
+        float fl = length(fwd);
+        return (fl > 0.15) ? (fwd / fl) * 2.4 : vec2(0.0);
+    }
+    return vec2(0.0);
+}
+
+// Classify hit surface into SplashEvent surfaceType, returning false to skip splash (e.g., snow).
+bool classifyHitSurface(
+    vec3 hitPosCamRel,
+    bool isWater,
+    uint vtype,
+    ivec3 voxelTc,
+    bool hasVoxelTc,
+    out uint outSurfType
+) {
+    if (isWater) {
+        outSurfType = SPLASH_SURF_WATER;
+        return true;
+    }
+    if (vtype == 2u) {
+        outSurfType = SPLASH_SURF_FOLIAGE_DRIP;
+        return true;
+    }
+    float rainWetness = float((uint(params.flagsAndFrame.w) >> 8u) & 255u) / 255.0;
+    vec3 c = hasVoxelTc ? texelFetch(uVoxelAlbedoEmit, voxelTc, 0).rgb : vec3(0.3);
+    float minC = min(c.r, min(c.g, c.b));
+    float maxC = max(c.r, max(c.g, c.b));
+    if (hasVoxelTc && minC > 0.58 && (maxC - minC) < 0.14) {
+        outSurfType = SPLASH_SURF_HARD;
+        return false; // Snow: absorb raindrops silently with no splash
+    }
+    float luma = dot(c, vec3(0.3, 0.59, 0.11));
+    bool isSoft = hasVoxelTc && (c.g > max(c.r, c.b) * 1.12 || (luma < 0.14 && c.r > c.b * 1.2));
+    if (isSoft) {
+        outSurfType = SPLASH_SURF_SOFT;
+        return true;
+    }
+    vec2 hitWorldModXZ = mod(params.camWorldPosAndTime.xz + hitPosCamRel.xz, 1024.0);
+    if (vtype == 1u && rainWetness > 0.25 && evalRainPuddleMask(hitWorldModXZ) > 0.45) {
+        outSurfType = SPLASH_SURF_PUDDLE;
+        return true;
+    }
+    outSurfType = SPLASH_SURF_HARD;
+    return true;
+}
+
+void recordRainRipple(vec3 hitPosCamRel, float diamMm, bool isWater) {
+    if (diamMm < 0.65 || max(abs(hitPosCamRel.x), abs(hitPosCamRel.z)) >= 16.0) {
+        return;
+    }
+    vec2 hitMod1024XZ = mod(params.camWorldPosAndTime.xz + hitPosCamRel.xz, 1024.0);
+    ivec2 cell = ivec2(floor(hitMod1024XZ * RAIN_RIPPLE_INV_CELL));
+    uint cellIdx = rainRippleCellIndex(cell);
+    uint slotIdx = cellIdx * RAIN_RIPPLE_SLOTS_PER_CELL + (atomicAdd(rainRippleCursor[cellIdx], 1u) & 1u);
+    RainRippleSlot s;
+    s.localXZPacked = packUnorm2x16(fract(hitMod1024XZ * RAIN_RIPPLE_INV_CELL));
+    s.birthTimeBits = floatBitsToUint(params.camWorldPosAndTime.w);
+    s.hitWorldYBits = floatBitsToUint(params.camWorldPosAndTime.y + hitPosCamRel.y);
+    s.meta = rainRipplePackMeta(cell, clamp((diamMm - 0.55) / 2.2, 0.0, 1.0), isWater);
+    rainRippleSlots[slotIdx] = s;
+}
+
+vec3 sampleIrcAir(vec3 posCamRel) {
+    vec3 winPos = posCamRel + params.voxelCamOffset.xyz;
+    if (any(lessThan(winPos, vec3(0.0))) || any(greaterThanEqual(winPos, vec3(128.0)))) {
+        return vec3(0.0);
+    }
+    vec4 val = texture(InIrc, (winPos + vec3(params.voxelOriginMod.xyz)) / 128.0);
+    return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
+}
+
+float evalSplashSunVis(vec3 posCamRel) {
+    if (params.flagsAndFrame.y == 0 || params.sunColorAndIntensity.w <= 0.001) {
+        return 0.0;
+    }
+    vec4 sc = params.shadowVP * vec4(posCamRel, 1.0);
+    if (sc.w > 1e-4) {
+        vec3 ndc = sc.xyz / sc.w;
+        if (max(abs(ndc.x), abs(ndc.y)) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+            vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            float mapZ = texture(ShadowMap, suv).r;
+            if (mapZ < 0.99999) {
+                return (ndc.z - 0.00085 <= mapZ) ? 1.0 : 0.0;
+            }
+        }
+    }
+    return 0.50;
+}
+
+vec3 evalSplashLightGrid(vec3 posCamRel) {
+    int totalLights = params.lightGridOriginCell.w;
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    ivec3 relCell = ivec3(floor((posCamRel + params.lightGridCamOffset.xyz) * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 originCell = params.lightGridOriginCell.xyz;
+    uint cellFlat = (uint((originCell.y + relCell.y) & 31) * 64u + uint((originCell.z + relCell.z) & 63)) * 64u
+            + uint((originCell.x + relCell.x) & 63);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(lightGrid.cells[cellBase], 15u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+    uint checks = min(count, 4u);
+    vec3 accum = vec3(0.0);
+    for (uint i = 0u; i < checks; ++i) {
+        uint lightIdx = lightGrid.cells[cellBase + 1u + ((count <= checks) ? i : ((i * 3u) % count))];
+        if (int(lightIdx) >= totalLights) continue;
+        EmissiveLight l = lights[lightIdx];
+        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - posCamRel;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) continue;
+        float rRatio = sqrt(max(dist2, 0.04)) / max(radius, 1.0);
+        float r4 = rRatio * rRatio * rRatio * rRatio;
+        float win = clamp(1.0 - r4, 0.0, 1.0);
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * win * win / (dist2 + 2.2));
+    }
+    vec3 raw = accum * ((count > checks) ? (float(count) / float(checks)) : 1.0) * 0.14;
+    return raw / (vec3(1.0) + raw * 0.45);
+}
+
+void trySpawnSplash(
+    vec3 hitPosCamRel,
+    float diamMm,
+    uint surfType,
+    float seedNorm,
+    float dt,
+    inout uint rng
+) {
+    if (params.flagsAndFrame.z == 0) {
+        return;
+    }
+    if (surfType == SPLASH_SURF_FOLIAGE_DRIP) {
+        if (nextRand(rng) >= 0.14) {
+            return;
+        }
+    } else {
+        if (diamMm < 0.72) {
+            return;
+        }
+        float baseProb = (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE) ? 0.55 : 0.45;
+        float spawnProb = clamp(baseProb + 0.40 * ((diamMm - 0.72) / 2.2), baseProb, 0.92);
+        if (nextRand(rng) > spawnProb) {
+            return;
+        }
+    }
+
+    vec3 toHit = hitPosCamRel - params.eyeCamRelAndFov.xyz;
+    float distSq = dot(toHit, toHit);
+    if (distSq > 20.0 * 20.0 || distSq < 0.6 * 0.6) {
+        return;
+    }
+    vec2 uv;
+    float ndcZ, clipW;
+    if (!isInClipFrustum(hitPosCamRel, 1.12, uv, ndcZ, clipW)) {
+        return;
+    }
+
+    // Evaluate splash lighting ONCE at spawn and cache in fp16 inside windAndLight.zw.
+    float sunVis = evalSplashSunVis(hitPosCamRel);
+    float storm = params.windBaseAndStorm.w;
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    float rawElev = params.sunDirAndElev.w;
+    float dayMask = clamp((rawElev + 0.08) * 3.0, 0.0, 1.0);
+    vec3 skyDayAmb = evalOverworldSkyColor(vec3(0.0, 0.55, 0.0), sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
+    float skyDayLum = dot(skyDayAmb, vec3(0.2126, 0.7152, 0.0722));
+    skyDayAmb = mix(skyDayAmb, vec3(skyDayLum * 0.80, skyDayLum * 0.86, skyDayLum * 0.96), mix(0.35, 0.70, storm));
+    skyDayAmb *= mix(0.82, 0.55, storm);
+    float eyeSky = float(params.flagsAndFrame.w & 0xFF) / 255.0;
+    vec3 nightSkyAmb = vec3(0.068, 0.095, 0.160) * (0.40 + 0.60 * eyeSky);
+    vec3 skyAmb = mix(nightSkyAmb, skyDayAmb, dayMask);
+    vec3 ircCol = sampleIrcAir(hitPosCamRel);
+    vec3 localCol = evalSplashLightGrid(hitPosCamRel);
+    vec3 ambLocal = clamp(sanitizeRgb(skyAmb * 0.52 + ircCol * 0.62 + localCol, 32.0), vec3(0.0), vec3(32.0));
+
+    uint maxSplashes = uint(max(params.renderAndPoolSize.w, 1));
+    uint slot = atomicAdd(indirectArgs.counters.x, 1u) & (maxSplashes - 1u);
+
+    float dNorm = clamp((diamMm - 0.72) / 2.8, 0.0, 1.0);
+    float maxLife;
+    if (surfType == SPLASH_SURF_FOLIAGE_DRIP) {
+        maxLife = mix(0.34, 0.52, nextRand(rng));
+    } else if (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE) {
+        maxLife = mix(0.10, 0.16, dNorm);
+    } else if (surfType == SPLASH_SURF_SOFT) {
+        maxLife = mix(0.09, 0.16, dNorm);
+    } else {
+        maxLife = mix(0.10, 0.19, dNorm);
+    }
+    float energyScale = clamp(mix(0.65, 1.38, dNorm), 0.60, 1.40);
+
+    SplashEvent sp;
+    // Start age at -dt so next frame's mode=1 advances it to 0.0 in lockstep with RippleGridBuf.
+    sp.posAndAge = vec4(hitPosCamRel, -dt);
+    sp.paramsAndFlags = vec4(maxLife, energyScale, seedNorm, float(surfType));
+    sp.windAndLight = vec4(
+        params.windBaseAndStorm.x,
+        params.windBaseAndStorm.y,
+        uintBitsToFloat(packHalf2x16(ambLocal.rg)),
+        uintBitsToFloat(packHalf2x16(vec2(ambLocal.b, sunVis)))
+    );
+    splashParticles[slot] = sp;
+}
+
+void respawnRainDrop(
+    inout RainParticle p,
+    uint id,
+    uint lod,
+    bool initialFill,
+    inout uint rng
+) {
+    float innerR, outerR, halfH;
+    rainShellBounds(lod, innerR, outerR, halfH);
+
+    vec2 baseWind = params.windBaseAndStorm.xy;
+    float windSpeed = length(baseWind);
+    vec2 windDir = (windSpeed > 1e-4) ? (baseWind / windSpeed) : vec2(1.0, 0.0);
+    vec2 windPerp = vec2(-windDir.y, windDir.x);
+
+    float storm = params.windBaseAndStorm.w;
+    float rainStrength = params.camForwardAndRain.w;
+    float mpLambda = params.weatherRatesAndTurb.y;
+    float camY = params.camWorldPosAndTime.y;
+
+    float diam = sampleMarshallPalmerDiam(nextRand(rng), mpLambda);
+    if (lod == 2u && diam < 0.95) {
+        diam = mix(0.95, 2.6, nextRand(rng));
+    }
+    float vt = rainTerminalVelocity(diam);
+
+    vec2 shellCenterXZ = rainShellCenterXZ(lod);
+    float upwindBias = min(windSpeed * 0.48, outerR * 0.35);
+    vec2 spawnXZ;
+    float spawnY;
+    bool topCapSpawn = false;
+
+    if (initialFill) {
+        float angle = nextRand(rng) * 6.2831853;
+        float r2 = mix(innerR * innerR, outerR * outerR, nextRand(rng));
+        float r = sqrt(r2);
+        spawnXZ = shellCenterXZ + vec2(cos(angle), sin(angle)) * r - windDir * (upwindBias * 0.5);
+        spawnY = mix(-halfH * 0.65, halfH, nextRand(rng));
+    } else {
+        float sideFlux = windSpeed * (2.0 * halfH);
+        float topFlux = max(vt, 1.0) * (2.0 * outerR);
+        float pSide = clamp(sideFlux / max(sideFlux + topFlux, 1e-4), 0.0, 0.68);
+        if (nextRand(rng) < pSide) {
+            float lateral = (nextRand(rng) * 2.0 - 1.0) * outerR;
+            float depthJitter = nextRand(rng) * 2.5;
+            spawnXZ = shellCenterXZ - windDir * (outerR + upwindBias * 0.35 - depthJitter) + windPerp * lateral;
+            spawnY = mix(-halfH * 0.35, halfH, nextRand(rng));
+        } else {
+            float angle = nextRand(rng) * 6.2831853;
+            float r = sqrt(mix(0.0, outerR * outerR, nextRand(rng)));
+            spawnXZ = shellCenterXZ + vec2(cos(angle), sin(angle)) * r - windDir * upwindBias;
+            spawnY = halfH - nextRand(rng) * 1.8;
+            topCapSpawn = true;
+        }
+    }
+
+    vec3 posCamRel = vec3(spawnXZ.x, spawnY, spawnXZ.y);
+    bool hmInBounds;
+    ivec2 hm = samplePrecipHeightmap(posCamRel.xz, hmInBounds);
+    bool allowsRain = (hm.y & 1) != 0;
+    float surfaceY = float(hm.x);
+
+    bool alive = true;
+    float minAirY = hmInBounds ? max((surfaceY - camY) + 0.20, -halfH * 0.45) : (-halfH * 0.45);
+    if (!allowsRain || minAirY >= halfH - 0.3) {
+        alive = false;
+    } else if (initialFill) {
+        posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.25));
+    } else if (topCapSpawn) {
+        posCamRel.y = max(posCamRel.y, minAirY);
+    } else {
+        posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.35));
+    }
+
+    vec3 worldPosMod = params.camWorldPosAndTime.xyz + posCamRel;
+    vec3 wind = evalRainWindField(
+        worldPosMod,
+        params.camWorldPosAndTime.w,
+        baseWind,
+        params.windBaseAndStorm.z,
+        params.weatherRatesAndTurb.z,
+        storm
+    );
+
+    float varScale = mix(0.95, 0.42, params.weatherRatesAndTurb.w);
+    vec3 jitterVel = vec3(
+        (nextRand(rng) * 2.0 - 1.0) * varScale,
+        (nextRand(rng) * 2.0 - 1.0) * 0.25,
+        (nextRand(rng) * 2.0 - 1.0) * varScale
+    );
+
+    p.posAndDiam = vec4(posCamRel, diam);
+    p.velAndPhase = vec4(wind + vec3(0.0, -vt, 0.0) + jitterVel, nextRand(rng) * 6.2831853);
+    p.auxAndState = vec4(nextRand(rng) * (initialFill ? 1.5 : 0.0), 0.0, nextRand(rng), rainEncodeState(lod, alive));
+    if (rainStrength <= 0.001) {
+        p.auxAndState.w = rainEncodeState(lod, false);
+    }
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    float dt = clamp(params.camDeltaAndDt.w, 0.0005, 0.05);
+    vec3 camDelta = params.camDeltaAndDt.xyz;
+    float timeSec = params.camWorldPosAndTime.w;
+    bool resetAll = (params.heightmapOriginAndSize.w != 0);
+
+    // ---- Pass 1: Splashes update & dual compaction (mode.x == 1) ----
+    if (simPush.mode.x == 1) {
+        uint sIdx = id;
+        uint maxSplashes = uint(max(params.renderAndPoolSize.w, 1));
+        if (sIdx >= maxSplashes) {
+            return;
+        }
+        SplashEvent sp = splashParticles[sIdx];
+        if (resetAll || params.flagsAndFrame.z == 0) {
+            sp.posAndAge.w = sp.paramsAndFlags.x + 1.0;
+            splashParticles[sIdx] = sp;
+            return;
+        }
+        float age = sp.posAndAge.w;
+        float maxLife = sp.paramsAndFlags.x;
+        if (maxLife <= 0.0 || age >= maxLife) {
+            return;
+        }
+        vec3 pos = sp.posAndAge.xyz - camDelta;
+        age += dt;
+        sp.posAndAge = vec4(pos, age);
+        splashParticles[sIdx] = sp;
+        if (age < 0.0 || age >= maxLife) {
+            return;
+        }
+        vec3 toSplash = pos - params.eyeCamRelAndFov.xyz;
+        float distSq = dot(toSplash, toSplash);
+        if (distSq > 22.0 * 22.0) {
+            return;
+        }
+        vec2 uv;
+        float ndcZ, clipW;
+        if (!isInClipFrustum(pos, 1.15, uv, ndcZ, clipW)) {
+            return;
+        }
+        uint surfType = uint(sp.paramsAndFlags.w + 0.5);
+        bool isWaterLike = (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE);
+        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+            if (!isWaterLike) {
+                ivec2 gPx = clamp(ivec2(uv * vec2(params.renderAndPoolSize.xy)), ivec2(0), params.renderAndPoolSize.xy - 1);
+                float sceneD = texelFetch(gDepth, gPx, 0).r;
+                if (sceneD < 0.999999) {
+                    float nearP = max(params.camRightAndNear.w, 0.02);
+                    if (rainLinearViewZ(ndcZ, nearP) > rainLinearViewZ(sceneD, nearP) + 0.25) {
+                        return;
+                    }
+                }
+            }
+        }
+        uint outDropIdx = atomicAdd(indirectArgs.splashDropCmd.instanceCount, 1u);
+        if (outDropIdx < maxSplashes) {
+            visibleSplashDropIndices[outDropIdx] = sIdx;
+        }
+        if (isWaterLike && age < maxLife * 0.85 && distSq < 16.0 * 16.0) {
+            uint outJetIdx = atomicAdd(indirectArgs.splashJetCmd.instanceCount, 1u);
+            if (outJetIdx < maxSplashes) {
+                visibleSplashJetIndices[outJetIdx] = sIdx;
+            }
+        }
+        return;
+    }
+
+    // ---- Pass 0: Rain drops, ripples & splash spawning (mode.x == 0) ----
+    if (id >= RAIN_MAX_PARTICLES) {
+        return;
+    }
+    uint lod = rainLodForIndex(id);
+    if (params.camForwardAndRain.w <= 0.001) {
+        // Dry tail decay: keep existing splashes alive in mode=1, spawn no new drops/ripples.
+        RainParticle dormant = rainParticles[id];
+        dormant.auxAndState.w = rainEncodeState(lod, false);
+        rainParticles[id] = dormant;
+        return;
+    }
+
+    uint activeRain = uint(max(params.renderAndPoolSize.z, 0));
+    if (!isActiveInLodShell(id, lod, activeRain)) {
+        return;
+    }
+
+    uint rng = hashUint(id * 747796405u + uint(params.flagsAndFrame.x) * 2891336453u + 17u);
+    RainParticle p = rainParticles[id];
+
+    float innerR, outerR, halfH;
+    rainShellBounds(lod, innerR, outerR, halfH);
+
+    vec3 prevPos = p.posAndDiam.xyz - camDelta;
+    bool alive = rainIsAlive(p.auxAndState.w);
+
+    vec2 shellCenterXZ = rainShellCenterXZ(lod);
+    vec2 horizOffset = prevPos.xz - shellCenterXZ;
+    float horizDistSq = dot(horizOffset, horizOffset);
+    float maxShellR = outerR + min(length(params.windBaseAndStorm.xy) * 0.55, outerR * 0.45) + 4.0;
+    bool outOfBounds = (horizDistSq > maxShellR * maxShellR)
+            || (prevPos.y < -halfH - 2.0)
+            || (prevPos.y > halfH + 3.0);
+
+    if (resetAll || !alive || outOfBounds) {
+        respawnRainDrop(p, id, lod, resetAll, rng);
+        rainParticles[id] = p;
+        if (!rainIsAlive(p.auxAndState.w)) {
+            return;
+        }
+        prevPos = p.posAndDiam.xyz;
+    }
+
+    // Physical drag-relaxation integration toward wind + terminal velocity.
+    float diam = p.posAndDiam.w;
+    float vt = rainTerminalVelocity(diam);
+    float tau = max(rainRelaxationTime(diam), 0.05);
+    float dragAlpha = 1.0 - exp(-dt / tau);
+
+    vec3 worldPosMod = params.camWorldPosAndTime.xyz + prevPos;
+    vec3 wind = evalRainWindField(
+        worldPosMod,
+        timeSec,
+        params.windBaseAndStorm.xy,
+        params.windBaseAndStorm.z,
+        params.weatherRatesAndTurb.z,
+        params.windBaseAndStorm.w
+    );
+    vec3 targetVel = wind + vec3(0.0, -vt, 0.0);
+    vec3 vel = mix(p.velAndPhase.xyz, targetVel, dragAlpha);
+    vel.y = clamp(vel.y, -(vt + 0.8), -1.0);
+
+    vec3 nextPos = prevPos + vel * dt;
+    float oscPhase = p.velAndPhase.w + dt * mix(18.0, 42.0, clamp((diam - 0.5) / 3.5, 0.0, 1.0));
+    float age = p.auxAndState.x + dt;
+    float underRoofAge = p.auxAndState.y;
+    float seedNorm = p.auxAndState.z;
+
+    float camY = params.camWorldPosAndTime.y;
+    float prevWorldY = camY + prevPos.y;
+    float nextWorldY = camY + nextPos.y;
+
+    bool hmInBounds;
+    ivec2 hm = samplePrecipHeightmap(nextPos.xz, hmInBounds);
+    bool allowsRain = (hm.y & 1) != 0;
+    bool hmIsWater = (hm.y & 2) != 0;
+    float surfaceY = float(hm.x);
+
+    if (!allowsRain) {
+        respawnRainDrop(p, id, lod, false, rng);
+        rainParticles[id] = p;
+        return;
+    }
+
+    bool collided = false;
+    bool allowSplash = true;
+    bool hitIsWater = hmIsWater;
+    uint hitVtype = hmIsWater ? 3u : 1u;
+    ivec3 hitVoxelTc = ivec3(0);
+    bool hasHitVoxelTc = false;
+    vec3 hitPos = nextPos;
+
+    // 1. Heightmap crossing with voxel-surface refinement (fixes floating splashes on slabs/snow/stairs/water).
+    float targetSurfaceY = hmIsWater ? (surfaceY - 0.115) : surfaceY;
+    if (hmInBounds && prevWorldY >= surfaceY - 1.15 && nextWorldY <= surfaceY + 0.06) {
+        if (lod <= 1u) {
+            vec3 topWin = vec3(nextPos.x, (surfaceY - 0.5) - camY, nextPos.z) + params.voxelCamOffset.xyz;
+            bool vWater = false;
+            uint vType = 0u;
+            float topY = 1.0;
+            ivec3 vTc = ivec3(0);
+            if (inspectVoxelColumnTop(topWin, false, vWater, vType, topY, vTc)) {
+                hitIsWater = vWater;
+                hitVtype = vType;
+                hitVoxelTc = vTc;
+                hasHitVoxelTc = true;
+                targetSurfaceY = floor(topWin.y) + topY - params.voxelCamOffset.y + camY;
+            } else {
+                vec3 belowWin = vec3(nextPos.x, (surfaceY - 1.5) - camY, nextPos.z) + params.voxelCamOffset.xyz;
+                if (inspectVoxelColumnTop(belowWin, false, vWater, vType, topY, vTc)) {
+                    hitIsWater = vWater;
+                    hitVtype = vType;
+                    hitVoxelTc = vTc;
+                    hasHitVoxelTc = true;
+                    targetSurfaceY = floor(belowWin.y) + topY - params.voxelCamOffset.y + camY;
+                }
+            }
+        }
+        if (prevWorldY >= targetSurfaceY - 0.15 && nextWorldY <= targetSurfaceY + 0.04) {
+            collided = true;
+            hitPos = vec3(nextPos.x, (targetSurfaceY - camY) + 0.005, nextPos.z);
+        }
+    }
+
+    // 2. 3D Voxel volume collision (handles overhangs, porches, bridges, walls, partial blocks & leaves).
+    if (!collided && lod <= 1u) {
+        vec3 prevWin = prevPos + params.voxelCamOffset.xyz;
+        vec3 midPos = mix(prevPos, nextPos, 0.5);
+        vec3 midWin = midPos + params.voxelCamOffset.xyz;
+        bool vWater = false;
+        uint vType = 0u;
+        float topY = 1.0;
+        ivec3 vTc = ivec3(0);
+        if (sampleVoxelRainBlock(midPos, vWater, vType, topY, vTc)) {
+            collided = true;
+            hitIsWater = vWater;
+            hitVtype = vType;
+            hitVoxelTc = vTc;
+            hasHitVoxelTc = true;
+            float snappedY = floor(midWin.y) + topY - params.voxelCamOffset.y;
+            bool enteredFromTop = (prevWin.y >= floor(midWin.y) + topY - 0.08);
+            allowSplash = enteredFromTop;
+            hitPos = enteredFromTop ? vec3(midPos.x, snappedY + 0.005, midPos.z) : midPos;
+        } else {
+            vec3 endWin = nextPos + params.voxelCamOffset.xyz;
+            if (sampleVoxelRainBlock(nextPos, vWater, vType, topY, vTc)) {
+                collided = true;
+                hitIsWater = vWater;
+                hitVtype = vType;
+                hitVoxelTc = vTc;
+                hasHitVoxelTc = true;
+                float snappedY = floor(endWin.y) + topY - params.voxelCamOffset.y;
+                bool enteredFromTop = (prevWin.y >= floor(endWin.y) + topY - 0.08);
+                allowSplash = enteredFromTop;
+                hitPos = enteredFromTop ? vec3(nextPos.x, snappedY + 0.005, nextPos.z) : nextPos;
+            }
+        }
+    }
+
+    if (collided) {
+        if (allowSplash && lod <= 1u) {
+            uint surfType = SPLASH_SURF_HARD;
+            if (classifyHitSurface(hitPos, hitIsWater, hitVtype, hitVoxelTc, hasHitVoxelTc, surfType)) {
+                if (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE) {
+                    recordRainRipple(hitPos, diam, surfType == SPLASH_SURF_WATER);
+                }
+                trySpawnSplash(hitPos, diam, surfType, seedNorm, dt, rng);
+            }
+        }
+        respawnRainDrop(p, id, lod, false, rng);
+        rainParticles[id] = p;
+        return;
+    }
+
+    // 3. Hard indoor/under-roof kill after brief porch wind-slant tolerance (~0.25s).
+    if (hmInBounds && nextWorldY < surfaceY - 1.25) {
+        underRoofAge += dt;
+        if (underRoofAge > 0.25) {
+            respawnRainDrop(p, id, lod, false, rng);
+            rainParticles[id] = p;
+            return;
+        }
+    } else {
+        underRoofAge = 0.0;
+    }
+
+    p.posAndDiam = vec4(nextPos, diam);
+    p.velAndPhase = vec4(vel, oscPhase);
+    p.auxAndState = vec4(age, underRoofAge, seedNorm, rainEncodeState(lod, true));
+    rainParticles[id] = p;
+
+    // Visibility culling & indirect draw compaction.
+    vec3 toEye = nextPos - params.eyeCamRelAndFov.xyz;
+    float eyeDistSq = dot(toEye, toEye);
+    if (eyeDistSq < 0.55 * 0.55) {
+        return;
+    }
+    vec2 uv;
+    float ndcZ, clipW;
+    if (!isInClipFrustum(nextPos, 1.24, uv, ndcZ, clipW)) {
+        return;
+    }
+
+    if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+        ivec2 renderSize = params.renderAndPoolSize.xy;
+        ivec2 gPx = clamp(ivec2(uv * vec2(renderSize)), ivec2(0), renderSize - 1);
+        float sceneD = texelFetch(gDepth, gPx, 0).r;
+        float nearP = max(params.camRightAndNear.w, 0.02);
+        if (sceneD < 0.999999 && rainLinearViewZ(ndcZ, nearP) > rainLinearViewZ(sceneD, nearP) + 0.35) {
+            vec3 tailPos = nextPos - normalize(vel) * 0.50;
+            vec2 tailUv;
+            float tailZ, tailW;
+            if (isInClipFrustum(tailPos, 1.24, tailUv, tailZ, tailW)
+                    && all(greaterThanEqual(tailUv, vec2(0.0))) && all(lessThanEqual(tailUv, vec2(1.0)))) {
+                ivec2 tPx = clamp(ivec2(tailUv * vec2(renderSize)), ivec2(0), renderSize - 1);
+                float tSceneD = texelFetch(gDepth, tPx, 0).r;
+                if (tSceneD < 0.999999 && rainLinearViewZ(tailZ, nearP) > rainLinearViewZ(tSceneD, nearP) + 0.35) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    uint outIdx = atomicAdd(indirectArgs.rainCmd.instanceCount, 1u);
+    if (outIdx < RAIN_MAX_PARTICLES) {
+        visibleRainIndices[outIdx] = id;
+    }
+}

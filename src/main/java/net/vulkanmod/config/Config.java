@@ -50,6 +50,8 @@ public class Config {
     public boolean hybridRtSpecular = true;
     public boolean hybridRtSharc = true;
     public boolean hybridRtRainPuddles = true;
+    public boolean hybridGpuRain = true;
+    public float hybridRainDensity = 1.0f;
 
     public void write() {
         Path parent = CONFIG_PATH.getParent();

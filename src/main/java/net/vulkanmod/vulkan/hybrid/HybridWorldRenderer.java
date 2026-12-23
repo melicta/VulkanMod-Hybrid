@@ -93,6 +93,7 @@ public class HybridWorldRenderer {
     private VolumetricManager volumetricManager;
     private TranslucentPassManager translucentPassManager;
     private UpscalerManager upscalerManager;
+    private RainParticleManager rainParticleManager;
     private PostProcessManager postProcessManager;
     private GraphicsPipeline debugCompositePipeline;
     private StorageBufferDescriptor debugLightGridDesc;
@@ -215,6 +216,9 @@ public class HybridWorldRenderer {
 
         this.translucentPassManager = new TranslucentPassManager();
         this.translucentPassManager.init(this.renderWidth, this.renderHeight);
+
+        this.rainParticleManager = new RainParticleManager();
+        this.rainParticleManager.init(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, Renderer.getFramesNum());
 
         this.upscalerManager = new UpscalerManager();
         this.upscalerManager.init(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, Renderer.getFramesNum());
@@ -345,6 +349,9 @@ public class HybridWorldRenderer {
         if (this.upscalerManager != null) {
             this.upscalerManager.requestReset();
         }
+        if (this.rainParticleManager != null) {
+            this.rainParticleManager.resetState();
+        }
         if (this.postProcessManager != null) {
             this.postProcessManager.requestReset(true);
         }
@@ -414,6 +421,9 @@ public class HybridWorldRenderer {
         if (this.volumetricManager != null) {
             this.volumetricManager.recreateForFrames(newFramesNum);
         }
+        if (this.rainParticleManager != null) {
+            this.rainParticleManager.recreateForFrames(newFramesNum);
+        }
         if (this.upscalerManager != null) {
             this.upscalerManager.recreateForFrames(newFramesNum);
         }
@@ -468,6 +478,9 @@ public class HybridWorldRenderer {
         }
         if (this.translucentPassManager != null) {
             this.translucentPassManager.resize(this.renderWidth, this.renderHeight);
+        }
+        if (this.rainParticleManager != null) {
+            this.rainParticleManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         }
         if (this.upscalerManager != null) {
             this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
@@ -620,6 +633,9 @@ public class HybridWorldRenderer {
             }
             if (this.translucentPassManager != null) {
                 this.translucentPassManager.rebuildPipelineForRt();
+            }
+            if (this.rainParticleManager != null) {
+                this.rainParticleManager.rebuildPipelinesForRt();
             }
             if (fullRebuild && this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
                 Minecraft mcReinit = Minecraft.getInstance();
@@ -898,6 +914,9 @@ public class HybridWorldRenderer {
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     timeSec
             );
+            this.volumetricManager.setRainRippleState(
+                    this.rainParticleManager != null && this.rainParticleManager.isRippleFieldActive(),
+                    this.frameContext.rainLevel);
             boolean volReady = this.volumetricManager.prepareParams(
                     cmd,
                     currentFrame,
@@ -1116,7 +1135,8 @@ public class HybridWorldRenderer {
                             this.svgfDenoiserManager,
                             this.voxelWorldManager,
                             this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null,
-                            this.rtSpecularManager != null ? this.rtSpecularManager.getDenoisedSpecular() : null
+                            this.rtSpecularManager != null ? this.rtSpecularManager.getDenoisedSpecular() : null,
+                            this.rainParticleManager != null ? this.rainParticleManager.getRippleGridBuffer() : null
                     );
                 }
             }
@@ -1154,7 +1174,10 @@ public class HybridWorldRenderer {
                     this.currJitteredProj,
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     timeSec,
-                    this.smoothEyeSkyLight
+                    this.smoothEyeSkyLight,
+                    this.rainParticleManager != null ? this.rainParticleManager.getRippleGridBuffer() : null,
+                    this.rainParticleManager != null && this.rainParticleManager.isRippleFieldActive(),
+                    this.frameContext.rainLevel
             );
         }
 
@@ -1168,6 +1191,75 @@ public class HybridWorldRenderer {
                     -this.currJitterX,
                     -this.currJitterY,
                     fovVerticalRad,
+                    cameraCut
+            );
+        }
+
+        if (pipelineReady && this.rainParticleManager != null && this.volumetricManager != null
+                && this.upscalerManager != null && this.upscalerManager.getUpscaledHdr() != null
+                && this.shadowMap != null && this.voxelWorldManager != null
+                && this.giManager != null && this.lightGridManager != null) {
+            this.frameContext.camX = this.pendingCamX;
+            this.frameContext.camY = this.pendingCamY;
+            this.frameContext.camZ = this.pendingCamZ;
+            this.frameContext.camDeltaX = this.cameraDelta.x;
+            this.frameContext.camDeltaY = this.cameraDelta.y;
+            this.frameContext.camDeltaZ = this.cameraDelta.z;
+            this.frameContext.timeSec = timeSec;
+            this.frameContext.eyeSkyLight = this.smoothEyeSkyLight;
+            this.frameContext.jitterX = this.currJitterX;
+            this.frameContext.jitterY = this.currJitterY;
+            this.frameContext.currUnjitteredVP.set(this.currUnjitteredVP);
+            this.frameContext.currJitteredVP.set(this.currJitteredVP);
+            this.frameContext.shadowVP.set(this.shadowMap.getShadowVPMatrix());
+            this.frameContext.farShadowVP.set(this.shadowMap.getFarShadowVPMatrix());
+            var farOff = this.shadowMap.getFarCamOffset();
+            this.frameContext.farShadowCamOffX = farOff.x;
+            this.frameContext.farShadowCamOffY = farOff.y;
+            this.frameContext.farShadowCamOffZ = farOff.z;
+            this.frameContext.farCascadeActive = this.shadowMap.getFarDepthImage() != null
+                    && !HybridConfig.skipFarAndColoredShadows();
+            var sDir = this.shadowMap.getSunDirection();
+            var sCol = this.shadowMap.getSunColor();
+            this.frameContext.sunDirX = sDir.x;
+            this.frameContext.sunDirY = sDir.y;
+            this.frameContext.sunDirZ = sDir.z;
+            this.frameContext.rawSunElevation = this.shadowMap.getRawSunElevation();
+            this.frameContext.sunColorR = sCol.x;
+            this.frameContext.sunColorG = sCol.y;
+            this.frameContext.sunColorB = sCol.z;
+            this.frameContext.sunIntensity = this.shadowMap.getSunIntensity();
+            this.frameContext.voxelCamOffsetX = (float) (this.pendingCamX - this.voxelWorldManager.getOriginBlockX());
+            this.frameContext.voxelCamOffsetY = (float) (this.pendingCamY - this.voxelWorldManager.getOriginBlockY());
+            this.frameContext.voxelCamOffsetZ = (float) (this.pendingCamZ - this.voxelWorldManager.getOriginBlockZ());
+            this.frameContext.voxelOriginModX = this.voxelWorldManager.getOriginBlockX() & 127;
+            this.frameContext.voxelOriginModY = this.voxelWorldManager.getOriginBlockY() & 127;
+            this.frameContext.voxelOriginModZ = this.voxelWorldManager.getOriginBlockZ() & 127;
+            this.frameContext.gridCamOffsetX = (float) (this.pendingCamX - this.lightGridManager.getGridOriginBlockX());
+            this.frameContext.gridCamOffsetY = (float) (this.pendingCamY - this.lightGridManager.getGridOriginBlockY());
+            this.frameContext.gridCamOffsetZ = (float) (this.pendingCamZ - this.lightGridManager.getGridOriginBlockZ());
+            this.frameContext.gridOriginCellX = this.lightGridManager.getGridOriginCellX();
+            this.frameContext.gridOriginCellY = this.lightGridManager.getGridOriginCellY();
+            this.frameContext.gridOriginCellZ = this.lightGridManager.getGridOriginCellZ();
+            this.frameContext.activeLightCount = this.lightGridManager.getActiveLightCount();
+
+            this.rainParticleManager.renderRain(
+                    cmd,
+                    currentFrame,
+                    level,
+                    this.frameContext,
+                    this.mrtGbuffer,
+                    this.upscalerManager.getUpscaledHdr(),
+                    this.volumetricManager.getHdrColor(),
+                    this.volumetricManager.getFroxelAccum(),
+                    this.voxelWorldManager,
+                    this.shadowMap,
+                    this.giManager,
+                    this.lightGridManager,
+                    this.rtAccelerationManager,
+                    this.currModelView,
+                    this.currJitteredProj,
+                    (float) dtSec,
                     cameraCut
             );
         }
@@ -1322,6 +1414,10 @@ public class HybridWorldRenderer {
         if (this.upscalerManager != null) {
             this.upscalerManager.cleanUp();
             this.upscalerManager = null;
+        }
+        if (this.rainParticleManager != null) {
+            this.rainParticleManager.cleanUp();
+            this.rainParticleManager = null;
         }
         if (this.translucentPassManager != null) {
             this.translucentPassManager.cleanUp();

@@ -562,6 +562,25 @@ public abstract class Options {
                 .setImpact(PerformanceImpact.HIGH)
                 .setActivationFn(() -> rtCapable && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
 
+        var gpuRainOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.gpuRain"),
+                HybridConfig::setGpuRainEnabled,
+                () -> HybridConfig.GPU_RAIN_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.gpuRain.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
+        var rainDensityOption = new RangeOption(
+                Component.translatable("vulkanmod.options.hybrid.rainDensity"),
+                25, 150, 5,
+                v -> Component.literal(v + "%"),
+                v -> HybridConfig.setRainDensity(v * 0.01f),
+                () -> Math.clamp(Math.round(HybridConfig.RAIN_DENSITY * 100.0f), 25, 150))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rainDensity.tooltip"))
+                .setImpact(PerformanceImpact.LOW)
+                .setActivationFn(gpuRainOption::getNewValue);
+
+        gpuRainOption.setOnChange(rainDensityOption::updateActiveState);
+
         var rtSpecularOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.rtSpecular"),
                 HybridConfig::setRtSpecularEnabled,
@@ -681,6 +700,8 @@ public abstract class Options {
                         jitterOption,
                         blockFogOption,
                         blockFogCalibrationOption,
+                        gpuRainOption,
+                        rainDensityOption,
                         new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.debugView"),
                                 HybridConfig.DebugView.values(),
                                 HybridConfig::setDebugView,

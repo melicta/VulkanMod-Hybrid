@@ -19,6 +19,8 @@ layout (binding = 17) uniform accelerationStructureEXT tlas;
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/translucent_water_waves.glsl"
 #include "hybrid/translucent_water_optics.glsl"
+#define RAIN_RIPPLE_READ_BINDING 19
+#include "hybrid/rain_ripples.glsl"
 
 struct EmissiveLight {
     vec4 posAndRadius;
@@ -42,6 +44,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentEnvMeta4;   // x = dimMode (0=OW,1=Nether,2=End), y = fogMode, z = hasSkyLight, w = renderDistBlocks
     vec4 TranslucentBlockFog4;  // xyz = blockFogAnchor, w = calibration (0 when inactive)
     vec4 TranslucentTlasOffset4;// xyz = tlasCamOffset, w = float(rtFlags)
+    vec4 TranslucentRainRipple4;// x = rainLevel, y = rippleGridActive
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -668,6 +671,12 @@ void main() {
 
     if (matId == MAT_WATER) {
         vec3 Nw = evalWaveNormalAnalytical(worldPos, rawN, V, timeSec, surfDist, false);
+        if (dimMode == 0 && !isUnderwater && rawN.y > 0.7 && skyLight > 0.65 && surfDist < 18.0 && TranslucentRainRipple4.y > 0.5) {
+            vec2 rainRip = evalRainImpactRippleGrad(mod(worldPos.xz, 1024.0), worldPos.y, timeSec, true)
+                    * (1.0 - smoothstep(12.0, 17.5, surfDist))
+                    * smoothstep(0.65, 0.90, skyLight);
+            Nw = normalize(vec3(Nw.x - rainRip.x * 0.42, Nw.y, Nw.z - rainRip.y * 0.42));
+        }
         bool isHoriz = (abs(rawN.y) > 0.5);
         float skyCurve = curveSkyLight(skyLight);
         float skyGate = evalSkyGate(skyLight);

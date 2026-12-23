@@ -185,18 +185,43 @@ public final class EnvironmentState {
         return (float) camY;
     }
 
-    public static float getRainWetness(Level level, int dimMode) {
+    public static float getRainLevel(Level level, int dimMode, float partialTick) {
         if (level == null || dimMode != DIM_OVERWORLD) {
             return 0.0f;
         }
-        return Mth.clamp(level.getRainLevel(1.0f), 0.0f, 1.0f);
+        if (HybridConfig.TEST_RAIN >= 0.0f) {
+            return Mth.clamp(HybridConfig.TEST_RAIN, 0.0f, 1.0f);
+        }
+        float benchRain = HybridBenchmarkHelper.getActiveSceneRain();
+        if (benchRain >= 0.0f) {
+            return Mth.clamp(benchRain, 0.0f, 1.0f);
+        }
+        return Mth.clamp(level.getRainLevel(partialTick), 0.0f, 1.0f);
+    }
+
+    public static float getThunderLevel(Level level, int dimMode, float partialTick) {
+        if (level == null || dimMode != DIM_OVERWORLD) {
+            return 0.0f;
+        }
+        if (HybridConfig.TEST_THUNDER >= 0.0f) {
+            return Mth.clamp(HybridConfig.TEST_THUNDER, 0.0f, 1.0f);
+        }
+        float benchThunder = HybridBenchmarkHelper.getActiveSceneThunder();
+        if (benchThunder >= 0.0f) {
+            return Mth.clamp(benchThunder, 0.0f, 1.0f);
+        }
+        return Mth.clamp(level.getThunderLevel(partialTick), 0.0f, 1.0f);
+    }
+
+    public static float getRainWetness(Level level, int dimMode) {
+        return getRainLevel(level, dimMode, 1.0f);
     }
 
     public static float getRainWetness(Level level, int dimMode, BlockPos pos) {
         if (level == null || dimMode != DIM_OVERWORLD) {
             return 0.0f;
         }
-        float rain = Mth.clamp(level.getRainLevel(1.0f), 0.0f, 1.0f);
+        float rain = getRainLevel(level, dimMode, 1.0f);
         if (rain <= 0.001f) {
             return 0.0f;
         }

@@ -117,6 +117,8 @@ class HybridConfigTest {
     void configDefaultsEnableHybridAndInitializeDlssOverridesEmpty() {
         Config config = new Config();
         assertTrue(config.hybridEnabled);
+        assertTrue(config.hybridGpuRain);
+        assertEquals(1.0f, config.hybridRainDensity, 1e-6f);
         assertEquals("fsr3", config.hybridUpscaler);
         assertEquals("", config.hybridDlssPluginPath);
         assertEquals("", config.hybridDlssLibDir);

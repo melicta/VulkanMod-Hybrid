@@ -192,6 +192,17 @@ public final class HybridConfig {
 		-1.0f,
 		1.0f
 	);
+	public static float TEST_THUNDER = parseFloatProperty(
+		"vulkanmod.hybrid.testThunder",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		1.0f
+	);
+	public static final boolean RAIN_SPLASHES_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.rainSplashes",
+		true
+	);
 	public static final int TEST_WINDOW_WIDTH = parseWindowDim(
 		System.getProperty("vulkanmod.hybrid.testWindowSize", ""),
 		0
@@ -279,6 +290,17 @@ public final class HybridConfig {
 	public static volatile boolean RT_RAIN_PUDDLES_ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid.rtRainPuddles",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtRainPuddles
+	);
+	public static volatile boolean GPU_RAIN_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.gpuRain",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridGpuRain
+	);
+	public static volatile float RAIN_DENSITY = parseFloatProperty(
+		"vulkanmod.hybrid.rainDensity",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRainDensity : 1.0f,
+		1.0f,
+		0.25f,
+		1.5f
 	);
 
 	public static final int MAT_SOLID = 1;
@@ -514,6 +536,21 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setGpuRainEnabled(boolean enabled) {
+		GPU_RAIN_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridGpuRain = enabled;
+		}
+	}
+
+	public static void setRainDensity(float density) {
+		float clamped = Float.isFinite(density) ? Math.clamp(density, 0.25f, 1.5f) : 1.0f;
+		RAIN_DENSITY = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRainDensity = clamped;
+		}
+	}
+
 	public static void setRtPositionFetch(boolean enabled) {
 		RT_POSITION_FETCH = enabled;
 		if (Initializer.CONFIG != null) {
@@ -573,7 +610,7 @@ public final class HybridConfig {
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -596,7 +633,10 @@ public final class HybridConfig {
 				RT_ASYNC_BUILD,
 				RT_SPECULAR_ENABLED,
 				RT_SHARC_ENABLED,
-				RT_RAIN_PUDDLES_ENABLED
+				RT_RAIN_PUDDLES_ENABLED,
+				GPU_RAIN_ENABLED,
+				String.format(Locale.ROOT, "%.2f", RAIN_DENSITY),
+				RAIN_SPLASHES_ENABLED
 			);
 		}
 	}

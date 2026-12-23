@@ -41,6 +41,8 @@ public class GpuPassProfiler {
         CLOUDS_FOG,
         BLOCK_FOG,
         TRANSLUCENT,
+        RAIN_SIM,
+        RAIN_RENDER,
         UPSCALER,
         TONEMAP_HUD
     }

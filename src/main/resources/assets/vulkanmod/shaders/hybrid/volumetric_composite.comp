@@ -6,6 +6,8 @@
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/specular_common.glsl"
 #include "hybrid/params.glsl"
+#define RAIN_RIPPLE_READ_BINDING 14
+#include "hybrid/rain_ripples.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -338,6 +340,9 @@ void main() {
 
             if (!isUnderwater && fogMode < 2) {
                 float rainWetness = clamp(params.blockFogFrac.w, 0.0, 1.0);
+                float rainLevel = clamp(params.blockFogAnchor.w, 0.0, 1.0);
+                bool rippleGridActive = (params.blockFogCamCell.w != 0);
+                float timeSec = params.camWorldPosAndTime.w;
                 vec2 wPosXZ = params.camWorldPosAndTime.xz + camRelPos.xz;
                 float skyLight = unpackSkyLight(nm.a);
                 float voxelPoolBias = 0.0;
@@ -349,7 +354,22 @@ void main() {
 
                 vec2 rippleGrad = vec2(0.0);
                 if (ws.puddle > 0.02) {
-                    rippleGrad = evalRainRippleGrad(wPosXZ, params.camWorldPosAndTime.w, rainWetness, ws.puddle, worldDist);
+                    vec2 farProcGrad = evalRainRippleGrad(wPosXZ, timeSec, rainLevel, ws.puddle, worldDist);
+                    if (rippleGridActive && worldDist < 16.0) {
+                        vec2 windOnlyGrad = evalRainRippleGrad(wPosXZ, timeSec, 0.0, ws.puddle, worldDist);
+                        vec2 realGrad = evalRainImpactRippleGrad(mod(wPosXZ, 1024.0), params.camWorldPosAndTime.y + camRelPos.y, timeSec, false)
+                                * smoothstep(0.02, 0.30, ws.puddle);
+                        float nearBlend = 1.0 - smoothstep(11.0, 16.0, worldDist);
+                        rippleGrad = mix(farProcGrad, realGrad + windOnlyGrad, nearBlend);
+                        float rgLen = length(rippleGrad);
+                        if (isnan(rgLen) || isinf(rgLen)) {
+                            rippleGrad = vec2(0.0);
+                        } else if (rgLen > 0.5) {
+                            rippleGrad *= (0.5 / rgLen);
+                        }
+                    } else {
+                        rippleGrad = farProcGrad;
+                    }
                 }
 
                 // Zone 4 shallow-water fake refraction parallax

@@ -118,6 +118,7 @@ public class VolumetricManager {
     private ImageDescriptor mBlockFogDesc;
     private ImageDescriptor mVoxelOccDesc;
     private ImageDescriptor mSpecularDesc;
+    private StorageBufferDescriptor mRippleGridDesc;
     private ImageDescriptor mOutHdrDesc;
 
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[2];
@@ -136,7 +137,14 @@ public class VolumetricManager {
     private int pendingDimensionMode = EnvironmentState.DIM_OVERWORLD;
     private int pendingFogMode = EnvironmentState.FOG_NONE;
     private boolean pendingCloudsEnabled = true;
+    private boolean rippleGridActive = false;
+    private float rainLevel = 0.0f;
     private final float[] envFogRgbScratch = new float[3];
+
+    public void setRainRippleState(boolean rippleGridActive, float rainLevel) {
+        this.rippleGridActive = rippleGridActive;
+        this.rainLevel = rainLevel;
+    }
 
     public void setFrameContext(FrameLightingContext ctx) {
         this.frameContext = ctx;
@@ -244,6 +252,7 @@ public class VolumetricManager {
         this.mBlockFogDesc = new ImageDescriptor(11, "sampler2D", "blockFogHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mVoxelOccDesc = new ImageDescriptor(12, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mSpecularDesc = new ImageDescriptor(13, "sampler2D", "specularHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mRippleGridDesc = new StorageBufferDescriptor(14, "RainRippleGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -261,6 +270,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mBlockFogDesc)
                 .addImageDescriptor(this.mVoxelOccDesc)
                 .addImageDescriptor(this.mSpecularDesc)
+                .addStorageBuffer(this.mRippleGridDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -540,7 +550,8 @@ public class VolumetricManager {
             SvgfDenoiserManager svgf,
             VoxelWorldManager voxelWorld,
             VulkanImage depthR32f,
-            VulkanImage specularHalf
+            VulkanImage specularHalf,
+            StorageBuffer rippleGridBuf
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null || voxelWorld == null) {
@@ -576,6 +587,7 @@ public class VolumetricManager {
             this.mBlockFogDesc.setImage(blockFogHalf);
             this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.mSpecularDesc.setImage(specTex);
+            this.mRippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : paramsBuf);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -673,14 +685,14 @@ public class VolumetricManager {
                         voxelWorld.getOriginBlockY() & 127,
                         voxelWorld.getOriginBlockZ() & 127,
                         envFlags)
-                // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, world anchored)
-                .putIVec4(this.camCellX, this.camCellY, this.camCellZ, 0)
-                // offset 384: blockFogAnchor (continuous volume texel space origin, cell units)
+                // offset 368: blockFogCamCell (absolute 0.5-block cell of the camera, w = rippleGridActive)
+                .putIVec4(this.camCellX, this.camCellY, this.camCellZ, this.rippleGridActive ? 1 : 0)
+                // offset 384: blockFogAnchor (continuous volume texel space origin, cell units, w = rainLevel)
                 .putVec4(
                         (float) (this.camCellX & (BlockFogManager.EXTENT_X - 1)) + this.camFracCellX,
                         (float) (this.camCellY & (BlockFogManager.EXTENT_Y - 1)) + this.camFracCellY,
                         (float) (this.camCellZ & (BlockFogManager.EXTENT_Z - 1)) + this.camFracCellZ,
-                        0.0f)
+                        this.rainLevel)
                 // offset 400: blockFogFrac (camera position inside its 0.5-block cell; w = rainWetness)
                 .putVec4(this.camFracCellX, this.camFracCellY, this.camFracCellZ,
                         this.frameContext != null ? this.frameContext.rainWetness : 0.0f)
