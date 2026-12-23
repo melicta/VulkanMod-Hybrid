@@ -12,7 +12,7 @@
   - **NEVER** edit the sibling `Radiante/` checkout (read-only external SDK source).
   - **NEVER** delete `native/upscaler/build/`.
   - **NEVER** run two `./gradlew runClient` instances concurrently (shared `run/` world lock & GPU contention).
-  - **ALWAYS** commit with `git commit --no-gpg-sign`.
+  - **ALWAYS** commit with a valid GPG signature (`git commit -S`, `commit.gpgsign=true`); never use `--no-gpg-sign`.
   - **NEVER** break the Overworld (`dimMode == 0`) **0% cave light-leak invariant** (`benchScene=cave_leak`).
   - CLI `-Dvulkanmod.hybrid.*` flags override `vulkanmod_settings.json` (`Options -> Path Tracing` UI).
 
@@ -220,4 +220,4 @@ done
 
 6. **Per-Frame Allocation, Performance & Verification Discipline**
    - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
-   - Before every `git commit --no-gpg-sign`: validate all 43 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
+   - Before every signed `git commit -S`: validate all 43 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 5 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
