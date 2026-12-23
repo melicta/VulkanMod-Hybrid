@@ -438,7 +438,7 @@ public class GiManager {
                 // offset 304: renderAndGiSize
                 .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
                 // offset 320: originSecDelta
-                .putIVec4(dSecX, dSecY, dSecZ, HybridConfig.SHADOW_RESOLUTION)
+                .putIVec4(dSecX, dSecY, dSecZ, shadowMap.getResolution())
                 .finish(PARAMS_BYTES);
     }
 

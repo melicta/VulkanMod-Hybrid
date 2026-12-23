@@ -20,7 +20,7 @@
   "vulkanmod.options.hybrid.dlssPreset.auto": "Auto",
   "vulkanmod.options.hybrid.dlssPreset.tooltip": "Selects the NVIDIA NGX DLSS render preset hint when DLSS is active. Applies immediately.",
   "vulkanmod.options.hybrid.shadowResolution": "Shadow Resolution",
-  "vulkanmod.options.hybrid.shadowResolution.tooltip": "Resolution of the directional sun/moon shadow map. Higher values sharpen shadows at higher VRAM/GPU cost. Requires restart.",
+  "vulkanmod.options.hybrid.shadowResolution.tooltip": "Resolution of the directional sun/moon shadow map. Higher values sharpen shadows at higher VRAM/GPU cost. Applies immediately.",
   "vulkanmod.options.hybrid.renderScale": "Render Scale",
   "vulkanmod.options.hybrid.renderScale.tooltip": "Internal path-tracer rendering resolution as a percentage of the display resolution. Applies immediately.",
   "vulkanmod.options.hybrid.sharpness": "Upscaler Sharpness",

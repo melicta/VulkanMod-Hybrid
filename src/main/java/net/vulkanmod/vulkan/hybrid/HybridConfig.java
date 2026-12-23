@@ -193,7 +193,7 @@ public final class HybridConfig {
 		1024.0f
 	);
 
-	public static final int SHADOW_RESOLUTION = parseShadowResolution(
+	public static volatile int SHADOW_RESOLUTION = parseShadowResolution(
 		STARTUP_CONFIG
 	);
 	public static final float SHADOW_DISTANCE = 64.0f;
@@ -276,6 +276,18 @@ public final class HybridConfig {
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null && UPSCALER_MODE == UpscalerMode.DLSS) {
 			hwr.scheduleUpscalerReinit();
+		}
+	}
+
+	public static void setShadowResolution(int resolution) {
+		int clamped = Math.clamp(resolution, 1024, 8192);
+		SHADOW_RESOLUTION = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridShadowResolution = clamped;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleShadowResolutionResize();
 		}
 	}
 

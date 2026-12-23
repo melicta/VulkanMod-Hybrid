@@ -34,6 +34,7 @@ import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
@@ -73,13 +74,13 @@ import static org.lwjgl.vulkan.KHRSynchronization2.*;
  */
 public class ShadowMap {
 
-    public static final int RESOLUTION = HybridConfig.SHADOW_RESOLUTION;
     public static final int FAR_RESOLUTION = 2048;
     public static final int COLORED_RESOLUTION = 1024;
     public static final float DISTANCE = HybridConfig.SHADOW_DISTANCE;
     public static final float FAR_DISTANCE = 256.0f;
     public static final int DEPTH_FORMAT = VK_FORMAT_D16_UNORM;
     public static final int COLORED_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+    private int resolution = HybridConfig.SHADOW_RESOLUTION;
 
     // Asymmetric light-space Z bounds: 192m toward +sunDirection catches mountains & cave roofs,
     // while 112m behind/below camera drops irrelevant far/underground sections and boosts D16 precision (4.6mm/ULP).
@@ -178,7 +179,8 @@ public class ShadowMap {
     }
 
     public void init() {
-        this.depthImage = VulkanImage.builder(RESOLUTION, RESOLUTION)
+        this.resolution = Math.clamp(HybridConfig.SHADOW_RESOLUTION, 1024, 8192);
+        this.depthImage = VulkanImage.builder(this.resolution, this.resolution)
                 .setName("Hybrid ShadowMap")
                 .setFormat(DEPTH_FORMAT)
                 .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
@@ -383,7 +385,7 @@ public class ShadowMap {
 
             try (MemoryStack stack = stackPush()) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.resolution);
                 try {
                     drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
                     drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
@@ -464,7 +466,7 @@ public class ShadowMap {
         try (MemoryStack stack = stackPush()) {
             if (needDepthClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
-                beginDepthDynamicRendering(cmd, stack, this.depthImage, RESOLUTION);
+                beginDepthDynamicRendering(cmd, stack, this.depthImage, this.resolution);
                 try {
                     // Clear-only pass
                 } finally {
@@ -624,7 +626,7 @@ public class ShadowMap {
             this.farInitialized = false;
         }
 
-        buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, DISTANCE, RESOLUTION, SHADOW_Z_NEAR, SHADOW_Z_FAR,
+        buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, DISTANCE, this.resolution, SHADOW_Z_NEAR, SHADOW_Z_FAR,
                 this.shadowView, this.shadowProj, this.shadowVP);
         this.shadowVP.getToAddress(shadowVPBuffer.ptr);
     }
@@ -1569,6 +1571,34 @@ public class ShadowMap {
         }
         clearAreaQueues();
         Arrays.fill(this.beBoundsCache, null);
+    }
+
+    public void resizeNearCascade(int newResolution) {
+        int clamped = Math.clamp(newResolution, 1024, 8192);
+        if (clamped == this.resolution && this.depthImage != null) {
+            return;
+        }
+        Vulkan.waitIdle();
+        if (this.depthImage != null) {
+            this.depthImage.free();
+            this.depthImage = null;
+        }
+        this.resolution = clamped;
+        this.depthImage = VulkanImage.builder(this.resolution, this.resolution)
+                .setName("Hybrid ShadowMap")
+                .setFormat(DEPTH_FORMAT)
+                .setUsage(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+        if (this.shadowSampler != VK_NULL_HANDLE) {
+            this.depthImage.setSampler(this.shadowSampler);
+        }
+        resetTracking();
+    }
+
+    public int getResolution() {
+        return this.resolution;
     }
 
     public VulkanImage getDepthImage() {

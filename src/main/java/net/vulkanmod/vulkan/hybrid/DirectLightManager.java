@@ -363,7 +363,7 @@ public class DirectLightManager {
                 .putIVec4(
                         this.width,
                         this.height,
-                        ShadowMap.RESOLUTION,
+                        shadowMap.getResolution(),
                         shadowMap.hasColoredShadow() ? 1 : 0)
                 // offset 256: prevLightGridOriginDelta
                 .putIVec4(dGridX, dGridY, dGridZ, 0)

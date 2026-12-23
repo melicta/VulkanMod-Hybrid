@@ -125,6 +125,7 @@ public class HybridWorldRenderer {
     private boolean pendingLevelReset = true;
     private volatile boolean pendingRenderScaleResize = false;
     private volatile boolean pendingUpscalerReinit = false;
+    private volatile boolean pendingShadowResize = false;
     private boolean frameWasFirst = true;
     private boolean hasPrevFrame = false;
     private long lastTimeNs = 0L;
@@ -339,6 +340,10 @@ public class HybridWorldRenderer {
         this.pendingUpscalerReinit = true;
     }
 
+    public void scheduleShadowResolutionResize() {
+        this.pendingShadowResize = true;
+    }
+
     public void recreateForFrames(int newFramesNum) {
         if (this.shadowMap != null) {
             this.shadowMap.recreateForFrames(newFramesNum);
@@ -528,6 +533,12 @@ public class HybridWorldRenderer {
                 this.upscalerManager.reinitBackend();
                 this.hasPrevFrame = false;
                 this.frameWasFirst = true;
+            }
+        }
+        if (this.pendingShadowResize) {
+            this.pendingShadowResize = false;
+            if (this.shadowMap != null) {
+                this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION);
             }
         }
 

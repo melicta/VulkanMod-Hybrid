@@ -252,4 +252,21 @@ class HybridConfigTest {
             HybridConfig.DLSS_PRESET = prevPreset;
         }
     }
+
+    @Test
+    void setShadowResolutionClampsAndUpdatesRuntimeField() {
+        int prev = HybridConfig.SHADOW_RESOLUTION;
+        try {
+            HybridConfig.setShadowResolution(2048);
+            assertEquals(2048, HybridConfig.SHADOW_RESOLUTION);
+            HybridConfig.setShadowResolution(8192);
+            assertEquals(8192, HybridConfig.SHADOW_RESOLUTION);
+            HybridConfig.setShadowResolution(256);
+            assertEquals(1024, HybridConfig.SHADOW_RESOLUTION);
+            HybridConfig.setShadowResolution(16384);
+            assertEquals(8192, HybridConfig.SHADOW_RESOLUTION);
+        } finally {
+            HybridConfig.SHADOW_RESOLUTION = prev;
+        }
+    }
 }

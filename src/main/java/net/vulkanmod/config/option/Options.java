@@ -548,9 +548,9 @@ public abstract class Options {
                         dlssPresetOption,
                         new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.shadowResolution"),
                                 new Integer[]{1024, 2048, 4096, 8192},
-                                value -> config.hybridShadowResolution = value,
+                                HybridConfig::setShadowResolution,
                                 () -> {
-                                    int res = config.hybridShadowResolution;
+                                    int res = HybridConfig.SHADOW_RESOLUTION;
                                     if (res <= 1024) return 1024;
                                     if (res <= 2048) return 2048;
                                     if (res <= 4096) return 4096;
