@@ -163,7 +163,9 @@ bool Fsr3Backend::initUnlocked(const Fsr3InitConfig &config) {
     ffx::CreateContextDescUpscale create{};
     create.maxRenderSize = {config.renderWidth, config.renderHeight};
     create.maxUpscaleSize = {config.displayWidth, config.displayHeight};
-    create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+    create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE
+                   | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
+                   | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     create.fpMessage = &fsrMessageCallback;
 
     ffx::Context ctx = nullptr;

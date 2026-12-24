@@ -86,7 +86,10 @@ public class UpscalerManager {
         this.depthR32f = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid UpscalerDepthR32f", fsrInputW, fsrInputH, VK_FORMAT_R32_SFLOAT, false, true);
 
-        this.reactiveMask = VulkanImage.builder(fsrInputW, fsrInputH)
+        boolean needReactiveMask = (this.activeMode == NativeUpscaler.MODE_FSR3);
+        int reactiveW = needReactiveMask ? this.renderWidth : 1;
+        int reactiveH = needReactiveMask ? this.renderHeight : 1;
+        this.reactiveMask = VulkanImage.builder(reactiveW, reactiveH)
                 .setName("Hybrid UpscalerReactiveMask")
                 .setFormat(VK_FORMAT_R8_UNORM)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
@@ -341,6 +344,45 @@ public class UpscalerManager {
                 boolean motionTransitioned = false;
                 boolean upscaledTransitioned = false;
                 try {
+                    long reactiveImg = 0L;
+                    long reactiveView = 0L;
+                    int reactiveFmt = VK_FORMAT_UNDEFINED;
+                    if (!isDlss && this.reactiveMask != null && this.extractReactivePipeline != null
+                            && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
+                        ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        ensureComputeReadLayout(stack, cmd, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        transitionToLayout(
+                                stack, cmd, this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                VK_IMAGE_LAYOUT_GENERAL
+                        );
+                        this.erInHdrDesc.setImage(hdrColor);
+                        this.erOutReactiveDesc.setImage(this.reactiveMask);
+                        this.erNormalDesc.setImage(gbuffer.getNormalMat());
+                        this.erPrevNormalDesc.setImage(gbuffer.getPrevNormalMat());
+                        this.erMotionDesc.setImage(gbuffer.getMotion());
+                        int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
+                        int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
+                        this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
+
+                        transitionToLayout(
+                                stack, cmd, this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        );
+                        reactiveImg = this.reactiveMask.getId();
+                        reactiveView = this.reactiveMask.getImageView();
+                        reactiveFmt = this.reactiveMask.format;
+                    }
+
                     VulkanImage depthInput = gbuffer.getDepth();
                     if (!isDlss && this.depthR32f != null && this.depthR32f.width == this.renderWidth && this.depthR32f.height == this.renderHeight) {
                         // depthR32f was already written and transitioned to SHADER_READ_ONLY_OPTIMAL by volumetric_composite.comp
@@ -364,43 +406,6 @@ public class UpscalerManager {
                             VK_IMAGE_LAYOUT_GENERAL
                     );
                     upscaledTransitioned = true;
-
-                    long reactiveImg = 0L;
-                    long reactiveView = 0L;
-                    int reactiveFmt = VK_FORMAT_UNDEFINED;
-                    if (!isDlss && this.reactiveMask != null && this.extractReactivePipeline != null
-                            && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
-                        transitionToLayout(
-                                stack, cmd, this.reactiveMask,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                VK_IMAGE_LAYOUT_GENERAL
-                        );
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        this.erInHdrDesc.setImage(hdrColor);
-                        this.erOutReactiveDesc.setImage(this.reactiveMask);
-                        this.erNormalDesc.setImage(gbuffer.getNormalMat());
-                        this.erPrevNormalDesc.setImage(gbuffer.getPrevNormalMat());
-                        this.erMotionDesc.setImage(gbuffer.getMotion());
-                        int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
-                        int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
-                        this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
-
-                        transitionToLayout(
-                                stack, cmd, this.reactiveMask,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        );
-                        reactiveImg = this.reactiveMask.getId();
-                        reactiveView = this.reactiveMask.getImageView();
-                        reactiveFmt = this.reactiveMask.format;
-                    }
 
                     upscaledByNative = NativeUpscaler.dispatch(
                             this.nativeHandle,

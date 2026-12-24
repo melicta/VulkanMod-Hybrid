@@ -650,6 +650,9 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
             desc.frame_time_ms = p.frameTimeMs;
             desc.pre_exposure = p.preExposure;
             desc.reset = p.reset ? 1u : 0u;
+            desc.reactive_in = p.reactiveImage;
+            desc.reactive_in_view = p.reactiveView;
+            desc.reactive_in_format = p.reactiveFormat;
             return ctx->dlssApi->dispatch(ctx->dlssHandle, &desc) != 0 ? JNI_TRUE : JNI_FALSE;
         }
         if (ctx->activeMode == 1 && ctx->fsr3) {

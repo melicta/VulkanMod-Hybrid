@@ -68,6 +68,9 @@ typedef struct VkmodDlssDispatchDesc {
     float frame_time_ms;
     float pre_exposure;
     uint32_t reset;
+    VkImage reactive_in;
+    VkImageView reactive_in_view;
+    VkFormat reactive_in_format;
 } VkmodDlssDispatchDesc;
 
 typedef struct VkmodDlssPluginApi {

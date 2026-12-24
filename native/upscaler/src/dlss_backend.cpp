@@ -746,6 +746,15 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     eval.Feature.InSharpness = sharpness;
     eval.pInDepth = &depthRes;
     eval.pInMotionVectors = &mvRes;
+    NVSDK_NGX_Resource_VK biasRes{};
+    if (params.reactiveImage != VK_NULL_HANDLE &&
+        params.reactiveView != VK_NULL_HANDLE &&
+        params.reactiveFormat != VK_FORMAT_UNDEFINED) {
+        biasRes = makeImageResource(
+            params.reactiveImage, params.reactiveView, params.reactiveFormat,
+            params.renderWidth, params.renderHeight, VK_IMAGE_ASPECT_COLOR_BIT, false);
+        eval.pInBiasCurrentColorMask = &biasRes;
+    }
     eval.InJitterOffsetX = params.jitterX;
     eval.InJitterOffsetY = params.jitterY;
     eval.InRenderSubrectDimensions = {params.renderWidth, params.renderHeight};

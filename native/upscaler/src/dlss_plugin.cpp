@@ -4,6 +4,7 @@
 #include "volk_loader_util.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -132,7 +133,8 @@ int pluginResize(
 }
 
 int pluginDispatch(VkmodDlssHandle handle, const VkmodDlssDispatchDesc *desc) {
-    if (handle == nullptr || desc == nullptr || desc->struct_size < sizeof(VkmodDlssDispatchDesc)) {
+    if (handle == nullptr || desc == nullptr ||
+        desc->struct_size < offsetof(VkmodDlssDispatchDesc, reset) + sizeof(desc->reset)) {
         return 0;
     }
     try {
@@ -163,6 +165,11 @@ int pluginDispatch(VkmodDlssHandle handle, const VkmodDlssDispatchDesc *desc) {
         p.frameTimeMs = desc->frame_time_ms;
         p.preExposure = desc->pre_exposure;
         p.reset = (desc->reset != 0u);
+        if (desc->struct_size >= sizeof(VkmodDlssDispatchDesc)) {
+            p.reactiveImage = desc->reactive_in;
+            p.reactiveView = desc->reactive_in_view;
+            p.reactiveFormat = desc->reactive_in_format;
+        }
         return backend->dispatch(p) ? 1 : 0;
     } catch (const std::exception &e) {
         std::cerr << "[DLSS Plugin] dispatch exception: " << e.what() << std::endl;
