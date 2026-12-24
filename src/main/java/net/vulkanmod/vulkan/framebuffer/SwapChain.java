@@ -155,6 +155,7 @@ public class SwapChain extends Framebuffer {
 
             this.swapChainImages = new ArrayList<>(imageCount.get(0));
             this.hasImages = true;
+            this.acquired = false;
 
             this.width = extent2D.width();
             this.height = extent2D.height();

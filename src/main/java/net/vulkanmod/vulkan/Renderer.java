@@ -265,69 +265,112 @@ public class Renderer {
 
     public void beginFrame() {
         this.recursion++;
+        boolean isTopLevel = (this.recursion == 1);
+        boolean begun = false;
+        try {
+            // In case this is a recursive call end prev frame before handling swapchain updates
+            if (this.recursion > 1) {
+                this.endFrame();
+            }
 
-        if (swapChainUpdate && recursion <= 1) {
-            recreateSwapChain();
-            swapChainUpdate = false;
-        }
+            if (swapChainUpdate && !recordingCmds) {
+                recreateSwapChain();
+                swapChainUpdate = false;
+            }
 
-        if (pendingHybridToggle && recursion <= 1) {
-            applyPendingHybridToggle();
-        }
+            if (pendingHybridToggle && isTopLevel && !recordingCmds) {
+                applyPendingHybridToggle();
+            }
 
-        // In case this is a recursive call end prev frame
-        if (this.recursion > 1) {
-            this.endFrame();
-        }
+            Profiler p = Profiler.getMainProfiler();
+            p.pop();
+            p.push("Frame_fence");
 
-        Profiler p = Profiler.getMainProfiler();
-        p.pop();
-        p.push("Frame_fence");
+            final int maxAcquireAttempts = 3;
+            for (int attempt = 0; attempt < maxAcquireAttempts; attempt++) {
+                vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
-        vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
-        gpuPassProfiler.onFrameFenceCompleted(currentFrame);
-
-        p.pop();
-        p.push("Begin_rendering");
-
-        submitUploads();
-
-        MemoryManager.getInstance().initFrame(currentFrame);
-        drawer.setCurrentFrame(currentFrame);
-        Vulkan.getStagingBuffers().beginFrame(currentFrame);
-
-        this.preInitFrame();
-
-        resetDescriptors();
-
-        currentCmdBuffer = mainCommandBuffers.get(currentFrame);
-        vkResetCommandBuffer(currentCmdBuffer, 0);
-
-        try (MemoryStack stack = stackPush()) {
-            // Check is swapchain has images before acquiring
-            if (swapChain.hasImages()) {
-                IntBuffer pImageIndex = stack.mallocInt(1);
-                long semaphore = imageAvailableSemaphores.get(currentFrame);
-
-                int vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), VUtil.UINT64_MAX,
-                                                     semaphore, VK_NULL_HANDLE, pImageIndex);
-
-                if (vkResult == VK_SUBOPTIMAL_KHR || vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
-                    swapChainUpdate = true;
+                if (!swapChain.hasImages()) {
+                    imageIndex = 0;
+                    swapChain.setAcquired(false);
+                    this.imageAcquireWaited = false;
+                    break;
                 }
-                else if (vkResult != VK_SUCCESS) {
+
+                int vkResult;
+                int acquiredIdx;
+                try (MemoryStack stack = stackPush()) {
+                    IntBuffer pImageIndex = stack.callocInt(1);
+                    long semaphore = imageAvailableSemaphores.get(currentFrame);
+
+                    vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), VUtil.UINT64_MAX,
+                                                     semaphore, VK_NULL_HANDLE, pImageIndex);
+                    acquiredIdx = pImageIndex.get(0);
+                }
+
+                if (vkResult == VK_ERROR_OUT_OF_DATE_KHR) {
+                    // Spec: image was NOT acquired, pImageIndex is untouched, semaphore is NOT signaled.
+                    imageIndex = 0;
+                    swapChain.setAcquired(false);
+                    this.imageAcquireWaited = false;
+
+                    if (attempt + 1 < maxAcquireAttempts) {
+                        recreateSwapChain();
+                        swapChainUpdate = false;
+                        continue;
+                    } else {
+                        swapChainUpdate = true;
+                        break;
+                    }
+                }
+
+                if (vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
+                    swapChainUpdate = true;
+                } else if (vkResult != VK_SUCCESS) {
                     throw new RuntimeException("Cannot acquire next swap chain image: %s".formatted(VkResult.decode(vkResult)));
                 }
 
-                imageIndex = pImageIndex.get(0);
+                int imagesNum = swapChain.getImagesNum();
+                if (acquiredIdx < 0 || acquiredIdx >= imagesNum) {
+                    throw new IllegalStateException(
+                            "vkAcquireNextImageKHR returned out-of-range imageIndex %d (imagesNum=%d, vkResult=%s)"
+                                    .formatted(acquiredIdx, imagesNum, VkResult.decode(vkResult)));
+                }
+
+                imageIndex = acquiredIdx;
                 swapChain.setAcquired(true);
                 this.imageAcquireWaited = false;
+                break;
             }
 
-            this.beginMainRenderPass(stack);
-        }
+            p.pop();
+            p.push("Begin_rendering");
 
-        p.pop();
+            submitUploads();
+
+            MemoryManager.getInstance().initFrame(currentFrame);
+            drawer.setCurrentFrame(currentFrame);
+            Vulkan.getStagingBuffers().beginFrame(currentFrame);
+
+            this.preInitFrame();
+
+            resetDescriptors();
+
+            currentCmdBuffer = mainCommandBuffers.get(currentFrame);
+            vkResetCommandBuffer(currentCmdBuffer, 0);
+
+            try (MemoryStack stack = stackPush()) {
+                this.beginMainRenderPass(stack);
+            }
+
+            p.pop();
+            begun = true;
+        } finally {
+            if (!begun && this.recursion > 0) {
+                this.recursion--;
+            }
+        }
     }
 
     private void beginMainRenderPass(MemoryStack stack) {
@@ -867,6 +910,9 @@ public class Renderer {
         destroySyncObjects();
 
         swapChain.recreate();
+        imageIndex = 0;
+        swapChain.setAcquired(false);
+        this.imageAcquireWaited = false;
 
         int newFramesNum = Initializer.CONFIG.frameQueueSize;
 
