@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (std430, set = 0, binding = 0) readonly buffer WeatherParams {
+    HYBRID_WEATHER_PARAMS_FIELDS
+} params;
+
+layout (set = 0, binding = 1) uniform sampler2D weatherMapPrev;
+layout (set = 0, binding = 2) uniform sampler2D weatherDynPrev;
+layout (set = 0, binding = 3) uniform sampler2D curlNoise2D;
+layout (set = 0, binding = 4, rgba16f) uniform writeonly image2D outWeatherMap;
+layout (set = 0, binding = 5, rgba16f) uniform writeonly image2D outWeatherDyn;
+
+// Weather map covers 256 x 256 texels at 64 m/texel = 16384 m world extent.
+const float WEATHER_TEXEL_M = 64.0;
+
+float analyticSynopticNoise(vec2 worldMeters, vec2 advectOffset) {
+    vec2 p = (worldMeters - advectOffset) * (1.0 / 5200.0);
+    const mat2 r1 = mat2(0.80, -0.60, 0.60, 0.80);
+    const mat2 r2 = mat2(0.55, 0.835, -0.835, 0.55);
+    vec2 p1 = r1 * p * 1.73 + vec2(1.4, -0.7);
+    vec2 p2 = r2 * p * 2.89 + vec2(-2.1, 1.8);
+    vec2 p3 = r1 * (r2 * p) * 4.61 + vec2(0.9, 2.3);
+    float n0 = sin(p.x * 1.07 + cos(p.y * 0.91 + 0.6)) * cos(p.y * 1.03 - 0.5);
+    float n1 = sin(p1.x + 0.45 * sin(p1.y)) * 0.62;
+    float n2 = cos(p2.x - p2.y * 0.85) * 0.36;
+    float n3 = sin(p3.x + p3.y * 0.65) * 0.20;
+    return clamp((n0 + n1 + n2 + n3) * (0.5 / 2.18) + 0.5, 0.0, 1.0);
+}
+
+void main() {
+    int gridN = max(params.gridDims.x, 1);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+
+    if (any(greaterThanEqual(gid, ivec2(gridN)))) {
+        return;
+    }
+
+    float extentM = float(gridN) * WEATHER_TEXEL_M;
+    vec2 uv = (vec2(gid) + 0.5) / float(gridN);
+    vec2 worldMeters = params.simTimeAndDt.zw + (vec2(gid) + 0.5) * WEATHER_TEXEL_M;
+
+    float timeSec = params.simTimeAndDt.x;
+    float dt = clamp(params.simTimeAndDt.y, 0.0, 4.0);
+
+    float rainTarget = clamp(params.mcWeatherTargets.x, 0.0, 1.0);
+    float thunderTarget = clamp(params.mcWeatherTargets.y, 0.0, 1.0);
+    float biomeTemp = clamp(params.mcWeatherTargets.z, 0.0, 1.0);
+    float biomeHum = clamp(params.mcWeatherTargets.w, 0.0, 1.0);
+
+    vec2 targetWind = params.windBaseAndShear.xy;
+    float testCov = params.userOverrides.y;
+    float testType = params.userOverrides.z;
+    bool dynamicEnabled = (params.userOverrides.w >= 0.5);
+    bool fullUpdate = ((params.simSliceInfo.z & 1) != 0);
+    float covBias = params.userOverrides.x;
+    float testWindSpeed = params.camPosLocal.w;
+
+    if (testWindSpeed >= 0.0) {
+        float wLen = length(targetWind);
+        vec2 wDir = (wLen > 1e-4) ? (targetWind / wLen) : vec2(1.0, 0.0);
+        targetWind = wDir * clamp(testWindSpeed, 0.0, 45.0);
+    }
+
+    // World-anchored periodic curl turbulence
+    vec2 curlUv = worldMeters * (1.0 / 6144.0) + vec2(timeSec * 0.0022, -timeSec * 0.0014);
+    vec2 curl = textureLod(curlNoise2D, curlUv, 0.0).rg * 2.0 - 1.0;
+
+    // Analytic base weather field driven by Minecraft targets & curl-warped incommensurate waves.
+    vec2 warpedMeters = worldMeters + curl * 650.0;
+    float waveA = analyticSynopticNoise(warpedMeters, params.cloudAdvectXZ.xy * 0.35);
+    float waveB = analyticSynopticNoise(warpedMeters + vec2(3710.0, -2190.0), params.cloudAdvectXZ.xy * 0.25);
+
+    float baseCov = mix(0.28, 0.80, rainTarget)
+        + (waveA - 0.5) * mix(0.50, 0.46, rainTarget)
+        + (waveB - 0.5) * 0.18
+        + (biomeHum - 0.5) * 0.10
+        + covBias;
+    baseCov = clamp(baseCov, 0.0, 1.0);
+    if (testCov >= 0.0) {
+        baseCov = clamp(testCov, 0.0, 1.0);
+    }
+
+    // Cloud type mapping: 0.0 St, 0.35 Sc, 0.65 Cu, 1.0 Cb
+    float fairType = mix(0.30, 0.68, clamp(waveB * 0.7 + biomeTemp * 0.3, 0.0, 1.0));
+    float stormType = mix(0.70, 1.0, clamp(thunderTarget * 0.75 + waveA * 0.25, 0.0, 1.0));
+    float baseType = clamp(mix(fairType, stormType, smoothstep(0.15, 0.85, rainTarget)), 0.0, 1.0);
+    if (testType >= 0.0) {
+        baseType = clamp(testType, 0.0, 1.0);
+    }
+
+    float baseMoist = clamp(mix(0.32, 0.88, max(rainTarget, biomeHum * 0.65)) + (waveB - 0.5) * 0.25, 0.0, 1.0);
+    float basePrecip = clamp(rainTarget * smoothstep(0.50, 0.85, baseCov) * (0.65 + 0.35 * thunderTarget), 0.0, 1.0);
+    float baseCape = clamp(params.attractorWeights.z * (0.55 + 0.45 * waveA) * (0.6 + 0.4 * biomeTemp), 0.0, 1.0);
+    float baseTempAnom = clamp(0.5 + (waveB - 0.5) * 0.25 + thunderTarget * 0.12, 0.0, 1.0);
+
+    vec4 outMap;
+    vec4 outDyn;
+
+    if (fullUpdate || !dynamicEnabled) {
+        vec2 initWind = clamp(targetWind + curl * (2.5 + 4.0 * rainTarget), vec2(-45.0), vec2(45.0));
+        outMap = vec4(baseCov, baseType, basePrecip, baseMoist);
+        outDyn = vec4(initWind, baseCape, baseTempAnom);
+    } else {
+        // Toroidal origin shift in texels
+        vec2 shiftedUv = fract(uv + params.originDeltaAndMacroY.xy / float(gridN));
+        vec4 prevDynHere = textureLod(weatherDynPrev, shiftedUv, 0.0);
+        vec2 prevWind = clamp(vec2(sanitizeFloat(prevDynHere.r), sanitizeFloat(prevDynHere.g)), vec2(-45.0), vec2(45.0));
+
+        // Semi-Lagrangian backtrace
+        vec2 advUv = fract(shiftedUv - prevWind * (dt / max(extentM, 1.0)));
+        vec4 m = textureLod(weatherMapPrev, advUv, 0.0);
+        vec4 d = textureLod(weatherDynPrev, advUv, 0.0);
+
+        float cov = clamp(sanitizeFloat(m.r), 0.0, 1.0);
+        float cType = clamp(sanitizeFloat(m.g), 0.0, 1.0);
+        float precip = clamp(sanitizeFloat(m.b), 0.0, 1.0);
+        float moist = clamp(sanitizeFloat(m.a), 0.0, 1.0);
+
+        vec2 wind = clamp(vec2(sanitizeFloat(d.r), sanitizeFloat(d.g)), vec2(-45.0), vec2(45.0));
+        float cape = clamp(sanitizeFloat(d.b), 0.0, 1.0);
+        float tempAnom = clamp(sanitizeFloat(d.a), 0.0, 1.0);
+
+        // Wind relaxation + curl turbulence
+        vec2 desiredWind = targetWind + curl * (3.5 + 6.0 * rainTarget);
+        float windRelax = clamp(dt * 0.18, 0.0, 1.0);
+        wind = mix(wind, desiredWind, windRelax);
+        if (testWindSpeed >= 0.0) {
+            float wl = length(wind);
+            vec2 wd = (wl > 1e-4) ? (wind / wl) : vec2(1.0, 0.0);
+            wind = wd * clamp(testWindSpeed, 0.0, 45.0);
+        }
+
+        // Local curl convergence proxy from shifted neighbors
+        float invN = 1.0 / float(gridN);
+        vec2 wR = textureLod(weatherDynPrev, fract(advUv + vec2(invN, 0.0)), 0.0).rg;
+        vec2 wL = textureLod(weatherDynPrev, fract(advUv - vec2(invN, 0.0)), 0.0).rg;
+        vec2 wU = textureLod(weatherDynPrev, fract(advUv + vec2(0.0, invN)), 0.0).rg;
+        vec2 wD = textureLod(weatherDynPrev, fract(advUv - vec2(0.0, invN)), 0.0).rg;
+        float conv = clamp(-((wR.x - wL.x) + (wU.y - wD.y)) * 0.04, -1.0, 1.0);
+
+        // CAPE / updraft condensation
+        float updraft = max(conv, 0.0) + max(tempAnom - 0.5, 0.0) * 1.6;
+        float condense = clamp(updraft * cape * smoothstep(0.35, 0.85, moist) * dt * 0.22, 0.0, 0.25);
+        cov = clamp(cov + condense, 0.0, 1.0);
+        moist = clamp(moist - condense * 0.35 + max(conv, 0.0) * dt * 0.05, 0.0, 1.0);
+        cType = clamp(cType + condense * 0.45, 0.0, 1.0);
+
+        // Precipitation formation from deep moist clouds
+        float rainForm = smoothstep(0.58, 0.90, cov) * smoothstep(0.52, 0.88, moist) * (0.45 + 0.55 * cType);
+        precip = clamp(mix(precip, max(basePrecip, rainForm), clamp(dt * 0.14, 0.0, 1.0)), 0.0, 1.0);
+
+        // Downdraft dissipation driven by precipitation & dissipRate
+        float dissipRate = max(params.attractorWeights.w, 0.0);
+        float downdraft = precip * dissipRate * dt;
+        tempAnom = clamp(tempAnom - downdraft * 0.55 + (0.5 - tempAnom) * clamp(dt * 0.08, 0.0, 1.0), 0.0, 1.0);
+        cape = clamp(cape - downdraft * 0.65, 0.0, 1.0);
+        moist = clamp(moist - downdraft * 0.30, 0.0, 1.0);
+        cov = clamp(cov - downdraft * 0.22, 0.0, 1.0);
+
+        // Distance-based MC weather attractor relaxation (1.5 km near zone)
+        float distFromCenterM = length((uv - 0.5) * extentM);
+        float nearMask = 1.0 - smoothstep(1200.0, 1800.0, distFromCenterM);
+        float relaxRate = mix(params.attractorWeights.y, params.attractorWeights.x, nearMask);
+        float alpha = clamp(1.0 - exp(-max(relaxRate, 0.0) * dt), 0.0, 1.0);
+
+        cov = mix(cov, baseCov, alpha);
+        cType = mix(cType, baseType, alpha);
+        moist = mix(moist, baseMoist, alpha);
+        precip = mix(precip, basePrecip, alpha);
+        cape = mix(cape, baseCape, alpha * 0.85);
+
+        // Hard user overrides
+        if (testCov >= 0.0) {
+            cov = clamp(testCov, 0.0, 1.0);
+        }
+        if (testType >= 0.0) {
+            cType = clamp(testType, 0.0, 1.0);
+        }
+
+        outMap = vec4(cov, cType, precip, moist);
+        outDyn = vec4(wind, cape, tempAnom);
+    }
+
+    // Strict sanitization before imageStore
+    outMap = vec4(
+        sanitizeFloatMax(outMap.r, 1.0),
+        sanitizeFloatMax(outMap.g, 1.0),
+        sanitizeFloatMax(outMap.b, 1.0),
+        sanitizeFloatMax(outMap.a, 1.0)
+    );
+    outDyn = vec4(
+        clamp(sanitizeFloat(outDyn.r), -45.0, 45.0),
+        clamp(sanitizeFloat(outDyn.g), -45.0, 45.0),
+        sanitizeFloatMax(outDyn.b, 1.0),
+        sanitizeFloatMax(outDyn.a, 1.0)
+    );
+
+    imageStore(outWeatherMap, gid, outMap);
+    imageStore(outWeatherDyn, gid, outDyn);
+}

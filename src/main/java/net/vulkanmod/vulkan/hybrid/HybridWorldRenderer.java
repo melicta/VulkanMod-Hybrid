@@ -17,6 +17,9 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
+import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
@@ -67,6 +70,7 @@ public class HybridWorldRenderer {
     private static HybridWorldRenderer instance;
 
     private final FrameLightingContext frameContext = new FrameLightingContext();
+    private final CelestialState celestialState = new CelestialState();
     private final MovingEntityTracker movingEntityTracker = new MovingEntityTracker();
     private final HybridScreenshotHelper screenshotHelper = new HybridScreenshotHelper();
 
@@ -90,6 +94,8 @@ public class HybridWorldRenderer {
     private DirectLightManager directLightManager;
     private GiManager giManager;
     private SvgfDenoiserManager svgfDenoiserManager;
+    private AtmosphereManager atmosphereManager;
+    private WeatherSimulationManager weatherSimulationManager;
     private VolumetricManager volumetricManager;
     private TranslucentPassManager translucentPassManager;
     private UpscalerManager upscalerManager;
@@ -100,13 +106,13 @@ public class HybridWorldRenderer {
     private int bakedCompositeColorFormat = VK_FORMAT_UNDEFINED;
     private int bakedCompositeDepthFormat = VK_FORMAT_UNDEFINED;
 
-    private final VulkanImage[] windowAReadBatch = new VulkanImage[5];
-    private final VulkanImage[] windowAWriteBatch = new VulkanImage[5];
+    private final VulkanImage[] windowAReadBatch = new VulkanImage[17];
+    private final VulkanImage[] windowAWriteBatch = new VulkanImage[7];
     private final VulkanImage[] windowARwBatch = new VulkanImage[3];
-    private final VulkanImage[] windowBReadBatch = new VulkanImage[4];
-    private final VulkanImage[] windowBWriteBatch = new VulkanImage[7];
+    private final VulkanImage[] windowBReadBatch = new VulkanImage[7];
+    private final VulkanImage[] windowBWriteBatch = new VulkanImage[9];
     private final VulkanImage[] windowBRwBatch = new VulkanImage[1];
-    private final VulkanImage[] postWindowBReadBatch = new VulkanImage[10];
+    private final VulkanImage[] postWindowBReadBatch = new VulkanImage[12];
     private final VulkanImage[] postWindowBWriteBatch = new VulkanImage[1];
 
     private int displayWidth;
@@ -134,6 +140,7 @@ public class HybridWorldRenderer {
     private volatile boolean pendingRenderScaleResize = false;
     private volatile boolean pendingUpscalerReinit = false;
     private volatile boolean pendingShadowResize = false;
+    private volatile boolean pendingCloudResize = false;
     private volatile boolean pendingRtReinit = false;
     private volatile boolean pendingRtPipelineReinit = false;
     private boolean frameWasFirst = true;
@@ -185,7 +192,15 @@ public class HybridWorldRenderer {
 
         this.mrtGbuffer = new MrtGbuffer(this.renderWidth, this.renderHeight);
         this.shadowMap = new ShadowMap();
+        this.shadowMap.setCelestialState(this.celestialState);
+        this.shadowMap.setFrameContext(this.frameContext);
         this.shadowMap.init();
+
+        this.atmosphereManager = new AtmosphereManager();
+        this.atmosphereManager.init(Renderer.getFramesNum());
+        this.weatherSimulationManager = new WeatherSimulationManager();
+        this.weatherSimulationManager.init(Renderer.getFramesNum());
+        this.frameContext.celestial = this.celestialState;
 
         this.voxelWorldManager = new VoxelWorldManager();
         this.voxelWorldManager.init(Renderer.getFramesNum());
@@ -341,6 +356,12 @@ public class HybridWorldRenderer {
         if (this.svgfDenoiserManager != null) {
             this.svgfDenoiserManager.resetHistory();
         }
+        if (this.atmosphereManager != null) {
+            this.atmosphereManager.resetHistory();
+        }
+        if (this.weatherSimulationManager != null) {
+            this.weatherSimulationManager.resetHistory();
+        }
         if (this.volumetricManager != null) {
             this.volumetricManager.resetHistory();
         }
@@ -382,6 +403,10 @@ public class HybridWorldRenderer {
         this.pendingShadowResize = true;
     }
 
+    public void scheduleCloudResize() {
+        this.pendingCloudResize = true;
+    }
+
     public void scheduleRtReinit() {
         this.pendingRtReinit = true;
     }
@@ -417,6 +442,12 @@ public class HybridWorldRenderer {
         }
         if (this.svgfDenoiserManager != null) {
             this.svgfDenoiserManager.recreateForFrames(newFramesNum);
+        }
+        if (this.atmosphereManager != null) {
+            this.atmosphereManager.recreateForFrames(newFramesNum);
+        }
+        if (this.weatherSimulationManager != null) {
+            this.weatherSimulationManager.recreateForFrames(newFramesNum);
         }
         if (this.volumetricManager != null) {
             this.volumetricManager.recreateForFrames(newFramesNum);
@@ -605,6 +636,13 @@ public class HybridWorldRenderer {
                 this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION);
             }
         }
+        if (this.pendingCloudResize) {
+            this.pendingCloudResize = false;
+            Vulkan.waitIdle();
+            if (this.volumetricManager != null) {
+                this.volumetricManager.resizeClouds();
+            }
+        }
         if (this.pendingRtReinit || this.pendingRtPipelineReinit) {
             boolean fullRebuild = this.pendingRtReinit;
             this.pendingRtReinit = false;
@@ -750,11 +788,12 @@ public class HybridWorldRenderer {
                 && this.currForward.dot(this.prevForward) < 0.2f;
         boolean perspectiveChanged = this.prevCameraType != null && currCameraType != null
                 && this.prevCameraType != currCameraType;
-        boolean cameraCut = this.pendingLevelReset
+        boolean rainWorldReset = this.pendingLevelReset
                 || this.frameWasFirst
                 || !this.hasPrevFrame
                 || (this.worldFrameCounter <= 2)
-                || (this.cameraDelta.lengthSquared() > 64.0f)
+                || (this.cameraDelta.lengthSquared() > 64.0f);
+        boolean cameraCut = rainWorldReset
                 || largeRotation
                 || perspectiveChanged;
         this.pendingLevelReset = false;
@@ -800,6 +839,23 @@ public class HybridWorldRenderer {
 
         ClientLevel level = mc != null ? mc.level : null;
         this.frameContext.populateEnvironment(mc, level);
+        this.frameContext.invCurrUnjitteredVP.set(this.invCurrUnjitteredVP);
+        this.frameContext.dtSec = (float) dtSec;
+        this.frameContext.celestial = this.celestialState;
+        if (level != null && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD) {
+            this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
+            var biome = level.getBiome(this.eyeBlockPos).value();
+            float rawTemp = biome.getBaseTemperature();
+            this.frameContext.biomeTemperature = Float.isFinite(rawTemp) ? Math.clamp(rawTemp, 0.0f, 1.5f) : 0.65f;
+            this.frameContext.biomeHasRain = biome.hasPrecipitation();
+            this.frameContext.biomeHumidity = this.frameContext.biomeHasRain
+                    ? Math.clamp(0.45f + this.frameContext.rainLevel * 0.45f, 0.0f, 1.0f)
+                    : 0.12f;
+        } else {
+            this.frameContext.biomeTemperature = 0.65f;
+            this.frameContext.biomeHumidity = 0.0f;
+            this.frameContext.biomeHasRain = false;
+        }
         if (this.frameContext.isUnderwater && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD && level != null) {
             this.frameContext.waterSurfaceY = EnvironmentState.findWaterSurfaceY(
                     level, this.pendingCamX, this.pendingCamY, this.pendingCamZ, this.eyeBlockPos);
@@ -891,7 +947,32 @@ public class HybridWorldRenderer {
                 this.sharcRadianceCache.clearIfNeeded(cmd);
             }
 
-            // Prepare params & rare/one-time clears upfront (cloudNoiseInit + blockFog clear)
+            // Update cloud Beer Shadow Map ortho matrix BEFORE DirectLightManager.prepareParams
+            // so DirectLightParams receives the exact current-frame cloudShadowVP & bounds (0-frame lag).
+            boolean bsmActive = false;
+            if (this.shadowMap != null) {
+                this.volumetricManager.updateCloudShadowParams(
+                        this.pendingCamX, this.pendingCamY, this.pendingCamZ, this.shadowMap);
+                bsmActive = this.volumetricManager.isBsmActive();
+                this.directLightManager.setCloudShadowParams(
+                        this.volumetricManager.getCloudShadowVP(),
+                        this.volumetricManager.getBsmOriginX(),
+                        this.volumetricManager.getBsmOriginZ(),
+                        this.volumetricManager.getBsmHalfExtentM(),
+                        bsmActive
+                );
+                if (this.translucentPassManager != null) {
+                    this.translucentPassManager.setCloudShadowParams(
+                            this.volumetricManager.getCloudShadowVP(),
+                            this.volumetricManager.getBsmOriginX(),
+                            this.volumetricManager.getBsmOriginZ(),
+                            this.volumetricManager.getBsmHalfExtentM(),
+                            bsmActive
+                    );
+                }
+            }
+
+            // Prepare params & rare/one-time clears upfront (blockFog clear + static noise LUTs)
             boolean directReady = this.directLightManager.prepareParams(
                     currentFrame,
                     this.shadowMap,
@@ -914,9 +995,10 @@ public class HybridWorldRenderer {
                     this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                     timeSec
             );
-            this.volumetricManager.setRainRippleState(
-                    this.rainParticleManager != null && this.rainParticleManager.isRippleFieldActive(),
-                    this.frameContext.rainLevel);
+            boolean rainRippleActive = this.rainParticleManager != null
+                    && this.rainParticleManager.getRippleGridBuffer() != null
+                    && this.rainParticleManager.isRippleFieldActive();
+            this.volumetricManager.setRainRippleState(rainRippleActive, this.frameContext.rainLevel);
             boolean volReady = this.volumetricManager.prepareParams(
                     cmd,
                     currentFrame,
@@ -936,17 +1018,66 @@ public class HybridWorldRenderer {
                 this.rtSpecularManager.ensureDummyZeroCleared(cmd);
             }
 
+            boolean atmoCloudsEnabled = (this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD)
+                    && (mc == null || mc.options == null || mc.options.getCloudsType() != net.minecraft.client.CloudStatus.OFF);
+            boolean weatherActive = false;
+            if (this.weatherSimulationManager != null) {
+                this.weatherSimulationManager.updateLightning(
+                        level, this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                        (float) dtSec, this.frameContext.thunderLevel);
+                float effCloudCoverage = (HybridConfig.TEST_CLOUD_COVERAGE >= 0.0f)
+                        ? HybridConfig.TEST_CLOUD_COVERAGE
+                        : HybridBenchmarkHelper.getActiveSceneCloudCoverage();
+                float effCloudType = (HybridConfig.TEST_CLOUD_TYPE >= 0.0f)
+                        ? HybridConfig.TEST_CLOUD_TYPE
+                        : HybridBenchmarkHelper.getActiveSceneCloudType();
+                float effWindSpeed = (HybridConfig.TEST_WIND_SPEED >= 0.0f)
+                        ? HybridConfig.TEST_WIND_SPEED
+                        : HybridBenchmarkHelper.getActiveSceneWindSpeed();
+                weatherActive = this.weatherSimulationManager.prepareParams(
+                        cmd,
+                        currentFrame,
+                        this.frameContext,
+                        this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                        timeSec,
+                        (float) dtSec,
+                        cameraCut,
+                        effCloudCoverage,
+                        effCloudType,
+                        effWindSpeed
+                );
+            }
+            boolean atmoActive = this.atmosphereManager != null && this.atmosphereManager.prepareParams(
+                    cmd,
+                    currentFrame,
+                    this.frameContext,
+                    this.celestialState,
+                    this.invCurrUnjitteredVP,
+                    this.currUnjitteredVP,
+                    this.prevUnjitteredVP,
+                    this.pendingCamX, this.pendingCamY, this.pendingCamZ,
+                    timeSec,
+                    atmoCloudsEnabled,
+                    this.weatherSimulationManager,
+                    this.volumetricManager.getCloudShadowVP(),
+                    this.volumetricManager.getBsmOriginX(),
+                    this.volumetricManager.getBsmOriginZ(),
+                    this.volumetricManager.getBsmHalfExtentM(),
+                    bsmActive
+            );
+            VulkanImage skyCloudEnv = (this.atmosphereManager != null)
+                    ? this.atmosphereManager.getSkyCloudEnvLUT()
+                    : null;
+            VulkanImage beerShadowImg = bsmActive
+                    ? this.volumetricManager.getBeerShadowMap()
+                    : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
+
             if (directReady && giReady && volReady) {
                 pipelineReady = true;
                 BlockFogManager blockFog = this.volumetricManager.getBlockFog();
                 boolean bfActive = blockFog != null && blockFog.isVolumeActive();
                 boolean bfMarchActive = bfActive
                         || (blockFog != null && blockFog.isMarchReady() && this.volumetricManager.isUnderwaterOverworld());
-
-                // Overlapped compute Windows A & B bracketed as a single DIRECT_LIGHT timestamp
-                // (no nested IRC_UPDATE / BLOCK_FOG timestamps inside the overlapped window).
-                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
-                Renderer.pushDebugSection("Hybrid_OverlapAB");
 
                 boolean specReady = this.rtSpecularManager != null && this.rtSpecularManager.prepareParams(
                         cmd,
@@ -971,96 +1102,174 @@ public class HybridWorldRenderer {
                 }
 
                 try (MemoryStack stack = stackPush()) {
-                    // 2. Window A: 1 batched pre-barrier, NO barriers between dispatches
-                    this.windowAReadBatch[0] = this.directLightManager.getPrevDistHistoryActive();
-                    this.windowAReadBatch[1] = this.directLightManager.getResStatePrevActive();
-                    this.windowAReadBatch[2] = this.directLightManager.getResStatsPrevActive();
-                    this.windowAReadBatch[3] = this.volumetricManager.getInFroxelActive();
-                    this.windowAReadBatch[4] = this.volumetricManager.getInCloudActive();
-
-                    this.windowAWriteBatch[0] = this.directLightManager.getResStateTmp();
-                    this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
-                    this.windowAWriteBatch[2] = this.volumetricManager.getOutFroxelActive();
-                    this.windowAWriteBatch[3] = this.volumetricManager.getOutCloudActive();
-                    this.windowAWriteBatch[4] = specReady ? this.rtSpecularManager.getHizDepth() : null;
-
-                    this.windowARwBatch[0] = this.giManager.getIrcReadImage();
-                    this.windowARwBatch[1] = bfActive ? blockFog.getVolume() : null;
-                    this.windowARwBatch[2] = bfActive ? blockFog.getMeta() : null;
-
-                    VulkanImage.batchTransitionCompute(stack, cmd,
-                            this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, false);
-                    if (specReady) {
-                        this.rtSpecularManager.recordWindowAPreBarrier(stack, cmd);
+                    // 1a. Pre-Window A sub-batch 1a: sky-view LUT + 2D weather ROM + 3D macro-voxel DF.
+                    // 1b. Pre-Window A sub-batch 1b: amortized Beer Shadow Map + octahedral sky/cloud env LUT.
+                    //     skyCloudEnvLUT stays in GENERAL and piggybacks onto Window A's pre-barrier below.
+                    GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.ATMO_LUTS);
+                    try {
+                        if (atmoActive) {
+                            this.atmosphereManager.dispatchPreWindowASky(stack, cmd, currentFrame);
+                        }
+                        if (weatherActive) {
+                            this.weatherSimulationManager.dispatchPreWindowASim(stack, cmd, currentFrame);
+                        }
+                        if (bsmActive && weatherActive && atmoActive) {
+                            this.volumetricManager.dispatchCloudShadowBsm(
+                                    stack, cmd, currentFrame, this.weatherSimulationManager, this.atmosphereManager);
+                        }
+                        if (atmoActive) {
+                            this.atmosphereManager.dispatchPreWindowAEnv(
+                                    stack, cmd, currentFrame, this.weatherSimulationManager, beerShadowImg);
+                        }
+                    } finally {
+                        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.ATMO_LUTS);
                     }
 
-                    this.directLightManager.dispatchTemporal(
-                            cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
-                    this.giManager.dispatchIrcUpdate(
-                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
-                    this.volumetricManager.dispatchFroxelInject(
-                            cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager);
-                    if (bfActive) {
-                        this.volumetricManager.dispatchBlockFogVolumeUpdate(
-                                cmd, currentFrame, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
-                    }
-                    if (sharcReady) {
-                        this.sharcRadianceCache.dispatchUpdate(
-                                cmd, currentFrame, this.mrtGbuffer, this.shadowMap,
-                                this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
-                    }
-                    this.volumetricManager.dispatchCloudHalfres(cmd, currentFrame, this.mrtGbuffer);
-                    if (specReady) {
-                        this.rtSpecularManager.dispatchWindowAPrep(
-                                cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager);
-                    }
+                    // Overlapped compute Windows A & B bracketed as a single DIRECT_LIGHT timestamp
+                    // (no nested IRC_UPDATE / BLOCK_FOG timestamps inside the overlapped window).
+                    GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
+                    Renderer.pushDebugSection("Hybrid_OverlapAB");
+                    try {
+                        // 2. Window A: 1 batched pre-barrier, NO barriers between dispatches
+                        this.windowAReadBatch[0] = this.directLightManager.getPrevDistHistoryActive();
+                        this.windowAReadBatch[1] = this.directLightManager.getResStatePrevActive();
+                        this.windowAReadBatch[2] = this.directLightManager.getResStatsPrevActive();
+                        this.windowAReadBatch[3] = this.volumetricManager.getInFroxelActive();
+                        this.windowAReadBatch[4] = this.volumetricManager.getInCloudActive();
+                        this.windowAReadBatch[5] = this.atmosphereManager != null ? this.atmosphereManager.getTransmittanceLUT() : null;
+                        this.windowAReadBatch[6] = this.atmosphereManager != null ? this.atmosphereManager.getSkyViewLUT() : null;
+                        this.windowAReadBatch[7] = skyCloudEnv;
+                        this.windowAReadBatch[8] = beerShadowImg;
+                        this.windowAReadBatch[9] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrMacroVol() : null;
+                        this.windowAReadBatch[10] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getMacroSupermask() : null;
+                        this.windowAReadBatch[11] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrWeatherMap() : null;
+                        this.windowAReadBatch[12] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrWeatherDyn() : null;
+                        this.windowAReadBatch[13] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudShapeNoise3D() : null;
+                        this.windowAReadBatch[14] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudDetailNoise3D() : null;
+                        this.windowAReadBatch[15] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurlNoise2D() : null;
+                        this.windowAReadBatch[16] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCirrusNoise2D() : null;
 
-                    // 3. Window B: 1 batched barrier between A and B.
-                    // ircVolume stays in GENERAL so irc_update overlaps across BOTH Window A and B!
-                    // outCloud also stays in GENERAL until post-Window B barrier.
-                    this.windowBReadBatch[0] = this.directLightManager.getResStateTmp();
-                    this.windowBReadBatch[1] = this.directLightManager.getResStatsTmp();
-                    this.windowBReadBatch[2] = this.volumetricManager.getOutFroxelActive();
-                    this.windowBReadBatch[3] = bfActive ? blockFog.getVolume() : null;
+                        this.windowAWriteBatch[0] = this.directLightManager.getResStateTmp();
+                        this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
+                        this.windowAWriteBatch[2] = this.volumetricManager.getOutFroxelActive();
+                        this.windowAWriteBatch[3] = specReady ? this.rtSpecularManager.getHizDepth() : null;
+                        this.windowAWriteBatch[4] = atmoActive ? this.atmosphereManager.getAerialPerspectiveLUT() : null;
+                        this.windowAWriteBatch[5] = this.volumetricManager.getCloudRawCurr();
+                        this.windowAWriteBatch[6] = this.volumetricManager.getCloudAuxCurr();
 
-                    this.windowBWriteBatch[0] = this.directLightManager.getBlockIrradiance();
-                    this.windowBWriteBatch[1] = this.directLightManager.getSunIrradiance();
-                    this.windowBWriteBatch[2] = this.directLightManager.getResStateCurrActive();
-                    this.windowBWriteBatch[3] = this.directLightManager.getResStatsCurrActive();
-                    this.windowBWriteBatch[4] = this.directLightManager.getCurrDistHistoryActive();
-                    this.windowBWriteBatch[5] = this.volumetricManager.getFroxelAccum();
-                    this.windowBWriteBatch[6] = bfMarchActive ? blockFog.getHalfFog() : null;
+                        this.windowARwBatch[0] = this.giManager.getIrcReadImage();
+                        this.windowARwBatch[1] = bfActive ? blockFog.getVolume() : null;
+                        this.windowARwBatch[2] = bfActive ? blockFog.getMeta() : null;
 
-                    this.windowBRwBatch[0] = specReady ? this.rtSpecularManager.getHizDepth() : null;
+                        VulkanImage.batchTransitionCompute(stack, cmd,
+                                this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, true);
+                        if (specReady) {
+                            this.rtSpecularManager.recordWindowAPreBarrier(stack, cmd);
+                        }
 
-                    VulkanImage.batchTransitionCompute(stack, cmd,
-                            this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch, true);
-                    if (sharcReady) {
-                        this.sharcRadianceCache.recordUpdateToResolveBarrier(stack, cmd);
-                    }
+                        this.directLightManager.dispatchTemporal(
+                                cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
+                        this.giManager.dispatchIrcUpdate(
+                                cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager,
+                                this.rtAccelerationManager, skyCloudEnv, this.atmosphereManager, beerShadowImg);
+                        this.volumetricManager.dispatchFroxelInject(
+                                cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager, this.atmosphereManager);
+                        if (bfActive) {
+                            this.volumetricManager.dispatchBlockFogVolumeUpdate(
+                                    cmd, currentFrame, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
+                        }
+                        if (sharcReady) {
+                            this.sharcRadianceCache.dispatchUpdate(
+                                    cmd, currentFrame, this.mrtGbuffer, this.shadowMap,
+                                    this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager,
+                                    skyCloudEnv, this.atmosphereManager, beerShadowImg);
+                        }
+                        if (HybridConfig.PROFILE_ATMO_DETAIL) {
+                            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
+                            try {
+                                this.volumetricManager.dispatchCloudRaymarchWindowA(
+                                        cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                            } finally {
+                                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
+                            }
+                        } else {
+                            this.volumetricManager.dispatchCloudRaymarchWindowA(
+                                    cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                        }
+                        if (atmoActive) {
+                            this.atmosphereManager.dispatchAerialWindowA(cmd, currentFrame);
+                        }
+                        if (specReady) {
+                            this.rtSpecularManager.dispatchWindowAPrep(
+                                    cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager);
+                        }
 
-                    this.directLightManager.dispatchDirectLighting(
-                            cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager);
-                    this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
-                    if (bfMarchActive) {
-                        this.volumetricManager.dispatchBlockFogHalfMarch(cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager);
-                    }
-                    if (sharcReady) {
-                        this.sharcRadianceCache.dispatchResolve(cmd, currentFrame);
-                    }
-                    if (specReady) {
-                        this.rtSpecularManager.dispatchWindowBPrep(cmd, currentFrame);
+                        // 3. Window B: 1 batched barrier between A and B.
+                        // ircVolume stays in GENERAL so irc_update overlaps across BOTH Window A and B!
+                        // outCloud and aerialPerspectiveLUT also stay in GENERAL until post-Window B barrier.
+                        this.windowBReadBatch[0] = this.directLightManager.getResStateTmp();
+                        this.windowBReadBatch[1] = this.directLightManager.getResStatsTmp();
+                        this.windowBReadBatch[2] = this.volumetricManager.getOutFroxelActive();
+                        this.windowBReadBatch[3] = bfActive ? blockFog.getVolume() : null;
+                        this.windowBReadBatch[4] = this.volumetricManager.getCloudRawCurr();
+                        this.windowBReadBatch[5] = this.volumetricManager.getCloudAuxCurr();
+                        this.windowBReadBatch[6] = this.volumetricManager.getInCloudMetaActive();
+
+                        this.windowBWriteBatch[0] = this.directLightManager.getBlockIrradiance();
+                        this.windowBWriteBatch[1] = this.directLightManager.getSunIrradiance();
+                        this.windowBWriteBatch[2] = this.directLightManager.getResStateCurrActive();
+                        this.windowBWriteBatch[3] = this.directLightManager.getResStatsCurrActive();
+                        this.windowBWriteBatch[4] = this.directLightManager.getCurrDistHistoryActive();
+                        this.windowBWriteBatch[5] = this.volumetricManager.getFroxelAccum();
+                        this.windowBWriteBatch[6] = bfMarchActive ? blockFog.getHalfFog() : null;
+                        this.windowBWriteBatch[7] = this.volumetricManager.getOutCloudActive();
+                        this.windowBWriteBatch[8] = this.volumetricManager.getOutCloudMetaActive();
+
+                        this.windowBRwBatch[0] = specReady ? this.rtSpecularManager.getHizDepth() : null;
+
+                        VulkanImage.batchTransitionCompute(stack, cmd,
+                                this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch, true);
+                        if (sharcReady) {
+                            this.sharcRadianceCache.recordUpdateToResolveBarrier(stack, cmd);
+                        }
+
+                        this.directLightManager.dispatchDirectLighting(
+                                cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
+                                this.rtAccelerationManager, beerShadowImg);
+                        this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
+                        if (bfMarchActive) {
+                            this.volumetricManager.dispatchBlockFogHalfMarch(
+                                    cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager, this.atmosphereManager);
+                        }
+                        if (HybridConfig.PROFILE_ATMO_DETAIL) {
+                            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
+                            try {
+                                this.volumetricManager.dispatchCloudResolveWindowB(
+                                        cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                            } finally {
+                                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
+                            }
+                        } else {
+                            this.volumetricManager.dispatchCloudResolveWindowB(
+                                    cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                        }
+                        if (sharcReady) {
+                            this.sharcRadianceCache.dispatchResolve(cmd, currentFrame);
+                        }
+                        if (specReady) {
+                            this.rtSpecularManager.dispatchWindowBPrep(cmd, currentFrame);
+                        }
+                    } finally {
+                        Renderer.popDebugSection();
+                        GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
                     }
                 }
-
-                Renderer.popDebugSection();
-                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
 
                 // Flip DirectLight history pointers before SVGF reads getCurrDistHistory()/getPrevDistHistory()
                 this.directLightManager.commitFrame(this.lightGridManager);
 
-                // 4. Post-Window B barrier (1 batched barrier, readInFragment = true for ircVolume & froxelAccum
-                //    because TranslucentPassManager samples both in the fragment shader).
+                // 4. Post-Window B barrier (1 batched barrier, readInFragment = true for ircVolume, froxelAccum
+                //    & aerialPerspectiveLUT because TranslucentPassManager samples them in the fragment shader).
                 try (MemoryStack stack = stackPush()) {
                     this.postWindowBReadBatch[0] = this.directLightManager.getBlockIrradiance();
                     this.postWindowBReadBatch[1] = this.directLightManager.getSunIrradiance();
@@ -1072,6 +1281,8 @@ public class HybridWorldRenderer {
                     this.postWindowBReadBatch[7] = this.volumetricManager.getOutCloudActive();
                     this.postWindowBReadBatch[8] = (blockFog != null) ? blockFog.getHalfFog() : null;
                     this.postWindowBReadBatch[9] = specReady ? this.rtSpecularManager.getHizDepth() : null;
+                    this.postWindowBReadBatch[10] = atmoActive ? this.atmosphereManager.getAerialPerspectiveLUT() : null;
+                    this.postWindowBReadBatch[11] = this.volumetricManager.getOutCloudMetaActive();
 
                     this.postWindowBWriteBatch[0] = this.giManager.getGiDiffuseHalf();
 
@@ -1082,7 +1293,7 @@ public class HybridWorldRenderer {
                     }
                 }
 
-                // Diffuse GI + prefilter reads sunIrradiance, blockIrradiance, and ircVolume
+                // Diffuse GI + prefilter reads sunIrradiance, blockIrradiance, ircVolume, and skyCloudEnvLUT
                 this.giManager.dispatchDiffuseAndPrefilter(
                         cmd,
                         currentFrame,
@@ -1093,7 +1304,10 @@ public class HybridWorldRenderer {
                         this.rtAccelerationManager,
                         this.sharcRadianceCache,
                         this.directLightManager.getSunIrradiance(),
-                        this.directLightManager.getBlockIrradiance()
+                        this.directLightManager.getBlockIrradiance(),
+                        skyCloudEnv,
+                        this.atmosphereManager,
+                        beerShadowImg
                 );
 
                 if (this.svgfDenoiserManager != null) {
@@ -1122,7 +1336,10 @@ public class HybridWorldRenderer {
                             this.lightGridManager,
                             this.giManager,
                             this.rtAccelerationManager,
-                            this.sharcRadianceCache
+                            this.sharcRadianceCache,
+                            skyCloudEnv,
+                            this.atmosphereManager,
+                            beerShadowImg
                     );
                 }
 
@@ -1136,7 +1353,9 @@ public class HybridWorldRenderer {
                             this.voxelWorldManager,
                             this.upscalerManager != null ? this.upscalerManager.getDepthR32f() : null,
                             this.rtSpecularManager != null ? this.rtSpecularManager.getDenoisedSpecular() : null,
-                            this.rainParticleManager != null ? this.rainParticleManager.getRippleGridBuffer() : null
+                            this.rainParticleManager != null ? this.rainParticleManager.getRippleGridBuffer() : null,
+                            this.atmosphereManager,
+                            this.weatherSimulationManager
                     );
                 }
             }
@@ -1152,6 +1371,15 @@ public class HybridWorldRenderer {
         }
 
         if (pipelineReady && this.translucentPassManager != null && this.volumetricManager != null) {
+            boolean rainRippleActive = this.rainParticleManager != null
+                    && this.rainParticleManager.getRippleGridBuffer() != null
+                    && this.rainParticleManager.isRippleFieldActive();
+            VulkanImage cloudNoiseImg = this.weatherSimulationManager != null
+                    ? this.weatherSimulationManager.getCloudShapeNoise3D()
+                    : null;
+            VulkanImage translucentBsm = this.volumetricManager.isBsmActive()
+                    ? this.volumetricManager.getBeerShadowMap()
+                    : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
             this.translucentPassManager.render(
                     cmd,
                     currentFrame,
@@ -1164,7 +1392,7 @@ public class HybridWorldRenderer {
                     this.volumetricManager.getBlockFogAnchorY(),
                     this.volumetricManager.getBlockFogAnchorZ(),
                     this.volumetricManager.isBlockFogVolumeActive(),
-                    this.volumetricManager.getCloudNoise3D(),
+                    cloudNoiseImg,
                     this.voxelWorldManager,
                     this.shadowMap,
                     this.giManager,
@@ -1176,8 +1404,10 @@ public class HybridWorldRenderer {
                     timeSec,
                     this.smoothEyeSkyLight,
                     this.rainParticleManager != null ? this.rainParticleManager.getRippleGridBuffer() : null,
-                    this.rainParticleManager != null && this.rainParticleManager.isRippleFieldActive(),
-                    this.frameContext.rainLevel
+                    rainRippleActive,
+                    this.frameContext.rainLevel,
+                    this.atmosphereManager,
+                    translucentBsm
             );
         }
 
@@ -1243,6 +1473,16 @@ public class HybridWorldRenderer {
             this.frameContext.gridOriginCellZ = this.lightGridManager.getGridOriginCellZ();
             this.frameContext.activeLightCount = this.lightGridManager.getActiveLightCount();
 
+            if (this.weatherSimulationManager != null && this.weatherSimulationManager.isActiveThisFrame()) {
+                this.rainParticleManager.setExternalWeatherWind(
+                        this.weatherSimulationManager.getLocalWindX(),
+                        this.weatherSimulationManager.getLocalWindZ(),
+                        this.weatherSimulationManager.getLocalStormStrength(),
+                        true
+                );
+            } else {
+                this.rainParticleManager.setExternalWeatherWind(0.0f, 0.0f, 0.0f, false);
+            }
             this.rainParticleManager.renderRain(
                     cmd,
                     currentFrame,
@@ -1252,15 +1492,21 @@ public class HybridWorldRenderer {
                     this.upscalerManager.getUpscaledHdr(),
                     this.volumetricManager.getHdrColor(),
                     this.volumetricManager.getFroxelAccum(),
+                    this.volumetricManager.getBlockFogVolume(),
+                    this.volumetricManager.getBlockFogAnchorX(),
+                    this.volumetricManager.getBlockFogAnchorY(),
+                    this.volumetricManager.getBlockFogAnchorZ(),
+                    this.volumetricManager.isBlockFogVolumeActive(),
                     this.voxelWorldManager,
                     this.shadowMap,
                     this.giManager,
                     this.lightGridManager,
                     this.rtAccelerationManager,
+                    this.atmosphereManager != null ? this.atmosphereManager.getSkyCloudEnvLUT() : null,
                     this.currModelView,
                     this.currJitteredProj,
                     (float) dtSec,
-                    cameraCut
+                    rainWorldReset
             );
         }
 
@@ -1426,6 +1672,14 @@ public class HybridWorldRenderer {
         if (this.volumetricManager != null) {
             this.volumetricManager.cleanUp();
             this.volumetricManager = null;
+        }
+        if (this.atmosphereManager != null) {
+            this.atmosphereManager.cleanUp();
+            this.atmosphereManager = null;
+        }
+        if (this.weatherSimulationManager != null) {
+            this.weatherSimulationManager.cleanUp();
+            this.weatherSimulationManager = null;
         }
         if (this.svgfDenoiserManager != null) {
             this.svgfDenoiserManager.cleanUp();

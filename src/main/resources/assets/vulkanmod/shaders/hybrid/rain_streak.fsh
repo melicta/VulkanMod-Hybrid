@@ -9,6 +9,7 @@ layout (binding = 11) uniform accelerationStructureEXT tlas;
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/atmosphere.glsl"
+#include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/rain_common.glsl"
 
 const float HDR_CLAMP_MAX = 24.0;
@@ -29,6 +30,8 @@ layout (binding = 6) uniform sampler3D FroxelAccum;
 layout (binding = 9) uniform sampler2D ShadowMapFar;
 layout (binding = 10) uniform usampler3D VoxelOccupancy;
 layout (binding = 12) uniform sampler2D HdrSceneBg;
+layout (binding = 13) uniform sampler3D BlockFogVolume;
+layout (binding = 14) uniform sampler2D skyCloudEnvLUT;
 
 layout (binding = 7, std430) readonly buffer EmissiveLightsBuf {
     EmissiveLight lights[];
@@ -62,16 +65,28 @@ vec3 sampleIrcAir(vec3 posCamRel) {
     return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
 }
 
-// Fast 3-tap voxel visibility check preventing indoor torches/lanterns from lighting outdoor rain through walls.
-float evalVoxelLightVis(vec3 startCamRel, vec3 endCamRel) {
+// Fast voxel visibility check preventing indoor torches/lanterns from lighting outdoor rain through walls.
+// Uses lifted emitter target and exact sub-AABB / octant checks to prevent pit-lip & partial-block self-occlusion.
+float evalVoxelLightVis(vec3 startCamRel, vec3 endCamRel, bool fastOneTap) {
+    vec3 visEnd = endCamRel;
+    if (startCamRel.y > endCamRel.y + 0.15) {
+        visEnd.y += min(0.46, (startCamRel.y - endCamRel.y) * 0.40);
+    }
+    ivec3 startVoxel = ivec3(floor(startCamRel + params.voxelCamOffset.xyz));
+    ivec3 targetVoxel = ivec3(floor(endCamRel + params.voxelCamOffset.xyz));
     float vis = 1.0;
-    for (int i = 1; i <= 3; ++i) {
-        float t = float(i) * 0.25;
-        vec3 sp = mix(startCamRel, endCamRel, t) + params.voxelCamOffset.xyz;
-        if (any(lessThan(sp, vec3(0.0))) || any(greaterThanEqual(sp, vec3(128.0)))) {
+    int tapCount = fastOneTap ? 1 : 3;
+    for (int i = 0; i < tapCount; ++i) {
+        float t = fastOneTap ? 0.50 : ((i == 0) ? 0.22 : ((i == 1) ? 0.48 : 0.72));
+        vec3 sampleWinPos = mix(startCamRel, visEnd, t) + params.voxelCamOffset.xyz;
+        if (any(lessThan(sampleWinPos, vec3(0.0))) || any(greaterThanEqual(sampleWinPos, vec3(128.0)))) {
             continue;
         }
-        ivec3 tc = (ivec3(floor(sp)) + params.voxelOriginMod.xyz) & 127;
+        ivec3 sv = ivec3(floor(sampleWinPos));
+        if (all(equal(sv, startVoxel)) || all(equal(sv, targetVoxel))) {
+            continue;
+        }
+        ivec3 tc = (sv + params.voxelOriginMod.xyz) & 127;
         uint occ = texelFetch(VoxelOccupancy, tc, 0).r;
         if (occ == 0u) {
             continue;
@@ -80,8 +95,29 @@ float evalVoxelLightVis(vec3 startCamRel, vec3 endCamRel) {
         if (vtype == 2u) {
             vis *= 0.50;
             if (vis < 0.08) return 0.0;
-        } else if (vtype == 1u || vtype == 5u || vtype == 8u) {
+        } else if (vtype == 1u) {
             return 0.0;
+        } else if (vtype == 5u) {
+            vec3 aabbMin = vec3(
+                float(occ & 0xFu),
+                float((occ >> 4u) & 0xFu),
+                float((occ >> 8u) & 0xFu)
+            ) * (1.0 / 16.0);
+            vec3 aabbMax = vec3(
+                float(((occ >> 12u) & 0xFu) + 1u),
+                float(((occ >> 16u) & 0xFu) + 1u),
+                float(((occ >> 20u) & 0xFu) + 1u)
+            ) * (1.0 / 16.0);
+            vec3 localP = fract(sampleWinPos);
+            if (all(greaterThanEqual(localP, aabbMin)) && all(lessThanEqual(localP, aabbMax))) {
+                return 0.0;
+            }
+        } else if (vtype == 8u) {
+            vec3 localP = fract(sampleWinPos);
+            ivec3 oct = ivec3(greaterThanEqual(localP, vec3(0.5)));
+            if (((occ >> uint(oct.x | (oct.y << 1) | (oct.z << 2))) & 1u) != 0u) {
+                return 0.0;
+            }
         }
     }
     return vis;
@@ -139,15 +175,26 @@ float evalRainSunVis(vec3 posCamRel, vec3 sunDir) {
     return evalRainFarShadow(posCamRel, sunDir);
 }
 
-// Soft knee-compressed LightGrid illumination with fixed forward Mie sign and voxel wall occlusion.
-vec3 evalRainLightGrid(vec3 posCamRel, vec3 viewDir, int maxChecks) {
+// 3-lobe LightGrid illumination with body/glint split, dominant light direction, and hue-preserving knee.
+void evalRainLightGrid(
+    vec3 posCamRel,
+    vec3 viewDir,
+    int maxChecks,
+    bool isFar,
+    out vec3 outLocalBody,
+    out vec3 outLocalGlint,
+    out vec3 outDomLightDir
+) {
+    outLocalBody = vec3(0.0);
+    outLocalGlint = vec3(0.0);
+    outDomLightDir = vec3(0.0);
     int totalLights = params.lightGridOriginCell.w;
     if (totalLights <= 0 || maxChecks <= 0) {
-        return vec3(0.0);
+        return;
     }
     ivec3 relCell = ivec3(floor((posCamRel + params.lightGridCamOffset.xyz) * 0.5));
     if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
-        return vec3(0.0);
+        return;
     }
     ivec3 originCell = params.lightGridOriginCell.xyz;
     uint cellFlat = (uint((originCell.y + relCell.y) & 31) * 64u + uint((originCell.z + relCell.z) & 63)) * 64u
@@ -155,10 +202,12 @@ vec3 evalRainLightGrid(vec3 posCamRel, vec3 viewDir, int maxChecks) {
     uint cellBase = cellFlat * 16u;
     uint count = min(cells[cellBase], 15u);
     if (count == 0u) {
-        return vec3(0.0);
+        return;
     }
     uint checks = min(count, uint(maxChecks));
-    vec3 accum = vec3(0.0);
+    vec3 bodyRaw = vec3(0.0);
+    vec3 glintRaw = vec3(0.0);
+    vec3 domLightDir = vec3(0.0);
     for (uint i = 0u; i < checks; ++i) {
         uint lightIdx = cells[cellBase + 1u + ((count <= checks) ? i : ((i * 3u) % count))];
         if (int(lightIdx) >= totalLights) continue;
@@ -173,17 +222,31 @@ vec3 evalRainLightGrid(vec3 posCamRel, vec3 viewDir, int maxChecks) {
         float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float win = clamp(1.0 - r4, 0.0, 1.0);
-        float vis = (dist > 1.25) ? evalVoxelLightVis(posCamRel, lPosCamRel) : 1.0;
+        float vis = (dist > 1.25) ? evalVoxelLightVis(posCamRel, lPosCamRel, isFar) : 1.0;
         if (vis <= 0.02) continue;
-        // Correct forward Mie sign: viewDir = camera -> drop, L = drop -> light.
-        float normMie = min(12.56637 * phaseHG(dot(viewDir, L), 0.45), 3.5);
-        float scatter = 0.35 + 0.55 * normMie;
+
+        // Full 3-lobe spherical water-drop phase per light (viewDir = camera -> drop, L = drop -> light).
+        float cosVL = dot(viewDir, L);
+        float p1Fwd = min(12.56637 * phaseHG(cosVL, 0.58), 4.0);
+        float dxD = (cosVL + 0.743) / 0.40;
+        float p2Descartes = exp(-(dxD * dxD)) * 1.25;
+        float negCos = max(-cosVL, 0.0);
+        float p0Fresnel = 0.35 + 0.40 * (negCos * negCos);
+
         float dirW = rainEvalDirEmitterWeight(l.posAndRadius.xyz, -L);
-        accum += l.colorAndPower.rgb * (l.colorAndPower.w * vis * scatter * win * win * dirW / (dist2 + 2.2));
+        float atten = l.colorAndPower.w * vis * win * win * dirW / (dist2 + 0.85);
+        vec3 col = l.colorAndPower.rgb;
+        bodyRaw += col * (atten * (0.55 + 0.30 * p1Fwd + 0.25 * p2Descartes));
+        glintRaw += col * (atten * (0.45 + 0.65 * p1Fwd + 0.90 * p2Descartes + 0.65 * p0Fresnel));
+        float lw = atten * dot(col, vec3(0.2126, 0.7152, 0.0722));
+        domLightDir += L * lw;
     }
-    vec3 raw = accum * ((count > checks) ? (float(count) / float(checks)) : 1.0) * 0.14;
-    // Soft Reinhard knee prevents harsh blowout right next to torches/lanterns.
-    return raw / (vec3(1.0) + raw * 0.45);
+    float normCount = (count > checks) ? (float(count) / float(checks)) : 1.0;
+    bodyRaw *= normCount;
+    glintRaw *= normCount;
+    outLocalBody = rainSoftKnee(bodyRaw * 0.22, 0.28);
+    outLocalGlint = rainSoftKnee(glintRaw * 0.28, 0.16);
+    outDomLightDir = domLightDir;
 }
 
 void main() {
@@ -212,10 +275,6 @@ void main() {
     float vy = vUv.y;
 
     float bodyCore = exp(-3.2 * ux * ux);
-    float specOffset = vUv.x - vSunSide * 0.28;
-    float specFilament = exp(-specOffset * specOffset * (isFar ? 7.5 : 16.0));
-    float refractOffset = vUv.x + vSunSide * 0.30;
-    float refractShadow = exp(-refractOffset * refractOffset * 9.0) * 0.42;
 
     float tailFade = smoothstep(0.0, isFar ? 0.24 : 0.18, vy);
     float headFade = 1.0 - smoothstep(isFar ? 0.74 : 0.89, 1.0, vy);
@@ -255,12 +314,22 @@ void main() {
     float rayLen = max(length(rayToFrag), 1e-4);
     vec3 viewDir = rayToFrag / rayLen; // camera -> droplet
 
+    // When underwater, airborne rain is only visible inside Snell's window looking up toward sky.
+    bool camUnderwater = rainIsCameraUnderwater(params.flagsAndFrame);
+    float snellVis = 1.0;
+    if (camUnderwater) {
+        snellVis = smoothstep(0.60, 0.78, viewDir.y);
+        if (snellVis <= 0.005) {
+            discard;
+        }
+    }
+
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
     vec3 sunCol = params.sunColorAndIntensity.rgb * params.sunColorAndIntensity.w;
     float rawElev = params.sunDirAndElev.w;
     float dayFactor = clamp((rawElev + 0.08) * 3.0, 0.0, 1.0);
 
-    vec3 skyDayAmb = evalOverworldSkyColor(vec3(0.0, 0.55, 0.0), sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
+    vec3 skyDayAmb = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(vec3(0.0, 0.55, 0.0)), 0.0).rgb;
     float skyDayLum = dot(skyDayAmb, vec3(0.2126, 0.7152, 0.0722));
     skyDayAmb = mix(skyDayAmb, vec3(skyDayLum * 0.80, skyDayLum * 0.86, skyDayLum * 0.96), mix(0.35, 0.70, storm));
     skyDayAmb *= mix(0.82, 0.55, storm);
@@ -286,8 +355,30 @@ void main() {
     float motionGlint = mix(0.92, 1.22, clamp(vSpeed / 12.0, 0.0, 1.0));
 
     vec3 ircCol = sampleIrcAir(vPosCamRel);
-    int lightChecks = isFar ? 0 : (isMid ? 2 : 4);
-    vec3 localLight = evalRainLightGrid(vPosCamRel, viewDir, lightChecks);
+    int lightChecks = isFar ? 2 : (isMid ? 4 : 6);
+    vec3 localBody;
+    vec3 localGlint;
+    vec3 domLightDir;
+    evalRainLightGrid(vPosCamRel, viewDir, lightChecks, isFar, localBody, localGlint, domLightDir);
+    if (params.blockFogAnchorAndCalib.w > 0.0) {
+        vec3 bfRaw = rainSampleBlockFogField(BlockFogVolume, params.blockFogAnchorAndCalib.xyz, vPosCamRel);
+        vec3 bfAtDrop = rainSoftKnee(bfRaw, 0.35);
+        localBody = max(localBody, bfAtDrop * 0.46);
+        localGlint = max(localGlint, bfAtDrop * 0.42);
+    }
+
+    // Orient specular filament and refractive shadow toward dominant local light when it outweighs sun/moon.
+    float localLum = dot(localGlint + localBody, vec3(0.2126, 0.7152, 0.0722));
+    float sunLum = dot(sunCol, vec3(0.2126, 0.7152, 0.0722)) * sunVis;
+    float effectiveSide = vSunSide;
+    if (dot(domLightDir, domLightDir) > 1e-6 && localLum > sunLum * 0.35) {
+        float localSide = clamp(dot(normalize(domLightDir), normalize(params.camRightAndNear.xyz)), -1.0, 1.0);
+        effectiveSide = mix(vSunSide, localSide, clamp(localLum / (localLum + sunLum * 0.6 + 0.15), 0.0, 0.85));
+    }
+    float specOffset = vUv.x - effectiveSide * 0.28;
+    float specFilament = exp(-specOffset * specOffset * (isFar ? 7.5 : 16.0));
+    float refractOffset = vUv.x + effectiveSide * 0.30;
+    float refractShadow = exp(-refractOffset * refractOffset * 9.0) * 0.42;
 
     vec3 waterTint = mix(vec3(0.76, 0.86, 0.98), vec3(0.90, 0.95, 1.0), vSeed);
 
@@ -300,29 +391,36 @@ void main() {
         refrBg = min(sanitizeRgb(texture(HdrSceneBg, refrUv).rgb, 8.0), vec3(4.5));
     }
 
-    // Restrained dark-glass refractive body (troughs darken glassily against bright sky/clouds or sunlit terrain).
-    float skyAmbWeight = mix(0.34, 0.24, dayFactor);
-    vec3 mildBodySun = sunCol * (sunVis * (0.06 + 0.07 * p1Fwd) * perpSpec);
-    vec3 baseBody = (skyAmb * skyAmbWeight + ircCol * 0.38 + mildBodySun) * waterTint;
-    baseBody *= (1.0 - refractShadow * mix(0.42, 0.25, sunVis));
-    vec3 L_body = mix(baseBody, refrBg * 0.72, refrW * 0.65);
+    float overcastDirect = 1.0 - rainStrength * mix(0.28, 0.62, storm) * mix(1.0, 0.40, dayFactor);
+    float skyGlintSuppress = 1.0 / (1.0 + localLum * 2.5);
 
-    // Bright caustic glint layer: sun/moon 3-lobe caustic + sky Fresnel caustic + local emissive lights.
-    vec3 causticSun = sunCol * (sunVis * (p0Fresnel * 1.15 + p2Descartes * 1.55 + vec3(p1Fwd * 0.62)) * perpSpec * motionGlint);
-    vec3 causticSky = skyAmb * (0.90 + 1.35 * glintNode);
-    vec3 localLightGlint = localLight * (1.25 + 1.10 * glintNode);
-    vec3 glintRad = (causticSun + causticSky + localLightGlint) * waterTint;
-    // Soft 0.08 HDR knee (asymptotic cap 12.5 matching AgX's 16.3 shoulder).
-    glintRad = glintRad / (vec3(1.0) + glintRad * 0.08);
+    // Restrained dark-glass refractive body (cool-tinted sky/sun; untinted localBody added after refraction mix).
+    float skyAmbWeight = mix(0.34, 0.24, dayFactor);
+    vec3 mildBodySun = sunCol * (sunVis * overcastDirect * (0.06 + 0.07 * p1Fwd) * perpSpec);
+    vec3 baseSkyBody = (skyAmb * (skyAmbWeight * mix(0.42, 1.0, skyGlintSuppress)) + ircCol * 0.38 + mildBodySun) * waterTint;
+    baseSkyBody *= (1.0 - refractShadow * mix(0.42, 0.25, sunVis));
+    vec3 L_body = mix(baseSkyBody, refrBg * 0.72, refrW * 0.55) + localBody * 0.88;
+
+    // Bright caustic glint layer: cool-tinted sun/moon 3-lobe caustic + sky Fresnel caustic + untinted local emissive lights.
+    vec3 causticSun = sunCol * (sunVis * overcastDirect * (p0Fresnel * 1.15 + p2Descartes * 1.55 + vec3(p1Fwd * 0.62)) * perpSpec * motionGlint);
+    vec3 causticSky = skyAmb * ((0.90 + 1.35 * glintNode) * skyGlintSuppress);
+    vec3 localLightGlint = localGlint * (1.25 + 1.10 * glintNode);
+    vec3 glintRad = (causticSun + causticSky) * waterTint + localLightGlint;
+    // Hue-preserving 0.08 HDR knee (matching AgX shoulder).
+    glintRad = rainSoftKnee(glintRad, 0.08);
 
     // 5. Recalibrated opacity: median D=0.80mm hits LOD0 0.15-0.24, LOD1 0.10-0.16, LOD2 0.06-0.11.
     float diamOpacity = mix(0.58, 0.96, diamNorm);
     float lodOpacity = isFar ? 0.36 : (isMid ? 0.54 : 0.78);
     float weatherOpacity = mix(0.75, 1.05, rainStrength) * mix(0.95, 1.18, storm);
     float skyBoost = isSkyBg ? 1.15 : 1.0;
-    float dayAlphaScale = mix(0.65, 1.0, dayFactor);
+    float litLift = localLum / (localLum + 0.45);
+    float dayAlphaScale = mix(mix(0.65, 1.0, litLift), 1.0, dayFactor);
     float alphaBody = shapeCore * vCoverage * distFade * depthVis
             * diamOpacity * lodOpacity * weatherOpacity * skyBoost * dayAlphaScale * 0.92;
+    if (camUnderwater) {
+        alphaBody *= snellVis * 0.75;
+    }
     alphaBody = clamp(alphaBody, 0.0, isFar ? 0.22 : (isMid ? 0.32 : 0.44));
     if (alphaBody <= 0.001) {
         discard;
@@ -331,13 +429,33 @@ void main() {
     // Specular filament concentrates glint asymmetrically on the sun-facing edge.
     float specMask = clamp(0.32 + 0.95 * specFilament, 0.0, 1.25);
     vec3 L_glint = glintRad * (alphaBody * (0.14 + 0.72 * glintNode + 0.45 * leadBead) * specMask);
+    if (camUnderwater) {
+        vec3 uwTint = vec3(0.45, 0.78, 0.95) * (0.55 * snellVis);
+        L_body *= uwTint;
+        L_glint *= uwTint;
+    }
 
-    // 6. Volumetric fog attenuation (FroxelAccum).
+    // 6. Volumetric fog attenuation (FroxelAccum) + front BlockFog haze.
     float fogW = clamp(sqrt(clamp((vViewDist - 0.5) / 319.5, 0.0, 1.0)), 0.01, 0.99);
     vec4 froxel = texture(FroxelAccum, vec3(screenUv, fogW));
     float fogTrans = clamp(froxel.a, 0.20, 1.0);
     vec3 fogRgb = sanitizeRgb(froxel.rgb, HDR_CLAMP_MAX);
-    L_body = L_body * fogTrans + fogRgb;
+    vec3 frontBf = vec3(0.0);
+    if (params.blockFogAnchorAndCalib.w > 0.0 && !camUnderwater) {
+        int bfTaps = (vViewDist > 12.0) ? 3 : 2;
+        frontBf = rainMarchFrontBlockFog(
+            BlockFogVolume,
+            params.blockFogAnchorAndCalib.xyz,
+            params.blockFogAnchorAndCalib.w,
+            params.eyeCamRelAndFov.xyz,
+            viewDir,
+            vViewDist,
+            params.camWorldPosAndTime.y,
+            false,
+            bfTaps
+        );
+    }
+    L_body = L_body * fogTrans + fogRgb + frontBf;
     L_glint = L_glint * fogTrans;
 
     outColor = vec4(sanitizeRgb(L_body * alphaBody + L_glint, HDR_CLAMP_MAX), clamp(alphaBody, 0.0, 0.55));

@@ -4,6 +4,7 @@
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/atmosphere.glsl"
+#include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/rain_common.glsl"
 #include "hybrid/rain_ripples.glsl"
@@ -51,6 +52,7 @@ layout (binding = 5, std430) buffer IndirectArgsBuf {
     DrawCmd rainCmd;
     DrawCmd splashDropCmd;
     DrawCmd splashJetCmd;
+    DrawCmd splashSubCmd;
     uvec4 counters; // .x = splashRingCursor
 } indirectArgs;
 
@@ -82,6 +84,13 @@ layout (binding = 14, std430) readonly buffer EmissiveLightsBuf {
 layout (binding = 15, std430) readonly buffer LightGridBuf {
     uint cells[];
 } lightGrid;
+
+layout (binding = 16, std430) writeonly buffer VisibleSplashSubIndicesBuf {
+    uint visibleSplashSubIndices[];
+};
+
+layout (binding = 17) uniform sampler3D BlockFogVolume;
+layout (binding = 18) uniform sampler2D skyCloudEnvLUT;
 
 // Sample precipitation heightmap at camera-relative XZ.
 // Packed int: low 16 bits = signed surfaceTopY, high 16 bits = flags (bit 0 = allowsRain, bit 1 = isWater).
@@ -165,14 +174,141 @@ bool inspectVoxelColumnTop(
     return (vtype >= 1u && vtype <= 7u);
 }
 
-bool sampleVoxelRainBlock(
-    vec3 posCamRel,
+bool isWaterAtWinPos(vec3 winPos) {
+    if (any(lessThan(winPos, vec3(1.0))) || any(greaterThanEqual(winPos, vec3(127.0)))) {
+        return false;
+    }
+    ivec3 tc = (ivec3(floor(winPos)) + params.voxelOriginMod.xyz) & 127;
+    return isVoxelWaterOcc(texelFetch(uVoxelOccupancy, tc, 0).r);
+}
+
+float measureWaterClearDepth(vec3 hitPosCamRel) {
+    vec3 baseWin = hitPosCamRel + params.voxelCamOffset.xyz;
+    if (!isWaterAtWinPos(baseWin + vec3(0.0, -0.14, 0.0))) {
+        return 0.0;
+    }
+    float depth = 0.885;
+    if (isWaterAtWinPos(baseWin + vec3(0.0, -1.14, 0.0))) {
+        depth += 1.0;
+        if (isWaterAtWinPos(baseWin + vec3(0.0, -2.14, 0.0))) {
+            depth += 1.0;
+        }
+    }
+    return depth;
+}
+
+uint faceIdFromNormal(vec3 n) {
+    if (n.x > 0.5) return 1u;
+    if (n.x < -0.5) return 2u;
+    if (n.z > 0.5) return 3u;
+    if (n.z < -0.5) return 4u;
+    return 0u;
+}
+
+bool intersectUnitBox(vec3 p, vec3 invDir, vec3 bmin, vec3 bmax, vec3 fallbackN, out float hitT, out vec3 hitN) {
+    vec3 t0 = (bmin - p) * invDir;
+    vec3 t1 = (bmax - p) * invDir;
+    vec3 tSmall = min(t0, t1);
+    vec3 tBig = max(t0, t1);
+    float tEnter = max(tSmall.x, max(tSmall.y, tSmall.z));
+    float tExit = min(tBig.x, min(tBig.y, tBig.z));
+    if (tExit < max(tEnter, 0.0)) {
+        return false;
+    }
+    hitT = max(tEnter, 0.0);
+    if (tEnter <= 0.0) {
+        hitN = fallbackN;
+    } else if (tSmall.x >= tSmall.y && tSmall.x >= tSmall.z) {
+        hitN = vec3(invDir.x >= 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+    } else if (tSmall.y >= tSmall.z) {
+        hitN = vec3(0.0, invDir.y >= 0.0 ? -1.0 : 1.0, 0.0);
+    } else {
+        hitN = vec3(0.0, 0.0, invDir.z >= 0.0 ? -1.0 : 1.0);
+    }
+    return true;
+}
+
+bool testVoxelSegmentHit(
+    vec3 prevWin,
+    vec3 rayDir,
+    vec3 invDir,
+    float segLen,
+    vec3 fallbackN,
+    vec3 sampleWinPos,
     out bool hitIsWater,
     out uint hitVtype,
     out float outTopY,
-    out ivec3 outVoxelTc
+    out ivec3 outVCoord,
+    out ivec3 outVoxelTc,
+    out float outHitT,
+    out vec3 outHitN
 ) {
-    return inspectVoxelColumnTop(posCamRel + params.voxelCamOffset.xyz, true, hitIsWater, hitVtype, outTopY, outVoxelTc);
+    hitIsWater = false;
+    hitVtype = 0u;
+    outTopY = 1.0;
+    outVCoord = ivec3(0);
+    outVoxelTc = ivec3(0);
+    outHitT = 0.0;
+    outHitN = vec3(0.0, 1.0, 0.0);
+    if (any(lessThan(sampleWinPos, vec3(1.0))) || any(greaterThanEqual(sampleWinPos, vec3(127.0)))) {
+        return false;
+    }
+    ivec3 vCoord = ivec3(floor(sampleWinPos));
+    ivec3 tc = (vCoord + params.voxelOriginMod.xyz) & 127;
+    uint occ = texelFetch(uVoxelOccupancy, tc, 0).r;
+    if (occ == 0u) {
+        return false;
+    }
+    uint vtype = occ >> 28u;
+    if (vtype == 0u || vtype > 8u) {
+        return false;
+    }
+    float tHit;
+    vec3 nHit;
+    if (vtype == 3u) {
+        if (!isVoxelWaterOcc(occ)) {
+            return false;
+        }
+        if (!intersectUnitBox(prevWin, invDir, vec3(vCoord), vec3(vCoord) + vec3(1.0, 0.885, 1.0), fallbackN, tHit, nHit)) {
+            return false;
+        }
+        if (tHit > segLen + 0.02) {
+            return false;
+        }
+        hitIsWater = true;
+        outTopY = 0.885;
+    } else if (vtype == 5u || vtype == 6u) {
+        if (!intersectSubVoxelAabb(prevWin, invDir, vCoord, occ, fallbackN, tHit, nHit)) {
+            return false;
+        }
+        if (tHit > segLen + 0.02) {
+            return false;
+        }
+        outTopY = float(((occ >> 16u) & 0xFu) + 1u) / 16.0;
+    } else if (vtype == 8u) {
+        if (!intersectSubVoxelOctants(prevWin, rayDir, invDir, vCoord, occ, fallbackN, tHit, nHit)) {
+            return false;
+        }
+        if (tHit > segLen + 0.02) {
+            return false;
+        }
+        float localHitY = clamp((prevWin.y + rayDir.y * tHit) - float(vCoord.y), 0.0, 1.0);
+        outTopY = (localHitY > 0.75) ? 1.0 : 0.5;
+    } else {
+        if (!intersectUnitBox(prevWin, invDir, vec3(vCoord), vec3(vCoord) + vec3(1.0), fallbackN, tHit, nHit)) {
+            return false;
+        }
+        if (tHit > segLen + 0.02) {
+            return false;
+        }
+        outTopY = 1.0;
+    }
+    hitVtype = vtype;
+    outVCoord = vCoord;
+    outVoxelTc = tc;
+    outHitT = tHit;
+    outHitN = nHit;
+    return true;
 }
 
 bool isInClipFrustum(vec3 posCamRel, float pad, out vec2 outUv, out float outNdcZ, out float outClipW) {
@@ -226,15 +362,18 @@ bool classifyHitSurface(
     uint vtype,
     ivec3 voxelTc,
     bool hasVoxelTc,
+    uint faceId,
     out uint outSurfType
 ) {
-    if (isWater) {
-        outSurfType = SPLASH_SURF_WATER;
-        return true;
-    }
-    if (vtype == 2u) {
-        outSurfType = SPLASH_SURF_FOLIAGE_DRIP;
-        return true;
+    if (faceId == 0u) {
+        if (isWater) {
+            outSurfType = SPLASH_SURF_WATER;
+            return true;
+        }
+        if (vtype == 2u) {
+            outSurfType = SPLASH_SURF_FOLIAGE_DRIP;
+            return true;
+        }
     }
     float rainWetness = float((uint(params.flagsAndFrame.w) >> 8u) & 255u) / 255.0;
     vec3 c = hasVoxelTc ? texelFetch(uVoxelAlbedoEmit, voxelTc, 0).rgb : vec3(0.3);
@@ -250,19 +389,28 @@ bool classifyHitSurface(
         outSurfType = SPLASH_SURF_SOFT;
         return true;
     }
-    vec2 hitWorldModXZ = mod(params.camWorldPosAndTime.xz + hitPosCamRel.xz, 1024.0);
-    if (vtype == 1u && rainWetness > 0.25 && evalRainPuddleMask(hitWorldModXZ) > 0.45) {
-        outSurfType = SPLASH_SURF_PUDDLE;
-        return true;
+    if (faceId == 0u) {
+        vec2 hitWorldModXZ = mod(params.camWorldPosAndTime.xz + hitPosCamRel.xz, 1024.0);
+        if (vtype == 1u && rainWetness > 0.25 && evalRainPuddleMask(hitWorldModXZ) > 0.45) {
+            outSurfType = SPLASH_SURF_PUDDLE;
+            return true;
+        }
     }
     outSurfType = SPLASH_SURF_HARD;
     return true;
 }
 
-void recordRainRipple(vec3 hitPosCamRel, float diamMm, bool isWater) {
+void recordRainRipple(vec3 hitPosCamRel, vec3 vel, float diamMm, bool isWater) {
     if (diamMm < 0.65 || max(abs(hitPosCamRel.x), abs(hitPosCamRel.z)) >= 16.0) {
         return;
     }
+    float vN = max(-vel.y, 0.1);
+    float vH = length(vel.xz);
+    vec2 dirH = (vH > 1e-3) ? (vel.xz / vH) : vec2(0.0);
+    float slant = smoothstep(0.08, 1.15, vH / max(vN, 0.5));
+    hitPosCamRel.xz += dirH * ((0.018 + 0.028 * slant) * clamp(diamMm / 2.5, 0.5, 1.3));
+    float energyNorm = clamp((diamMm * max(vN, 1.5) - 2.5) / 22.0, 0.0, 1.0);
+
     vec2 hitMod1024XZ = mod(params.camWorldPosAndTime.xz + hitPosCamRel.xz, 1024.0);
     ivec2 cell = ivec2(floor(hitMod1024XZ * RAIN_RIPPLE_INV_CELL));
     uint cellIdx = rainRippleCellIndex(cell);
@@ -271,7 +419,7 @@ void recordRainRipple(vec3 hitPosCamRel, float diamMm, bool isWater) {
     s.localXZPacked = packUnorm2x16(fract(hitMod1024XZ * RAIN_RIPPLE_INV_CELL));
     s.birthTimeBits = floatBitsToUint(params.camWorldPosAndTime.w);
     s.hitWorldYBits = floatBitsToUint(params.camWorldPosAndTime.y + hitPosCamRel.y);
-    s.meta = rainRipplePackMeta(cell, clamp((diamMm - 0.55) / 2.2, 0.0, 1.0), isWater);
+    s.meta = rainRipplePackMeta(cell, energyNorm, isWater, dirH * slant);
     rainRippleSlots[slotIdx] = s;
 }
 
@@ -333,16 +481,18 @@ vec3 evalSplashLightGrid(vec3 posCamRel) {
         float rRatio = sqrt(max(dist2, 0.04)) / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float win = clamp(1.0 - r4, 0.0, 1.0);
-        accum += l.colorAndPower.rgb * (l.colorAndPower.w * win * win / (dist2 + 2.2));
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * win * win / (dist2 + 0.85));
     }
-    vec3 raw = accum * ((count > checks) ? (float(count) / float(checks)) : 1.0) * 0.14;
-    return raw / (vec3(1.0) + raw * 0.45);
+    vec3 raw = accum * ((count > checks) ? (float(count) / float(checks)) : 1.0) * 0.24;
+    return rainSoftKnee(raw, 0.22);
 }
 
 void trySpawnSplash(
     vec3 hitPosCamRel,
+    vec3 vel,
     float diamMm,
     uint surfType,
+    uint faceId,
     float seedNorm,
     float dt,
     inout uint rng
@@ -376,13 +526,12 @@ void trySpawnSplash(
         return;
     }
 
-    // Evaluate splash lighting ONCE at spawn and cache in fp16 inside windAndLight.zw.
+    // Evaluate splash lighting ONCE at spawn and cache in fp16 inside velAndLight.zw.
     float sunVis = evalSplashSunVis(hitPosCamRel);
     float storm = params.windBaseAndStorm.w;
-    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
     float rawElev = params.sunDirAndElev.w;
     float dayMask = clamp((rawElev + 0.08) * 3.0, 0.0, 1.0);
-    vec3 skyDayAmb = evalOverworldSkyColor(vec3(0.0, 0.55, 0.0), sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
+    vec3 skyDayAmb = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(vec3(0.0, 0.55, 0.0)), 0.0).rgb;
     float skyDayLum = dot(skyDayAmb, vec3(0.2126, 0.7152, 0.0722));
     skyDayAmb = mix(skyDayAmb, vec3(skyDayLum * 0.80, skyDayLum * 0.86, skyDayLum * 0.96), mix(0.35, 0.70, storm));
     skyDayAmb *= mix(0.82, 0.55, storm);
@@ -391,33 +540,49 @@ void trySpawnSplash(
     vec3 skyAmb = mix(nightSkyAmb, skyDayAmb, dayMask);
     vec3 ircCol = sampleIrcAir(hitPosCamRel);
     vec3 localCol = evalSplashLightGrid(hitPosCamRel);
-    vec3 ambLocal = clamp(sanitizeRgb(skyAmb * 0.52 + ircCol * 0.62 + localCol, 32.0), vec3(0.0), vec3(32.0));
+    if (params.blockFogAnchorAndCalib.w > 0.0) {
+        vec3 bfRaw = rainSampleBlockFogField(BlockFogVolume, params.blockFogAnchorAndCalib.xyz, hitPosCamRel);
+        vec3 bfAtSplash = rainSoftKnee(bfRaw, 0.35);
+        localCol = max(localCol, bfAtSplash * 0.52);
+    }
+    vec3 ambLocal = clamp(sanitizeRgb(
+        max(skyAmb * 0.46, ircCol * 0.55) + min(skyAmb * 0.12, ircCol * 0.15) + localCol,
+        32.0), vec3(0.0), vec3(32.0));
 
     uint maxSplashes = uint(max(params.renderAndPoolSize.w, 1));
     uint slot = atomicAdd(indirectArgs.counters.x, 1u) & (maxSplashes - 1u);
 
+    vec3 surfN = rainFaceNormal(faceId);
+    float vN = max(-dot(vel, surfN), 0.1);
+    float vT = length(vel + vN * surfN);
+    float vEff = sqrt(vN * vN + 0.55 * vT * vT);
+    float energyScale = clamp(pow(max(diamMm / 2.0, 0.05), 0.42) * pow(max(vEff / 6.5, 0.05), 0.65), 0.55, 1.65);
+
     float dNorm = clamp((diamMm - 0.72) / 2.8, 0.0, 1.0);
+    float waterDepth = 0.0;
     float maxLife;
     if (surfType == SPLASH_SURF_FOLIAGE_DRIP) {
         maxLife = mix(0.34, 0.52, nextRand(rng));
-    } else if (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE) {
+    } else if (surfType == SPLASH_SURF_WATER && faceId == 0u) {
+        waterDepth = measureWaterClearDepth(hitPosCamRel);
+        maxLife = mix(0.42, 0.62, dNorm);
+    } else if (surfType == SPLASH_SURF_PUDDLE) {
         maxLife = mix(0.10, 0.16, dNorm);
     } else if (surfType == SPLASH_SURF_SOFT) {
         maxLife = mix(0.09, 0.16, dNorm);
     } else {
         maxLife = mix(0.10, 0.19, dNorm);
     }
-    float energyScale = clamp(mix(0.65, 1.38, dNorm), 0.60, 1.40);
 
     SplashEvent sp;
     // Start age at -dt so next frame's mode=1 advances it to 0.0 in lockstep with RippleGridBuf.
     sp.posAndAge = vec4(hitPosCamRel, -dt);
-    sp.paramsAndFlags = vec4(maxLife, energyScale, seedNorm, float(surfType));
-    sp.windAndLight = vec4(
-        params.windBaseAndStorm.x,
-        params.windBaseAndStorm.y,
-        uintBitsToFloat(packHalf2x16(ambLocal.rg)),
-        uintBitsToFloat(packHalf2x16(vec2(ambLocal.b, sunVis)))
+    sp.paramsAndFlags = vec4(maxLife, energyScale, seedNorm, rainPackSplashFlags(surfType, faceId, waterDepth));
+    sp.velAndLight = uvec4(
+        packHalf2x16(clamp(vel.xz, vec2(-32.0), vec2(32.0))),
+        packHalf2x16(vec2(clamp(vel.y, -32.0, 0.0), clamp(diamMm, 0.45, 4.6))),
+        packHalf2x16(ambLocal.rg),
+        packHalf2x16(vec2(ambLocal.b, sunVis))
     );
     splashParticles[slot] = sp;
 }
@@ -527,8 +692,9 @@ void main() {
     vec3 camDelta = params.camDeltaAndDt.xyz;
     float timeSec = params.camWorldPosAndTime.w;
     bool resetAll = (params.heightmapOriginAndSize.w != 0);
+    bool isUnderwater = rainIsCameraUnderwater(params.flagsAndFrame);
 
-    // ---- Pass 1: Splashes update & dual compaction (mode.x == 1) ----
+    // ---- Pass 1: Splashes update & triple compaction (mode.x == 1) ----
     if (simPush.mode.x == 1) {
         uint sIdx = id;
         uint maxSplashes = uint(max(params.renderAndPoolSize.w, 1));
@@ -563,8 +729,12 @@ void main() {
         if (!isInClipFrustum(pos, 1.15, uv, ndcZ, clipW)) {
             return;
         }
-        uint surfType = uint(sp.paramsAndFlags.w + 0.5);
-        bool isWaterLike = (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE);
+        uint surfType = rainUnpackSplashSurfType(sp.paramsAndFlags.w);
+        uint faceId = rainUnpackSplashFaceId(sp.paramsAndFlags.w);
+        float waterDepth = rainUnpackSplashWaterDepth(sp.paramsAndFlags.w);
+        float energyScale = sp.paramsAndFlags.y;
+        bool isWater = (surfType == SPLASH_SURF_WATER);
+        bool isWaterLike = isWater || (surfType == SPLASH_SURF_PUDDLE);
         if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
             if (!isWaterLike) {
                 ivec2 gPx = clamp(ivec2(uv * vec2(params.renderAndPoolSize.xy)), ivec2(0), params.renderAndPoolSize.xy - 1);
@@ -577,14 +747,29 @@ void main() {
                 }
             }
         }
-        uint outDropIdx = atomicAdd(indirectArgs.splashDropCmd.instanceCount, 1u);
-        if (outDropIdx < maxSplashes) {
-            visibleSplashDropIndices[outDropIdx] = sIdx;
+        if (!isUnderwater && (!isWater || age < rainWaterAboveDropLife(energyScale))) {
+            uint outDropIdx = atomicAdd(indirectArgs.splashDropCmd.instanceCount, 1u);
+            if (outDropIdx < maxSplashes) {
+                visibleSplashDropIndices[outDropIdx] = sIdx;
+            }
         }
-        if (isWaterLike && age < maxLife * 0.85 && distSq < 16.0 * 16.0) {
+        if (!isUnderwater && isWaterLike && faceId == 0u && age < rainWaterAboveJetLife(energyScale) && distSq < 16.0 * 16.0) {
             uint outJetIdx = atomicAdd(indirectArgs.splashJetCmd.instanceCount, 1u);
             if (outJetIdx < maxSplashes) {
                 visibleSplashJetIndices[outJetIdx] = sIdx;
+            }
+        }
+        if (isWater && faceId == 0u && waterDepth > 0.12 && distSq < (isUnderwater ? 18.0 * 18.0 : 13.0 * 13.0)) {
+            bool subVis = true;
+            if (!isUnderwater) {
+                float invDist = inversesqrt(max(distSq, 0.01));
+                subVis = ((params.eyeCamRelAndFov.y - pos.y) * invDist) >= 0.14;
+            }
+            if (subVis) {
+                uint outSubIdx = atomicAdd(indirectArgs.splashSubCmd.instanceCount, 1u);
+                if (outSubIdx < maxSplashes) {
+                    visibleSplashSubIndices[outSubIdx] = sIdx;
+                }
             }
         }
         return;
@@ -679,6 +864,7 @@ void main() {
     bool allowSplash = true;
     bool hitIsWater = hmIsWater;
     uint hitVtype = hmIsWater ? 3u : 1u;
+    uint hitFaceId = 0u;
     ivec3 hitVoxelTc = ivec3(0);
     bool hasHitVoxelTc = false;
     vec3 hitPos = nextPos;
@@ -709,43 +895,74 @@ void main() {
                 }
             }
         }
-        if (prevWorldY >= targetSurfaceY - 0.15 && nextWorldY <= targetSurfaceY + 0.04) {
+        if (prevWorldY >= targetSurfaceY - 0.04 && nextWorldY <= targetSurfaceY + 0.04) {
             collided = true;
+            hitFaceId = 0u;
             hitPos = vec3(nextPos.x, (targetSurfaceY - camY) + 0.005, nextPos.z);
         }
     }
 
-    // 2. 3D Voxel volume collision (handles overhangs, porches, bridges, walls, partial blocks & leaves).
+    // 2. 3D Voxel volume collision (handles overhangs, porches, bridges, vertical walls, partial blocks & leaves).
     if (!collided && lod <= 1u) {
         vec3 prevWin = prevPos + params.voxelCamOffset.xyz;
-        vec3 midPos = mix(prevPos, nextPos, 0.5);
-        vec3 midWin = midPos + params.voxelCamOffset.xyz;
-        bool vWater = false;
-        uint vType = 0u;
-        float topY = 1.0;
-        ivec3 vTc = ivec3(0);
-        if (sampleVoxelRainBlock(midPos, vWater, vType, topY, vTc)) {
-            collided = true;
-            hitIsWater = vWater;
-            hitVtype = vType;
-            hitVoxelTc = vTc;
-            hasHitVoxelTc = true;
-            float snappedY = floor(midWin.y) + topY - params.voxelCamOffset.y;
-            bool enteredFromTop = (prevWin.y >= floor(midWin.y) + topY - 0.08);
-            allowSplash = enteredFromTop;
-            hitPos = enteredFromTop ? vec3(midPos.x, snappedY + 0.005, midPos.z) : midPos;
-        } else {
-            vec3 endWin = nextPos + params.voxelCamOffset.xyz;
-            if (sampleVoxelRainBlock(nextPos, vWater, vType, topY, vTc)) {
+        vec3 nextWin = nextPos + params.voxelCamOffset.xyz;
+        vec3 seg = nextWin - prevWin;
+        float segLen = length(seg);
+        if (segLen > 1e-5) {
+            vec3 rayDir = seg / segLen;
+            vec3 invDir = safeInvDir(rayDir);
+            vec3 ad = abs(rayDir);
+            vec3 fallbackN = (ad.y >= ad.x && ad.y >= ad.z)
+                ? vec3(0.0, rayDir.y <= 0.0 ? 1.0 : -1.0, 0.0)
+                : ((ad.x >= ad.z) ? vec3(rayDir.x <= 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+                                  : vec3(0.0, 0.0, rayDir.z <= 0.0 ? 1.0 : -1.0));
+            vec3 midWin = mix(prevWin, nextWin, 0.5);
+            bool vWater = false;
+            uint vType = 0u;
+            float topY = 1.0;
+            ivec3 vCoord = ivec3(0);
+            ivec3 vTc = ivec3(0);
+            float hitT = 0.0;
+            vec3 hitN = vec3(0.0, 1.0, 0.0);
+            bool didHit = testVoxelSegmentHit(prevWin, rayDir, invDir, segLen, fallbackN, midWin,
+                    vWater, vType, topY, vCoord, vTc, hitT, hitN);
+            if (!didHit) {
+                didHit = testVoxelSegmentHit(prevWin, rayDir, invDir, segLen, fallbackN, nextWin,
+                        vWater, vType, topY, vCoord, vTc, hitT, hitN);
+            }
+            if (didHit) {
                 collided = true;
                 hitIsWater = vWater;
                 hitVtype = vType;
                 hitVoxelTc = vTc;
                 hasHitVoxelTc = true;
-                float snappedY = floor(endWin.y) + topY - params.voxelCamOffset.y;
-                bool enteredFromTop = (prevWin.y >= floor(endWin.y) + topY - 0.08);
-                allowSplash = enteredFromTop;
-                hitPos = enteredFromTop ? vec3(nextPos.x, snappedY + 0.005, nextPos.z) : nextPos;
+                hitFaceId = faceIdFromNormal(hitN);
+                if (hitN.y > 0.5) {
+                    bool enteredFromTop = (prevWin.y >= float(vCoord.y) + topY - 0.08);
+                    allowSplash = enteredFromTop;
+                    vec3 hitWin = prevWin + rayDir * hitT;
+                    float snappedY = float(vCoord.y) + topY - params.voxelCamOffset.y;
+                    hitPos = enteredFromTop
+                        ? vec3(hitWin.x - params.voxelCamOffset.x, snappedY + 0.005, hitWin.z - params.voxelCamOffset.z)
+                        : (hitWin - params.voxelCamOffset.xyz);
+                } else if (hitN.y < -0.5) {
+                    allowSplash = false;
+                    hitPos = (prevWin + rayDir * hitT) - params.voxelCamOffset.xyz;
+                } else {
+                    bool solidWall = (vType == 1u || vType == 4u || vType == 5u || vType == 6u || vType == 7u || vType == 8u);
+                    bool fastEnough = (-dot(vel, hitN) >= 1.8);
+                    bool exteriorOpen = false;
+                    if (solidWall && fastEnough) {
+                        ivec3 nCoord = vCoord + ivec3(round(hitN));
+                        if (all(greaterThanEqual(nCoord, ivec3(0))) && all(lessThan(nCoord, ivec3(128)))) {
+                            ivec3 nTc = (nCoord + params.voxelOriginMod.xyz) & 127;
+                            uint nOcc = texelFetch(uVoxelOccupancy, nTc, 0).r;
+                            exteriorOpen = (nOcc == 0u || (nOcc >> 28u) == 3u);
+                        }
+                    }
+                    allowSplash = solidWall && fastEnough && exteriorOpen;
+                    hitPos = (prevWin + rayDir * hitT + hitN * 0.008) - params.voxelCamOffset.xyz;
+                }
             }
         }
     }
@@ -753,11 +970,11 @@ void main() {
     if (collided) {
         if (allowSplash && lod <= 1u) {
             uint surfType = SPLASH_SURF_HARD;
-            if (classifyHitSurface(hitPos, hitIsWater, hitVtype, hitVoxelTc, hasHitVoxelTc, surfType)) {
-                if (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE) {
-                    recordRainRipple(hitPos, diam, surfType == SPLASH_SURF_WATER);
+            if (classifyHitSurface(hitPos, hitIsWater, hitVtype, hitVoxelTc, hasHitVoxelTc, hitFaceId, surfType)) {
+                if (hitFaceId == 0u && (surfType == SPLASH_SURF_WATER || surfType == SPLASH_SURF_PUDDLE)) {
+                    recordRainRipple(hitPos, vel, diam, surfType == SPLASH_SURF_WATER);
                 }
-                trySpawnSplash(hitPos, diam, surfType, seedNorm, dt, rng);
+                trySpawnSplash(hitPos, vel, diam, surfType, hitFaceId, seedNorm, dt, rng);
             }
         }
         respawnRainDrop(p, id, lod, false, rng);
@@ -786,6 +1003,9 @@ void main() {
     vec3 toEye = nextPos - params.eyeCamRelAndFov.xyz;
     float eyeDistSq = dot(toEye, toEye);
     if (eyeDistSq < 0.55 * 0.55) {
+        return;
+    }
+    if (isUnderwater && (toEye.y * inversesqrt(max(eyeDistSq, 1e-6))) < 0.58) {
         return;
     }
     vec2 uv;

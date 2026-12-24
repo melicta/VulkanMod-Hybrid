@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.Level;
+import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import org.joml.Matrix4f;
 
 /**
@@ -32,6 +33,7 @@ public final class FrameLightingContext {
 
     // Matrices (copied in-place)
     public final Matrix4f currUnjitteredVP = new Matrix4f();
+    public final Matrix4f invCurrUnjitteredVP = new Matrix4f();
     public final Matrix4f prevUnjitteredVP = new Matrix4f();
     public final Matrix4f invCurrMVP = new Matrix4f();
     public final Matrix4f currJitteredVP = new Matrix4f();
@@ -59,6 +61,11 @@ public final class FrameLightingContext {
     public float rainWetness;
     public float rainLevel;
     public float thunderLevel;
+    public float biomeTemperature = 0.65f;
+    public float biomeHumidity = 0.5f;
+    public boolean biomeHasRain = true;
+    public float dtSec = 0.016f;
+    public CelestialState celestial;
     public final float[] envFogRgb = new float[3];
     public float renderDistanceBlocks = 256.0f;
     public float eyeSkyLight;
@@ -96,6 +103,7 @@ public final class FrameLightingContext {
         this.jitterDeltaY = 0.0f;
 
         this.currUnjitteredVP.identity();
+        this.invCurrUnjitteredVP.identity();
         this.prevUnjitteredVP.identity();
         this.invCurrMVP.identity();
         this.currJitteredVP.identity();
@@ -139,6 +147,11 @@ public final class FrameLightingContext {
         this.rainWetness = 0.0f;
         this.rainLevel = 0.0f;
         this.thunderLevel = 0.0f;
+        this.biomeTemperature = 0.65f;
+        this.biomeHumidity = 0.5f;
+        this.biomeHasRain = true;
+        this.dtSec = 0.016f;
+        this.celestial = null;
         this.envFogRgb[0] = 0.0f;
         this.envFogRgb[1] = 0.0f;
         this.envFogRgb[2] = 0.0f;

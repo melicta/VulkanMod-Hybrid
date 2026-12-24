@@ -4,7 +4,7 @@
 // Canonical std430 SSBO parameter block field definitions.
 // Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
 
-// DirectLightManager.PARAMS_BYTES = 368
+// DirectLightManager.PARAMS_BYTES = 448
 #define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -19,7 +19,9 @@
     ivec4 prevLightGridOriginDelta; \
     mat4 shadowVP_far; \
     vec4 farShadowCamOffset; \
-    vec4 tlasCamOffset;
+    vec4 tlasCamOffset; \
+    mat4 cloudShadowVP; \
+    vec4 cloudShadowBounds;
 
 // GiManager.PARAMS_BYTES = 352
 #define HYBRID_GI_PARAMS_FIELDS \
@@ -107,7 +109,7 @@
     ivec4 lightGridOriginCell; \
     ivec4 renderSize;
 
-// RainParticleManager.PARAMS_BYTES = 592
+// RainParticleManager.PARAMS_BYTES = 608
 #define HYBRID_RAIN_PARAMS_FIELDS \
     mat4 currJitteredVP; \
     mat4 shadowVP; \
@@ -133,6 +135,44 @@
     vec4 farShadowCamOffset; \
     vec4 tlasCamOffset; \
     mat4 currUnjitteredVP; \
-    vec4 displaySizeAndJitter;
+    vec4 displaySizeAndJitter; \
+    vec4 blockFogAnchorAndCalib;
+
+// AtmosphereManager.PARAMS_BYTES = 512
+#define HYBRID_ATMOSPHERE_PARAMS_FIELDS \
+    mat4 invCurrUnjitteredVP; \
+    mat4 currUnjitteredVP; \
+    mat4 prevUnjitteredVP; \
+    mat4 cloudShadowVP; \
+    vec4 visualSunDirAndElev; \
+    vec4 visualMoonDirAndPhase; \
+    vec4 moonRightAndScale; \
+    vec4 moonUpAndSunRadius; \
+    vec4 moonSunLightDirAndInt; \
+    vec4 sunRadianceAndTurb; \
+    vec4 moonRadianceAndEarth; \
+    vec4 camWorldPosAndTime; \
+    vec4 groundAlbedoAndPlanetH; \
+    vec4 weatherGlobal; \
+    vec4 cloudShadowBounds; \
+    vec4 lightning0; \
+    vec4 lightning1; \
+    vec4 lightning2; \
+    vec4 lightning3; \
+    ivec4 atmoFlagsAndFrame;
+
+// WeatherSimulationManager.PARAMS_BYTES = 176
+#define HYBRID_WEATHER_PARAMS_FIELDS \
+    vec4 simTimeAndDt; \
+    vec4 originDeltaAndMacroY; \
+    vec4 mcWeatherTargets; \
+    vec4 windBaseAndShear; \
+    vec4 userOverrides; \
+    vec4 camPosLocal; \
+    ivec4 simSliceInfo; \
+    ivec4 gridDims; \
+    vec4 macroAnchorXZ; \
+    vec4 attractorWeights; \
+    vec4 cloudAdvectXZ;
 
 #endif

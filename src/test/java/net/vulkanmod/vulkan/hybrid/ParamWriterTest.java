@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import org.joml.Matrix4f;
@@ -18,8 +20,14 @@ class ParamWriterTest {
         int maxBytes = Math.max(
                 RainParticleManager.PARAMS_BYTES,
                 Math.max(
-                        VolumetricManager.PARAMS_BYTES,
-                        Math.max(DirectLightManager.PARAMS_BYTES, GiManager.PARAMS_BYTES)
+                        AtmosphereManager.PARAMS_BYTES,
+                        Math.max(
+                                WeatherSimulationManager.PARAMS_BYTES,
+                                Math.max(
+                                        VolumetricManager.PARAMS_BYTES,
+                                        Math.max(DirectLightManager.PARAMS_BYTES, GiManager.PARAMS_BYTES)
+                                )
+                        )
                 )
         );
         ByteBuffer buf = MemoryUtil.memAlloc(maxBytes);
@@ -28,8 +36,8 @@ class ParamWriterTest {
             ParamWriter writer = new ParamWriter();
             Matrix4f id = new Matrix4f().identity();
 
-            // DirectLightManager.PARAMS_BYTES = 368
-            assertEquals(368, DirectLightManager.PARAMS_BYTES);
+            // DirectLightManager.PARAMS_BYTES = 448
+            assertEquals(448, DirectLightManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -44,6 +52,8 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putMat4(id)
                     .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putMat4(id)
                     .putVec4(0, 0, 0, 0)
                     .finish(DirectLightManager.PARAMS_BYTES);
 
@@ -145,8 +155,8 @@ class ParamWriterTest {
                     .putIVec4(1720, 720, 64, 64)
                     .finish(SharcRadianceCache.PARAMS_BYTES);
 
-            // RainParticleManager.PARAMS_BYTES = 592
-            assertEquals(592, RainParticleManager.PARAMS_BYTES);
+            // RainParticleManager.PARAMS_BYTES = 608
+            assertEquals(608, RainParticleManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -173,7 +183,49 @@ class ParamWriterTest {
                     .putVec4(0, 0, 0, 0)
                     .putMat4(id)
                     .putVec4(3440, 1440, 0, 0)
+                    .putVec4(0, 0, 0, 40.0f)
                     .finish(RainParticleManager.PARAMS_BYTES);
+
+            // AtmosphereManager.PARAMS_BYTES = 512
+            assertEquals(512, AtmosphereManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(0, -1, 0, 0)
+                    .putVec4(1, 0, 0, 0.025f)
+                    .putVec4(0, 0, 1, 0.0175f)
+                    .putVec4(0, 1, 0, 0.5f)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0.04f)
+                    .putVec4(0, 64, 0, 0)
+                    .putVec4(0.14f, 0.22f, 0.09f, 0.2f)
+                    .putVec4(0, 0, 0.36f, 0)
+                    .putVec4(0, 0, 1536, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 32)
+                    .finish(AtmosphereManager.PARAMS_BYTES);
+
+            // WeatherSimulationManager.PARAMS_BYTES = 176
+            assertEquals(176, WeatherSimulationManager.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putVec4(0, 0.016f, 0, 0)
+                    .putVec4(0, 0, 128, 384)
+                    .putVec4(0, 0, 0.65f, 0.45f)
+                    .putVec4(8, 0, 0, 0)
+                    .putVec4(0, -1, -1, 1)
+                    .putVec4(0, 64, 0, -1)
+                    .putIVec4(0, 0, 1, 0)
+                    .putIVec4(256, 64, 24, 16)
+                    .putVec4(0, 0, 16, 16)
+                    .putVec4(0.35f, 0.32f, 0, 0.06f)
+                    .putVec4(0, 0, 0, 0)
+                    .finish(WeatherSimulationManager.PARAMS_BYTES);
 
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES - 4));

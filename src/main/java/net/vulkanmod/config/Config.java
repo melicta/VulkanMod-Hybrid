@@ -52,6 +52,12 @@ public class Config {
     public boolean hybridRtRainPuddles = true;
     public boolean hybridGpuRain = true;
     public float hybridRainDensity = 1.0f;
+    public String hybridCloudQuality = "balanced";
+    public boolean hybridDynamicWeather = true;
+    public float hybridCloudCoverageBias = 0.0f;
+    public float hybridSunAngularScale = 1.8f;
+    public boolean hybridCloudShadows = true;
+    public boolean hybridAtmoAsync = false;
 
     public void write() {
         Path parent = CONFIG_PATH.getParent();

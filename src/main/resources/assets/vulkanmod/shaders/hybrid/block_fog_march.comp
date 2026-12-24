@@ -3,6 +3,7 @@
 
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
+#include "hybrid/clouds_common.glsl"
 #include "hybrid/params.glsl"
 
 // Half-resolution near-field march of the world-anchored block-fog light field
@@ -31,6 +32,10 @@ layout (binding = 2) uniform sampler3D blockFogVolume;
 layout (binding = 3, rgba16f) uniform writeonly image2D outBlockFog;
 layout (binding = 4) uniform sampler2D shadowMap;
 layout (binding = 5) uniform usampler3D voxelOccupancy;
+layout (binding = 6) uniform sampler2D beerShadowMap;
+layout (binding = 7, std430) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
 
 const int MARCH_STEPS = 16;
 const float MARCH_RANGE = 32.0;
@@ -196,7 +201,10 @@ void main() {
                     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
                     float mapZ = texture(shadowMap, suv).r;
                     float sunVis = (mapZ < 0.99999 && (ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
-                    if (sunVis > 0.5) {
+                    if (sunVis > 0.5 && atmo.cloudShadowBounds.w > 0.5) {
+                        sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, uPos, atmo.cloudShadowBounds);
+                    }
+                    if (sunVis > 0.01) {
                         vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
                         vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
                         float caust = evalVolumetricCaustics(cUV, params.camWorldPosAndTime.w);
@@ -204,7 +212,7 @@ void main() {
                         vec3 uwAtt = pow(vec3(0.10, 0.56, 0.94), vec3(uDist * 0.04)) * exp(-UNDERWATER_DENSITY * uDist);
                         float distNorm = 1.0 / max(3.5, uDist * 0.16);
                         accum += vec3(0.18, 0.68, 1.00) * params.sunColorAndIntensity.rgb
-                                * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * shaftDt * 0.036) * uwAtt;
+                                * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * shaftDt * 0.036 * sunVis) * uwAtt;
                     }
                 }
             }

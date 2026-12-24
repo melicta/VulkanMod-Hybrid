@@ -1,0 +1,285 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (push_constant) uniform ResolvePC {
+    ivec4 pc; // x = targetW, y = targetH, z = useCheckerboard (0/1), w = hasHistory (0/1)
+};
+
+layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
+    HYBRID_VOLUMETRIC_PARAMS_FIELDS
+} vol;
+
+layout (std430, set = 0, binding = 1) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
+
+layout (std430, set = 0, binding = 2) readonly buffer WeatherParams {
+    HYBRID_WEATHER_PARAMS_FIELDS
+} weather;
+
+layout (set = 0, binding = 3) uniform sampler2D gDepth;
+layout (set = 0, binding = 4) uniform sampler2D inCloudRaw;
+layout (set = 0, binding = 5) uniform sampler2D inCloudAux;
+layout (set = 0, binding = 6) uniform sampler2D inCloudResolvedPrev;
+layout (set = 0, binding = 7) uniform sampler2D inCloudMetaPrev;
+layout (set = 0, binding = 8) uniform sampler2D weatherDyn;
+layout (set = 0, binding = 9, rgba16f) uniform writeonly image2D outCloudResolved;
+layout (set = 0, binding = 10, rg16f) uniform writeonly image2D outCloudMeta;
+
+// Cooperative 10x10 shared tile covering the 8x8 target block plus 1-texel halo.
+// Full-res: caches raw[wgBase - 1 .. wgBase + 8].
+// Checkerboard: caches raw[(wgBase >> 1) - 1 .. (wgBase >> 1) + 4] inside [0..5].
+shared vec4 sRaw[10][10];
+shared vec2 sAux[10][10];
+
+vec3 rgbToYCoCg(vec3 c) {
+    float Y  =  0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
+    float Co =  0.50 * c.r              - 0.50 * c.b;
+    float Cg = -0.25 * c.r + 0.50 * c.g - 0.25 * c.b;
+    return vec3(Y, Co, Cg);
+}
+
+vec3 yCoCgToRgb(vec3 ycc) {
+    float t = ycc.x - ycc.z;
+    float r = t + ycc.y;
+    float g = ycc.x + ycc.z;
+    float b = t - ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+ivec2 bayer2x2Offset(int frameMod) {
+    int m = frameMod & 3;
+    if (m == 1) return ivec2(1, 1);
+    if (m == 2) return ivec2(1, 0);
+    if (m == 3) return ivec2(0, 1);
+    return ivec2(0, 0);
+}
+
+bool isValidVec4(vec4 v) {
+    return !(any(isnan(v)) || any(isinf(v)));
+}
+
+void main() {
+    int targetW = max(pc.x, 1);
+    int targetH = max(pc.y, 1);
+    bool useCheckerboard = (pc.z != 0);
+    bool hasHistory = (pc.w != 0);
+
+    ivec2 rawSize = textureSize(inCloudRaw, 0);
+    ivec2 auxSize = textureSize(inCloudAux, 0);
+    ivec2 rawMax = max(rawSize - 1, ivec2(0));
+    ivec2 auxMax = max(auxSize - 1, ivec2(0));
+
+    ivec2 wgBase = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 rawTileOrigin = (useCheckerboard ? (wgBase >> 1) : wgBase) - ivec2(1);
+
+    int loadSpan = useCheckerboard ? 6 : 10;
+    int loadCount = loadSpan * loadSpan;
+    uint localIdx = gl_LocalInvocationIndex;
+    for (int i = int(localIdx); i < loadCount; i += 64) {
+        int sy = i / loadSpan;
+        int sx = i - sy * loadSpan;
+        ivec2 rc = clamp(rawTileOrigin + ivec2(sx, sy), ivec2(0), rawMax);
+        ivec2 ac = clamp(rawTileOrigin + ivec2(sx, sy), ivec2(0), auxMax);
+        sRaw[sy][sx] = texelFetch(inCloudRaw, rc, 0);
+        sAux[sy][sx] = texelFetch(inCloudAux, ac, 0).rg;
+    }
+    barrier();
+
+    ivec2 tPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outResSize = imageSize(outCloudResolved);
+    ivec2 outMetaSize = imageSize(outCloudMeta);
+    if (tPx.x >= targetW || tPx.y >= targetH || tPx.x >= outResSize.x || tPx.y >= outResSize.y || tPx.x >= outMetaSize.x || tPx.y >= outMetaSize.y) {
+        return;
+    }
+
+    int dimMode = atmo.atmoFlagsAndFrame.x;
+    int atmoFlags = atmo.atmoFlagsAndFrame.y;
+    if (dimMode != 0 || (atmoFlags & 1) == 0) {
+        imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(outCloudMeta, tPx, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 centerRaw = useCheckerboard ? (tPx >> 1) : tPx;
+    ivec2 centerSlot = clamp(centerRaw - rawTileOrigin, ivec2(0), ivec2(loadSpan - 1));
+    vec4 centerRawVal = sRaw[centerSlot.y][centerSlot.x];
+    vec2 centerAuxVal = sAux[centerSlot.y][centerSlot.x];
+
+    // Valid-only 3x3 spatial statistics in YCoCg + transmittance space.
+    vec4 m1 = vec4(0.0);
+    vec4 m2 = vec4(0.0);
+    vec4 spatialSum = vec4(0.0);
+    float distSum = 0.0;
+    float edgeHint = sanitizeFloatMax(centerAuxVal.g, 1.0);
+    float wSum = 0.0;
+    float wCount = 0.0;
+
+    ivec2 activeBayer = bayer2x2Offset(atmo.atmoFlagsAndFrame.z);
+    bool isCurrSample = (!useCheckerboard) || ((tPx & 1) == activeBayer);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 nPx = clamp(tPx + ivec2(dx, dy), ivec2(0), ivec2(targetW - 1, targetH - 1));
+            ivec2 nRaw = useCheckerboard ? (nPx >> 1) : nPx;
+            ivec2 nSlot = clamp(nRaw - rawTileOrigin, ivec2(0), ivec2(loadSpan - 1));
+
+            vec4 nVal = sRaw[nSlot.y][nSlot.x];
+            vec2 nAux = sAux[nSlot.y][nSlot.x];
+            if (!isValidVec4(nVal) || nVal.a < 0.0) {
+                continue;
+            }
+
+            vec4 safeVal = vec4(sanitizeRgb(nVal.rgb, 32.0), clamp(nVal.a, 0.0, 1.0));
+            float nDist = sanitizeFloatMax(nAux.r, 16.0);
+            float w = (dx == 0 && dy == 0) ? (isCurrSample ? 2.0 : 1.0) : ((abs(dx) + abs(dy) == 1) ? 1.0 : 0.7);
+            if (isValidVec4(centerRawVal) && centerRawVal.a >= 0.0) {
+                float relDepth = abs(nDist - sanitizeFloatMax(centerAuxVal.r, 16.0)) / max(sanitizeFloatMax(centerAuxVal.r, 16.0), 0.15);
+                w *= exp(-relDepth * 2.5);
+            }
+
+            vec4 yccT = vec4(rgbToYCoCg(safeVal.rgb), safeVal.a);
+            m1 += yccT;
+            m2 += yccT * yccT;
+            wCount += 1.0;
+
+            spatialSum += safeVal * w;
+            distSum += nDist * w;
+            edgeHint = max(edgeHint, sanitizeFloatMax(nAux.g, 1.0));
+            wSum += w;
+        }
+    }
+
+    // All covered samples are occluded behind foreground geometry -> propagate sentinel (-1.0).
+    if (wCount < 0.5 || wSum < 1e-5) {
+        imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(outCloudMeta, tPx, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec4 spatialFallback = spatialSum / wSum;
+    vec4 currSample = (isCurrSample && isValidVec4(centerRawVal) && centerRawVal.a >= 0.0)
+        ? vec4(sanitizeRgb(centerRawVal.rgb, 32.0), clamp(centerRawVal.a, 0.0, 1.0))
+        : spatialFallback;
+    float tHitKm = (isCurrSample && isValidVec4(centerRawVal) && centerRawVal.a >= 0.0 && !isnan(centerAuxVal.r) && !isinf(centerAuxVal.r) && centerAuxVal.r > 0.0)
+        ? clamp(centerAuxVal.r, 0.05, 16.0)
+        : clamp(distSum / wSum, 0.05, 16.0);
+
+    // Optional depth consistency check for completely foreground-covered target pixel.
+    ivec2 gSize = textureSize(gDepth, 0);
+    vec2 uv = (vec2(tPx) + 0.5) / vec2(float(targetW), float(targetH));
+    vec2 gScale = vec2(gSize) / vec2(float(targetW), float(targetH));
+    ivec2 g0 = clamp(ivec2(floor(vec2(tPx) * gScale)), ivec2(0), gSize - 1);
+    ivec2 gSpan = clamp(ivec2(ceil(gScale)), ivec2(1), ivec2(4));
+    bool anySky = false;
+    float maxDepth = 0.0;
+    vec2 maxDepthUv = uv;
+    for (int gy = 0; gy < gSpan.y; ++gy) {
+        for (int gx = 0; gx < gSpan.x; ++gx) {
+            ivec2 gp = min(g0 + ivec2(gx, gy), gSize - 1);
+            float d = texelFetch(gDepth, gp, 0).r;
+            if (d >= 0.999999) {
+                anySky = true;
+            } else if (d > maxDepth) {
+                maxDepth = d;
+                maxDepthUv = (vec2(gp) + 0.5) / vec2(gSize);
+            }
+        }
+    }
+    if (!anySky) {
+        float maxSceneDistKm = sanitizeFloat(length(reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth))) * 0.001;
+        if (centerRawVal.a < 0.0 && maxSceneDistKm < tHitKm * 0.92) {
+            imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
+            imageStore(outCloudMeta, tPx, vec4(0.0, 0.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    vec4 resolved = currSample;
+    float newHistConf = 1.0;
+
+    if (hasHistory) {
+        vec3 rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+        vec3 currCamRel = rayDir * (tHitKm * 1000.0);
+
+        float weatherExtentM = float(max(weather.gridDims.x, 1)) * 64.0;
+        vec2 camRelToWeatherXZ = fract((weather.camPosLocal.xz - weather.simTimeAndDt.zw) / weatherExtentM) * weatherExtentM;
+        vec2 wUv = (currCamRel.xz + camRelToWeatherXZ) / max(weatherExtentM, 1.0);
+        vec2 windXZ = clamp(vec2(sanitizeFloat(weather.windBaseAndShear.x), sanitizeFloat(weather.windBaseAndShear.y)), vec2(-45.0), vec2(45.0));
+
+        float dt = clamp(weather.simTimeAndDt.y, 0.0, 0.05);
+        vec3 prevCamRel = currCamRel - vec3(windXZ.x, 0.0, windXZ.y) * dt + vol.cameraDeltaAndNear.xyz;
+        vec4 prevClip = atmo.prevUnjitteredVP * vec4(prevCamRel, 1.0);
+
+        if (prevClip.w > 0.001) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            // Inverted-Y Vulkan viewport convention: ndc -> uv
+            vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+
+            bool inBounds = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)));
+            if (inBounds) {
+                vec4 prevSample = textureLod(inCloudResolvedPrev, prevUV, 0.0);
+                vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
+                float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
+                vec2 prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rg;
+                float prevHitKm = prevMeta.r;
+
+                bool validPrev = isValidVec4(prevSample)
+                    && prevSample.a >= 0.0
+                    && minPrevA >= 0.0
+                    && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0
+                    && (abs(prevHitKm - tHitKm) / max(tHitKm, 0.1) <= 0.50);
+
+                if (validPrev) {
+                    vec4 safePrev = vec4(sanitizeRgb(prevSample.rgb, 32.0), clamp(prevSample.a, 0.0, 1.0));
+                    vec4 mean4 = m1 / wCount;
+                    vec4 var4 = max(m2 / wCount - mean4 * mean4, vec4(0.0));
+                    vec4 std4 = sqrt(var4);
+
+                    float uvMotion = length(prevUV - uv) * 12.0;
+                    float windFactor = clamp(length(windXZ) * (1.0 / 35.0), 0.0, 1.0);
+                    float motionAndWindFactor = clamp(max(uvMotion, max(windFactor * 0.5, edgeHint * 0.6)), 0.0, 1.0);
+                    float gamma = mix(1.35, 0.90, motionAndWindFactor);
+
+                    vec4 boxMin = mean4 - gamma * std4;
+                    vec4 boxMax = mean4 + gamma * std4;
+                    vec4 prevYccT = vec4(rgbToYCoCg(safePrev.rgb), safePrev.a);
+                    vec4 clippedYccT = clamp(prevYccT, boxMin, boxMax);
+                    vec4 clippedPrev = vec4(yCoCgToRgb(clippedYccT.xyz), clamp(clippedYccT.w, 0.0, 1.0));
+
+                    float histConf = clamp(sanitizeFloat(prevMeta.g), 0.0, 1.0) * 16.0;
+                    float baseAlpha = max(1.0 / min(histConf + 1.0, 12.0), 0.09);
+                    float alpha = isCurrSample ? baseAlpha : min(baseAlpha * 0.75, 0.11);
+
+                    resolved = mix(clippedPrev, currSample, alpha);
+                    newHistConf = min(histConf + 1.0, 16.0);
+                } else {
+                    newHistConf = 0.0;
+                    resolved = spatialFallback;
+                }
+            } else {
+                newHistConf = 0.0;
+                resolved = spatialFallback;
+            }
+        } else {
+            newHistConf = 0.0;
+            resolved = spatialFallback;
+        }
+    }
+
+    imageStore(outCloudResolved, tPx, vec4(
+        sanitizeRgb(resolved.rgb, 32.0),
+        clamp(sanitizeFloat(resolved.a), 0.0, 1.0)
+    ));
+    imageStore(outCloudMeta, tPx, vec4(
+        sanitizeFloatMax(tHitKm, 16.0),
+        clamp(sanitizeFloat(newHistConf * (1.0 / 16.0)), 0.0, 1.0),
+        0.0,
+        0.0
+    ));
+}

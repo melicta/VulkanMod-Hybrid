@@ -1,0 +1,169 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} params;
+
+layout(set = 0, binding = 1) uniform sampler2D skyViewLUT;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outSkyCloudEnv;
+layout(set = 0, binding = 3) uniform sampler3D cloudMacroVol;
+layout(set = 0, binding = 4) uniform sampler2D weatherMap;
+layout(set = 0, binding = 5) uniform sampler2D beerShadowMap;
+
+// Matches cloud_shadow_bsm.comp RGBA16F layout: (frontDepth_m, totalOpticalDepth, meanSigma, baseTransmittance).
+float sampleBsmTransmittance(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, vec4 bsmBounds) {
+    if (bsmBounds.w < 0.5) {
+        return 1.0;
+    }
+    vec4 clip = bsmVP * vec4(camRelPos, 1.0);
+    if (abs(clip.w) < 1e-6) {
+        return 1.0;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float rawTrans = textureLod(bsmTex, uv, 0.0).a;
+    float safeTrans = (isnan(rawTrans) || isinf(rawTrans)) ? 1.0 : clamp(rawTrans, 0.08, 1.0);
+    float edgeMask = smoothstep(1.0, 0.85, edgeDist);
+    return mix(1.0, safeTrans, edgeMask);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outSkyCloudEnv);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    int dimMode = params.atmoFlagsAndFrame.x;
+    int atmoFlags = params.atmoFlagsAndFrame.y;
+    if (dimMode != 0) {
+        imageStore(outSkyCloudEnv, gid, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(size);
+    vec3 dir = atmoOctDecodeHemi(uv);
+
+    float sLen = length(params.visualSunDirAndElev.xyz);
+    vec3 sunDir = (sLen > 1e-5) ? (params.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
+    float camR = ATMO_BOTTOM_RADIUS_KM + max(params.groundAlbedoAndPlanetH.w, 0.002);
+
+    // Direction-space 5-tap blur avoids UV seam artifacts and suppresses fireflies
+    // for downstream GI and specular environment lookups.
+    vec3 refUp = (abs(dir.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t1 = normalize(cross(refUp, dir));
+    vec3 t2 = cross(dir, t1);
+    const float spread = 0.065;
+
+    vec3 env = textureLod(skyViewLUT, atmoSkyViewUvFromDir(dir, sunDir, camR), 0.0).rgb * 0.40;
+    env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir + t1 * spread), sunDir, camR), 0.0).rgb * 0.15;
+    env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir - t1 * spread), sunDir, camR), 0.0).rgb * 0.15;
+    env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir + t2 * spread), sunDir, camR), 0.0).rgb * 0.15;
+    env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir - t2 * spread), sunDir, camR), 0.0).rgb * 0.15;
+
+    bool cloudsActive = ((atmoFlags & 1) != 0);
+    if (cloudsActive && dir.y > 0.01) {
+        const float yMin = 220.0;
+        const float yMax = 860.0;
+        const float macroHeight = yMax - yMin;
+        float camY = params.camWorldPosAndTime.y;
+        float t0 = (yMin - camY) / dir.y;
+        float t1 = (yMax - camY) / dir.y;
+        float tEnter = max(0.0, min(t0, t1));
+        float tExit = min(3200.0, max(t0, t1));
+
+        if (tExit > tEnter) {
+            float dt = (tExit - tEnter) * (1.0 / 6.0);
+            float sunElev = params.visualSunDirAndElev.w;
+            bool isDay = (sunElev >= 0.0);
+            vec3 rawLight = isDay ? sunDir : params.visualMoonDirAndPhase.xyz;
+            vec3 lightDir = (length(rawLight) > 1e-5) ? normalize(rawLight) : vec3(0.0, 1.0, 0.0);
+            float cosTheta = dot(dir, lightDir);
+
+            vec3 skyZenith = sanitizeRgb(
+                textureLod(skyViewLUT, atmoSkyViewUvFromDir(vec3(0.0, 1.0, 0.0), sunDir, camR), 0.0).rgb,
+                16.0
+            );
+            vec3 skyLightDir = normalize(vec3(lightDir.x, max(lightDir.y, 0.06), lightDir.z));
+            vec3 skyLightSample = sanitizeRgb(
+                textureLod(skyViewLUT, atmoSkyViewUvFromDir(skyLightDir, sunDir, camR), 0.0).rgb,
+                16.0
+            );
+            vec3 directCloudLight = isDay
+                ? mix(
+                    skyLightSample * 1.8,
+                    params.sunRadianceAndTurb.rgb * vec3(1.0, 0.94, 0.86) * (0.26 * smoothstep(-0.02, 0.25, sunElev)),
+                    0.55
+                )
+                : params.moonRadianceAndEarth.rgb * (clamp(params.moonSunLightDirAndInt.w, 0.0, 1.0) * 0.65);
+
+            float miePhase = mix(0.30, clamp(phaseHG(cosTheta, 0.62), 0.0, 2.0), 0.55);
+
+            float cloudT = 1.0;
+            vec3 cloudScatter = vec3(0.0);
+            for (int i = 0; i < 6; ++i) {
+                float t = tEnter + (float(i) + 0.5) * dt;
+                vec3 camRelPos = dir * t;
+                float h = clamp((camY + camRelPos.y - yMin) / macroHeight, 0.0, 1.0);
+                vec2 mXZ = camRelPos.xz * (1.0 / 4096.0) + 0.5;
+                float borderDist = max(abs(mXZ.x - 0.5), abs(mXZ.y - 0.5)) * 2.0;
+                float macroBorder = 1.0 - smoothstep(0.85, 1.0, borderDist);
+
+                vec2 mClamped = clamp(mXZ, vec2(0.0), vec2(1.0));
+                vec4 macroVal = textureLod(cloudMacroVol, vec3(mClamped.x, h, mClamped.y), 0.0);
+                float mDens = sanitizeFloatMax(macroVal.r, 1.0);
+                float stormAO = clamp(sanitizeFloat(macroVal.a), 0.25, 1.0);
+
+                if (macroBorder < 0.99) {
+                    vec2 wUv = camRelPos.xz * (1.0 / 16384.0) + 0.5;
+                    float wCov = clamp(sanitizeFloat(textureLod(weatherMap, wUv, 0.0).r), 0.0, 1.0);
+                    float wProf = smoothstep(0.05, 0.25, h) * smoothstep(0.95, 0.45, h) * wCov * 0.55;
+                    mDens = mix(wProf, mDens, macroBorder);
+                }
+
+                if (mDens > 0.01) {
+                    float bsmT = sampleBsmTransmittance(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds);
+                    float hShade = mix(0.45, 1.0, h);
+                    vec3 stepCol = directCloudLight * (miePhase * bsmT * stormAO * hShade)
+                                 + skyZenith * ((0.45 + 0.55 * h) * stormAO * 0.72);
+                    float sigma = mDens * 0.0105;
+                    float stepT = exp(-sigma * dt);
+                    cloudScatter += cloudT * stepCol * (1.0 - stepT);
+                    cloudT *= stepT;
+                    if (cloudT < 0.04) {
+                        break;
+                    }
+                }
+            }
+
+            float horizonFade = smoothstep(0.0, 0.085, dir.y);
+            env = env * mix(1.0, cloudT, horizonFade) + cloudScatter * horizonFade;
+        }
+    }
+
+    // Gate extra upper-hemisphere overcast darkening and lightning cone so dir.y <= -0.02
+    // stays identical to skyViewLUT across ocean/valley chunk borders.
+    float upperHemi = smoothstep(-0.02, 0.14, dir.y);
+    float overcast = clamp(params.weatherGlobal.w, 0.0, 1.0);
+    float envDark = cloudsActive ? mix(1.0, 0.90, overcast) : mix(1.0, 0.58, overcast);
+    env *= mix(1.0, envDark, upperHemi);
+
+    if (upperHemi > 0.001 && (params.lightning0.w > 0.001 || params.lightning1.w > 0.001
+            || params.lightning2.w > 0.001 || params.lightning3.w > 0.001)) {
+        env += evalLightningSkyDome(dir, params.lightning0, params.lightning1, params.lightning2, params.lightning3)
+             * (0.45 * upperHemi);
+    }
+
+    imageStore(outSkyCloudEnv, gid, vec4(sanitizeRgb(env, 32.0), 1.0));
+}

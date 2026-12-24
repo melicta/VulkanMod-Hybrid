@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (push_constant) uniform NoisePC {
+    ivec4 pc; // x = mode (0 = curl128, 1 = cirrus256), y = dim
+};
+
+layout (binding = 0, rgba8) uniform writeonly image2D outNoise2D;
+
+ivec2 wrapCell2(ivec2 c, ivec2 period) {
+    return ((c % period) + period) % period;
+}
+
+uint hash21u(ivec2 cell, uint seed) {
+    uint x = uint(cell.x) * 0x9E3779B9u ^ seed;
+    uint y = uint(cell.y) * 0x85EBCA6Bu ^ (seed * 0xC2B2AE35u + 13u);
+    return hashUint(x ^ hashUint(y));
+}
+
+float gradDot2(ivec2 cell, vec2 d, uint seed) {
+    uint h = hash21u(cell, seed) & 7u;
+    vec2 g;
+    switch (h) {
+        case 0u: g = vec2( 1.0,  0.0); break;
+        case 1u: g = vec2(-1.0,  0.0); break;
+        case 2u: g = vec2( 0.0,  1.0); break;
+        case 3u: g = vec2( 0.0, -1.0); break;
+        case 4u: g = vec2( 0.70710678,  0.70710678); break;
+        case 5u: g = vec2(-0.70710678,  0.70710678); break;
+        case 6u: g = vec2( 0.70710678, -0.70710678); break;
+        default: g = vec2(-0.70710678, -0.70710678); break;
+    }
+    return dot(g, d);
+}
+
+float perlin2DPeriodic(vec2 uv, ivec2 period, uint seed) {
+    vec2 p = uv * vec2(period);
+    ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    ivec2 c00 = wrapCell2(i + ivec2(0, 0), period);
+    ivec2 c10 = wrapCell2(i + ivec2(1, 0), period);
+    ivec2 c01 = wrapCell2(i + ivec2(0, 1), period);
+    ivec2 c11 = wrapCell2(i + ivec2(1, 1), period);
+
+    float n00 = gradDot2(c00, f - vec2(0.0, 0.0), seed);
+    float n10 = gradDot2(c10, f - vec2(1.0, 0.0), seed);
+    float n01 = gradDot2(c01, f - vec2(0.0, 1.0), seed);
+    float n11 = gradDot2(c11, f - vec2(1.0, 1.0), seed);
+
+    float nx0 = mix(n00, n10, u.x);
+    float nx1 = mix(n01, n11, u.x);
+    return mix(nx0, nx1, u.y);
+}
+
+float potentialFbm2D(vec2 uv) {
+    float sum = 0.0;
+    float amp = 0.5;
+    ivec2 period = ivec2(4);
+    for (int o = 0; o < 3; ++o) {
+        sum += amp * perlin2DPeriodic(fract(uv), period, 173u + uint(o) * 41u);
+        period *= 2;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+float cirrusFbm2D(vec2 uv) {
+    float sum = 0.0;
+    float norm = 0.0;
+    float amp = 0.55;
+    ivec2 period = ivec2(4, 16);
+    for (int o = 0; o < 4; ++o) {
+        float n = perlin2DPeriodic(fract(uv), period, 313u + uint(o) * 53u);
+        float ridge = 1.0 - clamp(abs(n) * 1.65, 0.0, 1.0);
+        sum += amp * (ridge * ridge);
+        norm += amp;
+        period *= 2;
+        amp *= 0.5;
+    }
+    return (norm > 1e-6) ? clamp(sum / norm, 0.0, 1.0) : 0.0;
+}
+
+void main() {
+    int dim = max(pc.y, 1);
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(coord, ivec2(dim)))) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / float(dim);
+    vec4 outVal;
+
+    if (pc.x == 0) {
+        // Mode 0: 128^2 periodic 2D curl noise from 3-octave FBM potential via central difference.
+        float eps = 1.0 / float(dim);
+        float pR = potentialFbm2D(uv + vec2(eps, 0.0));
+        float pL = potentialFbm2D(uv - vec2(eps, 0.0));
+        float pU = potentialFbm2D(uv + vec2(0.0, eps));
+        float pD = potentialFbm2D(uv - vec2(0.0, eps));
+        float dPsiDx = (pR - pL) / (2.0 * eps);
+        float dPsiDy = (pU - pD) / (2.0 * eps);
+        vec2 curl = vec2(dPsiDy, -dPsiDx) * (1.0 / 6.0);
+        outVal = vec4(clamp(curl * 0.5 + 0.5, vec2(0.0), vec2(1.0)), 0.5, 1.0);
+    } else {
+        // Mode 1: 256^2 anisotropic domain-warped periodic Cirrus ice fibers + fibrous gap mask.
+        float wx = perlin2DPeriodic(uv, ivec2(3, 6), 449u);
+        float wy = perlin2DPeriodic(uv, ivec2(3, 6), 557u);
+        vec2 warp = vec2(wx * 0.14, wy * 0.06);
+
+        float fiberMain = cirrusFbm2D(uv + warp);
+        float fiberFine = perlin2DPeriodic(fract(uv + warp * 1.4), ivec2(8, 32), 661u);
+        float fibers = clamp(fiberMain * 0.78 + (1.0 - abs(fiberFine) * 1.6) * 0.22, 0.0, 1.0);
+
+        // Broad wispy gap mask (periodic on [0, 1)^2)
+        float macroA = perlin2DPeriodic(uv + warp * 0.5, ivec2(2, 4), 773u) * 0.75 + 0.5;
+        float macroB = perlin2DPeriodic(uv - warp * 0.35, ivec2(4, 8), 887u) * 0.75 + 0.5;
+        float gapMask = smoothstep(0.28, 0.78, clamp(macroA * 0.65 + macroB * 0.35, 0.0, 1.0));
+
+        outVal = vec4(fibers, gapMask, 0.0, 1.0);
+    }
+
+    imageStore(outNoise2D, coord, vec4(
+        sanitizeFloatMax(outVal.r, 1.0),
+        sanitizeFloatMax(outVal.g, 1.0),
+        sanitizeFloatMax(outVal.b, 1.0),
+        sanitizeFloatMax(outVal.a, 1.0)
+    ));
+}

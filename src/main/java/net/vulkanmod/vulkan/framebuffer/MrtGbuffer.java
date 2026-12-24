@@ -2,7 +2,6 @@ package net.vulkanmod.vulkan.framebuffer;
 
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.device.DeviceManager;
-import net.vulkanmod.vulkan.hybrid.NativeUpscaler;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRDynamicRendering;
@@ -47,6 +46,7 @@ public class MrtGbuffer {
     private final VulkanImage[] gNormalMat = new VulkanImage[2];
     private int normalPing = 0;
     private VulkanImage gMotion;
+    private boolean motionStorageSupported;
     private VulkanImage gEmissive;
     private VulkanImage gDepth;
     private Framebuffer framebufferProxy;
@@ -63,13 +63,13 @@ public class MrtGbuffer {
     private void createAttachments() {
         // Omit STORAGE_BIT on gAlbedo/gNormalMat/gEmissive (only sampled via COMBINED_IMAGE_SAMPLER)
         // so the GPU can enable lossless framebuffer color compression (DCC).
-        // Keep STORAGE_BIT on gMotion only when a native upscaler (FSR3/DLSS) may access it in GENERAL.
-        boolean motionNeedsStorage = NativeUpscaler.isLoaded();
+        // Enable STORAGE_BIT on gMotion whenever the format supports it for compute/upscaler interop.
+        this.motionStorageSupported = supportsStorageImage(MOTION_FORMAT);
         this.gAlbedo = createColorAttachment("G-Buffer Albedo", ALBEDO_FORMAT, false);
         this.gNormalMat[0] = createColorAttachment("G-Buffer NormalMat_0", NORMAL_MAT_FORMAT, false);
         this.gNormalMat[1] = createColorAttachment("G-Buffer NormalMat_1", NORMAL_MAT_FORMAT, false);
         this.normalPing = 0;
-        this.gMotion = createColorAttachment("G-Buffer Motion", MOTION_FORMAT, motionNeedsStorage);
+        this.gMotion = createColorAttachment("G-Buffer Motion", MOTION_FORMAT, this.motionStorageSupported);
         this.gEmissive = createColorAttachment("G-Buffer Emissive", EMISSIVE_FORMAT, false);
 
         this.gDepth = VulkanImage.builder(this.width, this.height)
@@ -265,6 +265,10 @@ public class MrtGbuffer {
 
     public VulkanImage getMotion() {
         return this.gMotion;
+    }
+
+    public boolean isMotionStorageSupported() {
+        return this.motionStorageSupported;
     }
 
     public VulkanImage getEmissive() {

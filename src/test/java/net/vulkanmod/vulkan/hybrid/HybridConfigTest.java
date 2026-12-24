@@ -461,4 +461,103 @@ class HybridConfigTest {
             HybridConfig.RT_MODE = prevMode;
         }
     }
+
+    @Test
+    void cloudQualityParseHandlesAliasesFallbacksAndPresets() {
+        assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CloudQuality.parse(null));
+        assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CloudQuality.parse(""));
+        assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CloudQuality.parse("   "));
+        assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CloudQuality.parse("unknown"));
+        assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CloudQuality.parse("balanced"));
+
+        assertEquals(HybridConfig.CloudQuality.PERFORMANCE, HybridConfig.CloudQuality.parse("perf"));
+        assertEquals(HybridConfig.CloudQuality.PERFORMANCE, HybridConfig.CloudQuality.parse("PERFORMANCE"));
+        assertEquals(HybridConfig.CloudQuality.PERFORMANCE, HybridConfig.CloudQuality.parse("  low "));
+
+        assertEquals(HybridConfig.CloudQuality.HIGH, HybridConfig.CloudQuality.parse("high"));
+        assertEquals(HybridConfig.CloudQuality.HIGH, HybridConfig.CloudQuality.parse("ULTRA"));
+
+        assertEquals(4, HybridConfig.CloudQuality.PERFORMANCE.scaleDiv);
+        assertFalse(HybridConfig.CloudQuality.PERFORMANCE.useCheckerboard);
+        assertEquals(40, HybridConfig.CloudQuality.PERFORMANCE.maxSteps);
+
+        assertEquals(2, HybridConfig.CloudQuality.BALANCED.scaleDiv);
+        assertTrue(HybridConfig.CloudQuality.BALANCED.useCheckerboard);
+        assertEquals(56, HybridConfig.CloudQuality.BALANCED.maxSteps);
+
+        assertEquals(1, HybridConfig.CloudQuality.HIGH.scaleDiv);
+        assertTrue(HybridConfig.CloudQuality.HIGH.useCheckerboard);
+        assertEquals(64, HybridConfig.CloudQuality.HIGH.maxSteps);
+    }
+
+    @Test
+    void atmosphereAndCloudConfigDefaultsMatchContract() {
+        Config config = new Config();
+        assertEquals("balanced", config.hybridCloudQuality);
+        assertTrue(config.hybridDynamicWeather);
+        assertEquals(0.0f, config.hybridCloudCoverageBias, 1e-6f);
+        assertEquals(1.8f, config.hybridSunAngularScale, 1e-6f);
+        assertTrue(config.hybridCloudShadows);
+        assertFalse(config.hybridAtmoAsync);
+    }
+
+    @Test
+    void atmosphereAndCloudSettersClampAndHandleNullFallback() {
+        HybridConfig.CloudQuality prevQuality = HybridConfig.CLOUD_QUALITY;
+        boolean prevWeather = HybridConfig.DYNAMIC_WEATHER_ENABLED;
+        float prevBias = HybridConfig.CLOUD_COVERAGE_BIAS;
+        float prevSunScale = HybridConfig.SUN_ANGULAR_SCALE;
+        boolean prevShadows = HybridConfig.CLOUD_SHADOWS_ENABLED;
+        boolean prevAsync = HybridConfig.ATMO_ASYNC_COMPUTE;
+        try {
+            HybridConfig.setCloudQuality(HybridConfig.CloudQuality.PERFORMANCE);
+            assertEquals(HybridConfig.CloudQuality.PERFORMANCE, HybridConfig.CLOUD_QUALITY);
+            HybridConfig.setCloudQuality(HybridConfig.CloudQuality.HIGH);
+            assertEquals(HybridConfig.CloudQuality.HIGH, HybridConfig.CLOUD_QUALITY);
+            HybridConfig.setCloudQuality(null);
+            assertEquals(HybridConfig.CloudQuality.BALANCED, HybridConfig.CLOUD_QUALITY);
+
+            HybridConfig.setDynamicWeatherEnabled(false);
+            assertFalse(HybridConfig.DYNAMIC_WEATHER_ENABLED);
+            HybridConfig.setDynamicWeatherEnabled(true);
+            assertTrue(HybridConfig.DYNAMIC_WEATHER_ENABLED);
+
+            HybridConfig.setCloudCoverageBias(0.25f);
+            assertEquals(0.25f, HybridConfig.CLOUD_COVERAGE_BIAS, 1e-6f);
+            HybridConfig.setCloudCoverageBias(-2.0f);
+            assertEquals(-0.5f, HybridConfig.CLOUD_COVERAGE_BIAS, 1e-6f);
+            HybridConfig.setCloudCoverageBias(2.0f);
+            assertEquals(0.5f, HybridConfig.CLOUD_COVERAGE_BIAS, 1e-6f);
+            HybridConfig.setCloudCoverageBias(Float.NaN);
+            assertEquals(0.0f, HybridConfig.CLOUD_COVERAGE_BIAS, 1e-6f);
+            HybridConfig.setCloudCoverageBias(Float.POSITIVE_INFINITY);
+            assertEquals(0.0f, HybridConfig.CLOUD_COVERAGE_BIAS, 1e-6f);
+
+            HybridConfig.setSunAngularScale(2.5f);
+            assertEquals(2.5f, HybridConfig.SUN_ANGULAR_SCALE, 1e-6f);
+            HybridConfig.setSunAngularScale(0.1f);
+            assertEquals(1.0f, HybridConfig.SUN_ANGULAR_SCALE, 1e-6f);
+            HybridConfig.setSunAngularScale(9.0f);
+            assertEquals(3.0f, HybridConfig.SUN_ANGULAR_SCALE, 1e-6f);
+            HybridConfig.setSunAngularScale(Float.NaN);
+            assertEquals(1.8f, HybridConfig.SUN_ANGULAR_SCALE, 1e-6f);
+
+            HybridConfig.setCloudShadowsEnabled(false);
+            assertFalse(HybridConfig.CLOUD_SHADOWS_ENABLED);
+            HybridConfig.setCloudShadowsEnabled(true);
+            assertTrue(HybridConfig.CLOUD_SHADOWS_ENABLED);
+
+            HybridConfig.setAtmoAsyncCompute(true);
+            assertTrue(HybridConfig.ATMO_ASYNC_COMPUTE);
+            HybridConfig.setAtmoAsyncCompute(false);
+            assertFalse(HybridConfig.ATMO_ASYNC_COMPUTE);
+        } finally {
+            HybridConfig.CLOUD_QUALITY = prevQuality;
+            HybridConfig.DYNAMIC_WEATHER_ENABLED = prevWeather;
+            HybridConfig.CLOUD_COVERAGE_BIAS = prevBias;
+            HybridConfig.SUN_ANGULAR_SCALE = prevSunScale;
+            HybridConfig.CLOUD_SHADOWS_ENABLED = prevShadows;
+            HybridConfig.ATMO_ASYNC_COMPUTE = prevAsync;
+        }
+    }
 }

@@ -21,7 +21,7 @@ struct RainRippleSlot {
     uint localXZPacked; // packUnorm2x16(fract(hitMod1024XZ * 2.0))
     uint birthTimeBits; // floatBitsToUint(birthTimeSec)
     uint hitWorldYBits; // floatBitsToUint(hitWorldY)
-    uint meta;          // bits 0..9: cellTag, 10..15: energy6 (0..63), 16: isWater, 17: valid
+    uint meta;          // bits 0..9: cellTag, 10..15: energy6 (0..63), 16: isWater, 17: valid, 18..21: biasX s4, 22..25: biasZ s4
 };
 
 uint rainRippleCellIndex(ivec2 cell) {
@@ -33,12 +33,20 @@ uint rainRippleCellTag(ivec2 cell) {
     return (uint(cell.x >> 6) & 31u) | ((uint(cell.y >> 6) & 31u) << 5u);
 }
 
-uint rainRipplePackMeta(ivec2 cell, float energyNorm, bool isWater) {
+uint rainRipplePackMeta(ivec2 cell, float energyNorm, bool isWater, vec2 dirBias) {
     uint e = uint(clamp(round(energyNorm * 63.0), 0.0, 63.0));
+    uint bx = uint(int(clamp(round(dirBias.x * 7.0), -7.0, 7.0))) & 0xFu;
+    uint bz = uint(int(clamp(round(dirBias.y * 7.0), -7.0, 7.0))) & 0xFu;
     return rainRippleCellTag(cell)
          | (e << 10u)
          | (isWater ? RAIN_RIPPLE_FLAG_WATER : 0u)
-         | RAIN_RIPPLE_FLAG_VALID;
+         | RAIN_RIPPLE_FLAG_VALID
+         | (bx << 18u)
+         | (bz << 22u);
+}
+
+uint rainRipplePackMeta(ivec2 cell, float energyNorm, bool isWater) {
+    return rainRipplePackMeta(cell, energyNorm, isWater, vec2(0.0));
 }
 
 float rainRippleUnpackEnergy(uint meta) {
@@ -100,6 +108,11 @@ vec2 evalRainImpactRippleGrad(vec2 surfMod1024XZ, float surfWorldY, float timeSe
                 // Fade very center to avoid singularity at r -> 0
                 float rFade = smoothstep(0.008, 0.035, r) * (1.0 - smoothstep(maxR * 0.75, maxR, r));
                 float amp = (forWater ? 0.34 : 0.28) * energy * fade * rFade;
+                vec2 biasVec = vec2(
+                    float(bitfieldExtract(int(slot.meta), 18, 4)),
+                    float(bitfieldExtract(int(slot.meta), 22, 4))
+                ) * (1.0 / 7.0);
+                amp *= clamp(1.0 + 0.28 * dot(diffM / r, biasVec), 0.72, 1.28);
                 grad += (diffM / r) * (dHdr * amp);
             }
         }

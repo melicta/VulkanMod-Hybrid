@@ -8,6 +8,7 @@ layout (binding = 6) uniform accelerationStructureEXT tlas;
 #include "hybrid/rt_common.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
+#include "hybrid/clouds_common.glsl"
 #include "hybrid/params.glsl"
 
 // View-aligned froxel fog: sun god-rays, ambient sky haze and the height density
@@ -27,6 +28,11 @@ layout (binding = 2) uniform sampler3D inFroxelPrev;
 layout (binding = 3, rgba16f) uniform writeonly image3D outFroxelRaw;
 layout (binding = 4) uniform usampler3D voxelOccupancy;
 layout (binding = 5) uniform sampler2D shadowMapFar;
+layout (binding = 7) uniform sampler2D beerShadowMap;
+layout (binding = 8) uniform sampler2D skyCloudEnvLUT;
+layout (binding = 9, std430) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
 
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
     if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
@@ -299,7 +305,12 @@ void main() {
         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
         float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
         float sunVis = evalShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
-        float hg = phaseHG(dot(rayDir, sunDir), 0.48) * 12.56637; // ~1.0 isotropic average
+        if (sunVis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
+            sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
+        }
+        float cosRaySun = dot(rayDir, sunDir);
+        float hg = mix(phaseHG(cosRaySun, 0.78), phaseHG(cosRaySun, 0.25), 0.35) * 12.56637;
+        hg = min(hg, 6.5);
         float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
         float skyOpen = (sunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0)
@@ -309,8 +320,24 @@ void main() {
             sunVis *= skyOpen;
         }
         density = 0.00065 + 0.0014 * heightMask;
-        sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075);
-        ambientFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor) * (0.24 + 0.36 * heightMask) * skyOpen;
+        float rainFog = 1.0 + clamp(atmo.weatherGlobal.x, 0.0, 1.0) * 1.85 + clamp(atmo.weatherGlobal.y, 0.0, 1.0) * 1.15;
+        density *= mix(1.0, rainFog, skyOpen);
+        float stormShaftDamp = mix(1.0, 0.18, clamp(atmo.weatherGlobal.w, 0.0, 1.0));
+        sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075 * stormShaftDamp);
+        vec3 baseAmbFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor);
+        if (atmo.atmoFlagsAndFrame.w > 0) {
+            vec3 horizDir = (length(rayDir.xz) > 1e-4)
+                    ? normalize(vec3(rayDir.x, 0.02, rayDir.z))
+                    : vec3(1.0, 0.02, 0.0);
+            vec3 horizonEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(horizDir), 0.0).rgb, 16.0);
+            baseAmbFog = mix(baseAmbFog, horizonEnv * 0.78, 0.82);
+        }
+        ambientFog = baseAmbFog * (0.24 + 0.36 * heightMask) * skyOpen;
+        if (skyOpen > 0.01 && (atmo.lightning0.w > 0.001 || atmo.lightning1.w > 0.001
+                || atmo.lightning2.w > 0.001 || atmo.lightning3.w > 0.001)) {
+            vec3 flashEnv = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
+            ambientFog += flashEnv * (0.55 * skyOpen);
+        }
     }
 
     ambientFog *= (1.0 + nightVision * 0.12);
@@ -332,7 +359,7 @@ void main() {
             float prevW = clamp(sqrt(clamp((prevDist - nearD) / (farD - nearD), 0.0, 1.0)), minPrevW, maxPrevW);
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
                 vec4 prevVal = texture(inFroxelPrev, vec3(prevUV, prevW));
-                currVal = mix(prevVal, currVal, 0.18);
+                currVal = mix(prevVal, currVal, 0.14);
             }
         }
     }

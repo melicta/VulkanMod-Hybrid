@@ -9,6 +9,7 @@ layout (binding = 17) uniform accelerationStructureEXT tlas;
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
+#include "hybrid/clouds_common.glsl"
 #include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -29,6 +30,7 @@ layout (binding = 8, r11f_g11f_b10f) uniform writeonly image2D outBlockIrradianc
 layout (binding = 9, rgba16ui) uniform writeonly uimage2D outResStateCurr;
 layout (binding = 10, rg32ui) uniform writeonly uimage2D outResStatsCurr;
 layout (binding = 11, r32f) uniform writeonly image2D outPrevDistHistory;
+layout (binding = 12) uniform sampler2D beerShadowMap;
 layout (binding = 13, r11f_g11f_b10f) uniform writeonly image2D outSunIrradiance;
 layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
@@ -644,6 +646,9 @@ void main() {
         sunVis = sampleShadowTent5x5(camRelPos, N, sunDir, skyLight, matId, sunColorTint);
         if (skyLight <= 0.01 && sunVis > 0.001 && isSunBlockedInVoxels(camRelPos, N, sunDir)) {
             sunVis = 0.0;
+        }
+        if (sunVis > 0.001 && params.cloudShadowBounds.w > 0.5) {
+            sunVis *= sampleBeerShadowMap(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds);
         }
         sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * (params.sunColorAndIntensity.w * sunTerm * sunVis);
     }

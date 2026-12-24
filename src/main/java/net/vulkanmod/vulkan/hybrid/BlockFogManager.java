@@ -1,7 +1,9 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -9,6 +11,7 @@ import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfoKHR;
@@ -89,6 +92,11 @@ public class BlockFogManager {
     private ImageDescriptor mOutFogDesc;
     private ImageDescriptor mShadowDesc;
     private ImageDescriptor mVoxelOccDesc;
+    private ImageDescriptor mBeerShadowDesc;
+    private StorageBufferDescriptor mAtmoParamsDesc;
+
+    private StorageBuffer dummyAtmoParams;
+    private boolean dummyAtmoParamsCleared = false;
 
     private final VulkanImage[] clearReadBatch = new VulkanImage[1];
 
@@ -176,6 +184,8 @@ public class BlockFogManager {
         this.mOutFogDesc = new ImageDescriptor(3, "image2D", "outBlockFog", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.mShadowDesc = new ImageDescriptor(4, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mVoxelOccDesc = new ImageDescriptor(5, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mBeerShadowDesc = new ImageDescriptor(6, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mAtmoParamsDesc = new StorageBufferDescriptor(7, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.marchPipeline = ComputePipeline.builder("block_fog_march")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_march.comp")
@@ -185,6 +195,8 @@ public class BlockFogManager {
                 .addImageDescriptor(this.mOutFogDesc)
                 .addImageDescriptor(this.mShadowDesc)
                 .addImageDescriptor(this.mVoxelOccDesc)
+                .addImageDescriptor(this.mBeerShadowDesc)
+                .addStorageBuffer(this.mAtmoParamsDesc)
                 .build();
     }
 
@@ -361,6 +373,20 @@ public class BlockFogManager {
             VulkanImage fallbackVolume3D,
             VoxelWorldManager voxelWorld
     ) {
+        dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld, null, null);
+    }
+
+    public void dispatchHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap
+    ) {
         if (!isMarchReady() || paramsBuf == null || gbuffer == null || shadowMap == null || shadowMap.getDepthImage() == null
                 || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
             return;
@@ -369,17 +395,62 @@ public class BlockFogManager {
         if (volImg == null) {
             return;
         }
+        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+        VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
+                : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
+                        ? atmosphereManager.getDummyWhiteBsm()
+                        : shadowMap.getDepthImage());
         this.mParamsDesc.setBuffer(paramsBuf);
         this.mDepthDesc.setImage(gbuffer.getDepth());
         this.mVolumeDesc.setImage(volImg);
         this.mOutFogDesc.setImage(this.halfFog);
         this.mShadowDesc.setImage(shadowMap.getDepthImage());
         this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.mBeerShadowDesc.setImage(bsmImg);
+        this.mAtmoParamsDesc.setBuffer(atmoBuf);
 
         int gx = HybridResourceUtil.divUp(this.giWidth, 8);
         int gy = HybridResourceUtil.divUp(this.giHeight, 8);
         this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
         this.halfFogInitialized = true;
+    }
+
+    private StorageBuffer resolveAtmoParams(VkCommandBuffer cmd, AtmosphereManager atmosphereManager, int frameIndex) {
+        if (atmosphereManager != null) {
+            StorageBuffer buf = atmosphereManager.getParamsBuffer(frameIndex);
+            if (buf != null) {
+                return buf;
+            }
+        }
+        if (this.dummyAtmoParams == null) {
+            this.dummyAtmoParams = new StorageBuffer(
+                    "Hybrid BlockFogDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+            this.dummyAtmoParamsCleared = false;
+        }
+        if (!this.dummyAtmoParamsCleared && cmd != null) {
+            vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
+            try (MemoryStack stack = stackPush()) {
+                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                b.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.dummyAtmoParams.getId())
+                        .offset(0L)
+                        .size(VK_WHOLE_SIZE);
+                VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                        .pBufferMemoryBarriers(b);
+                vkCmdPipelineBarrier2KHR(cmd, dep);
+            }
+            this.dummyAtmoParamsCleared = true;
+        }
+        return this.dummyAtmoParams;
     }
 
     private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, float value) {
@@ -474,5 +545,10 @@ public class BlockFogManager {
         this.volume = HybridResourceUtil.freeImage(this.volume);
         this.meta = HybridResourceUtil.freeImage(this.meta);
         this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
+        if (this.dummyAtmoParams != null) {
+            this.dummyAtmoParams.scheduleFree();
+            this.dummyAtmoParams = null;
+        }
+        this.dummyAtmoParamsCleared = false;
     }
 }

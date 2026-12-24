@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
@@ -147,7 +149,7 @@ class ShaderContractTest {
             );
         }
 
-        for (String name : List.of("rain_streak.fsh", "rain_splash_drop.fsh", "rain_splash_jet.fsh", "rain_sim.comp")) {
+        for (String name : List.of("rain_streak.fsh", "rain_splash_drop.fsh", "rain_splash_jet.fsh", "rain_splash_sub.fsh", "rain_sim.comp")) {
             String src = Files.readString(HYBRID_SHADERS_DIR.resolve(name));
             assertFalse(
                     Pattern.compile("\\b(bool|vec3|void|float|uvec2)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
@@ -168,15 +170,17 @@ class ShaderContractTest {
     @Test
     void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
         String src = Files.readString(PARAMS_GLSL);
-        Map<String, Integer> expected = Map.of(
-                "HYBRID_DIRECT_LIGHT_PARAMS_FIELDS", DirectLightManager.PARAMS_BYTES,
-                "HYBRID_GI_PARAMS_FIELDS", GiManager.PARAMS_BYTES,
-                "HYBRID_VOLUMETRIC_PARAMS_FIELDS", VolumetricManager.PARAMS_BYTES,
-                "HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES,
-                "HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES,
-                "HYBRID_SPECULAR_PARAMS_FIELDS", RtSpecularManager.PARAMS_BYTES,
-                "HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES,
-                "HYBRID_RAIN_PARAMS_FIELDS", RainParticleManager.PARAMS_BYTES
+        Map<String, Integer> expected = Map.ofEntries(
+                Map.entry("HYBRID_DIRECT_LIGHT_PARAMS_FIELDS", DirectLightManager.PARAMS_BYTES),
+                Map.entry("HYBRID_GI_PARAMS_FIELDS", GiManager.PARAMS_BYTES),
+                Map.entry("HYBRID_VOLUMETRIC_PARAMS_FIELDS", VolumetricManager.PARAMS_BYTES),
+                Map.entry("HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES),
+                Map.entry("HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES),
+                Map.entry("HYBRID_SPECULAR_PARAMS_FIELDS", RtSpecularManager.PARAMS_BYTES),
+                Map.entry("HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES),
+                Map.entry("HYBRID_RAIN_PARAMS_FIELDS", RainParticleManager.PARAMS_BYTES),
+                Map.entry("HYBRID_ATMOSPHERE_PARAMS_FIELDS", AtmosphereManager.PARAMS_BYTES),
+                Map.entry("HYBRID_WEATHER_PARAMS_FIELDS", WeatherSimulationManager.PARAMS_BYTES)
         );
 
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {

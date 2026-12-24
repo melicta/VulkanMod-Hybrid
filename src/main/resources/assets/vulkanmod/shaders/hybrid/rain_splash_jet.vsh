@@ -25,8 +25,11 @@ layout (location = 5) out float vViewDist;
 layout (location = 6) out float vCoverage;
 layout (location = 7) out float vIsWater;
 layout (location = 8) out float vSeed;
+layout (location = 9) out float vTiltSide;
+layout (location = 10) out float vSunSide;
+layout (location = 11) out float vQuadAspect;
 
-// Two triangles forming a vertical quad (u in [-1,1], v in [0,1]).
+// Two triangles forming a quad (u in [-1,1], v in [0,1]).
 const vec2 QUAD_CORNERS[6] = vec2[6](
     vec2(-1.0, 0.0),
     vec2( 1.0, 0.0),
@@ -47,62 +50,95 @@ void emitDegenerate() {
     vCoverage = 0.0;
     vIsWater = 0.0;
     vSeed = 0.0;
+    vTiltSide = 0.0;
+    vSunSide = 0.0;
+    vQuadAspect = 1.0;
 }
 
 void main() {
     uint eventIdx = visibleSplashJetIndices[gl_InstanceIndex];
     SplashEvent ev = splashEvents[eventIdx];
 
-    float age = ev.posAndAge.w;
-    float maxLife = max(ev.paramsAndFlags.x, 1e-4);
-    if (age < 0.0 || age > maxLife) {
+    uint surfType = rainUnpackSplashSurfType(ev.paramsAndFlags.w);
+    uint faceId = rainUnpackSplashFaceId(ev.paramsAndFlags.w);
+    if (faceId != 0u) {
         emitDegenerate();
         return;
     }
 
+    float energyScale = ev.paramsAndFlags.y;
+    float jetLife = (surfType == SPLASH_SURF_WATER) ? rainWaterAboveJetLife(energyScale) : ev.paramsAndFlags.x;
+    float age = ev.posAndAge.w;
+    if (age < 0.0 || age >= jetLife) {
+        emitDegenerate();
+        return;
+    }
+
+    vec2 vInXZ = unpackHalf2x16(ev.velAndLight.x);
+    vec2 vInYDiam = unpackHalf2x16(ev.velAndLight.y);
+    vec3 vIn = vec3(vInXZ.x, vInYDiam.x, vInXZ.y);
+    vec2 ambRG = unpackHalf2x16(ev.velAndLight.z);
+    vec2 ambBSun = unpackHalf2x16(ev.velAndLight.w);
+    vec3 ambLocal = max(vec3(ambRG, ambBSun.x), vec3(0.0));
+    float sunVis = clamp(ambBSun.y, 0.0, 1.0);
+
     vec3 base = ev.posAndAge.xyz;
-    float energyScale = clamp(ev.paramsAndFlags.y, 0.35, 2.0);
     float seed = ev.paramsAndFlags.z;
-    uint surfType = uint(floor(ev.paramsAndFlags.w + 0.5));
     bool isWater = (surfType == SPLASH_SURF_WATER);
     float surfScale = isWater ? 1.0 : 0.65;
+    float eScale = clamp(energyScale, 0.35, 2.0);
+    float eNorm = clamp((energyScale - 0.55) / 1.10, 0.0, 1.0);
 
-    // Strictly vertical +Y Worthington micro-jet axis (NEVER tilt with camUp!).
-    const vec3 upAxis = vec3(0.0, 1.0, 0.0);
-    vec2 toCamRaw = params.eyeCamRelAndFov.xz - base.xz;
-    float hLen = length(toCamRaw);
-    vec2 toCamXZ = (hLen > 1e-4) ? (toCamRaw / hLen) : vec2(0.0, 1.0);
-    vec3 rightAxis = vec3(-toCamXZ.y, 0.0, toCamXZ.x);
+    // Oblique Worthington jet tilt & downwind offset.
+    float vN = max(-vIn.y, 0.1);
+    float vH = length(vIn.xz);
+    vec2 dirH = (vH > 1e-3) ? (vIn.xz / vH) : vec2(1.0, 0.0);
+    float alpha = atan(vH, vN);
+    float slant = smoothstep(0.08, 1.15, vH / max(vN, 0.5));
+    float tiltRad = clamp(alpha * (isWater ? 0.48 : 0.36) + (fract(seed * 13.37) - 0.5) * radians(6.0), 0.0, radians(28.0));
+    vec3 jetAxis = normalize(vec3(dirH.x * sin(tiltRad), cos(tiltRad), dirH.y * sin(tiltRad)));
+    vec3 baseOff = base + vec3(dirH.x, 0.0, dirH.y) * ((0.018 + 0.024 * slant) * clamp(energyScale, 0.6, 1.3));
 
-    float viewDist = max(length(params.eyeCamRelAndFov.xyz - base), 0.15);
-    float peakHeight = mix(0.024, 0.054, seed) * energyScale * surfScale;
-    float physRadius = mix(0.0030, 0.0058, fract(seed * 7.13 + 0.29)) * energyScale * surfScale;
+    vec3 toJet = baseOff - params.eyeCamRelAndFov.xyz;
+    float viewDist = max(length(toJet), 0.15);
+    vec3 viewDir = toJet / viewDist;
+    vec3 rCross = cross(viewDir, jetAxis);
+    vec3 rightAxis = (dot(rCross, rCross) > 1e-5) ? normalize(rCross) : normalize(params.camRightAndNear.xyz);
+
+    // Slender photographic stem without artificial 0.45 coverage floor.
+    float peakHeight = mix(0.024, 0.054, seed) * eScale * surfScale;
+    float slantHeightScale = mix(1.0, 0.72, smoothstep(0.65, 1.0, slant));
+    peakHeight *= slantHeightScale;
+    float physRadius = mix(0.0014, 0.0028, eNorm) * clamp(energyScale, 0.65, 1.35) * surfScale;
 
     float tanHalfFovY = max(params.eyeCamRelAndFov.w, 0.1);
     float displayH = max(params.displaySizeAndJitter.y, 1.0);
     float pixelWorldSize = (2.0 * viewDist * tanHalfFovY) / displayH;
-    float minHalfWidth = pixelWorldSize * 1.15;
+    float minHalfWidth = pixelWorldSize * 0.90;
     float halfWidth = max(physRadius, minHalfWidth);
-    float rawCov = clamp(physRadius / halfWidth, 0.45, 1.0);
-    float coverage = mix(rawCov, sqrt(rawCov), 0.50);
+    float rawCov = clamp(physRadius / max(halfWidth, 1e-5), 0.08, 1.0);
+    float coverage = mix(rawCov, sqrt(rawCov), 0.35);
 
-    // Extra vertical headroom above peakHeight so the pinched-off rising bead fits inside [0, 1].
+    // Extra headroom above peakHeight so the pinched-off rising bead fits inside [0, 1].
     float quadHeight = peakHeight * 1.25;
+    float quadHalfW = halfWidth * 1.25;
     vec2 corner = QUAD_CORNERS[gl_VertexIndex];
-    vec3 vertPos = base + rightAxis * (corner.x * halfWidth * 1.45) + upAxis * (corner.y * quadHeight);
+    vec3 vertPos = baseOff + rightAxis * (corner.x * quadHalfW) + jetAxis * (corner.y * quadHeight);
 
     gl_Position = params.currUnjitteredVP * vec4(vertPos, 1.0);
 
-    vec2 lightRG = unpackHalf2x16(floatBitsToUint(ev.windAndLight.z));
-    vec2 lightBS = unpackHalf2x16(floatBitsToUint(ev.windAndLight.w));
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
 
     vUv = corner;
     vPosCamRel = vertPos;
-    vLifeNorm = clamp(age / maxLife, 0.0, 1.0);
-    vAmbLocal = max(vec3(lightRG, lightBS.x), vec3(0.0));
-    vSunVis = clamp(lightBS.y, 0.0, 1.0);
+    vLifeNorm = clamp(age / max(jetLife, 1e-4), 0.0, 1.0);
+    vAmbLocal = ambLocal;
+    vSunVis = sunVis;
     vViewDist = viewDist;
     vCoverage = coverage;
     vIsWater = isWater ? 1.0 : 0.0;
     vSeed = seed;
+    vTiltSide = dot(rightAxis, vec3(dirH.x, 0.0, dirH.y)) * sin(tiltRad);
+    vSunSide = clamp(dot(rightAxis, sunDir), -1.0, 1.0);
+    vQuadAspect = quadHalfW / max(quadHeight, 1e-4);
 }

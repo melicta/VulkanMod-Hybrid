@@ -19,6 +19,7 @@ import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import net.vulkanmod.vulkan.hybrid.SvgfDenoiserManager;
 import net.vulkanmod.vulkan.hybrid.VoxelWorldManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
@@ -78,6 +79,8 @@ public final class RtSpecularManager {
     private StorageBuffer specTileList;
     private StorageBuffer specTileFlags;
     private StorageBuffer specIndirectArgs;
+    private StorageBuffer dummyAtmoParams;
+    private boolean dummyAtmoParamsCleared = false;
     private boolean indirectArgsInitialized = false;
 
     private boolean dummyZeroCleared = false;
@@ -123,7 +126,7 @@ public final class RtSpecularManager {
     private ImageDescriptor tEmissiveDesc;
     private ImageDescriptor tSunIrrDesc;
     private ImageDescriptor tDenoisedIrrDesc;
-    private ImageDescriptor tShadowDesc;
+    private ImageDescriptor tSkyCloudEnvDesc;
     private ImageDescriptor tVoxelOccDesc;
     private ImageDescriptor tVoxelAlbedoDesc;
     private ImageDescriptor tIrcDesc;
@@ -136,6 +139,8 @@ public final class RtSpecularManager {
     private ImageDescriptor tBlockAtlasDesc;
     private StorageBufferDescriptor tSharcKeysDesc;
     private StorageBufferDescriptor tSharcResolvedDesc;
+    private ImageDescriptor tBeerShadowDesc;
+    private StorageBufferDescriptor tAtmoParamsDesc;
 
     private ComputePipeline denoisePipeline;
     private StorageBufferDescriptor dParamsDesc;
@@ -170,6 +175,10 @@ public final class RtSpecularManager {
         updateDimensions(renderW, renderH);
         this.dummyZero = createClearableTarget("Hybrid SpecDummyZero", 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, false);
         this.dummyZeroCleared = false;
+        this.dummyAtmoParams = new StorageBuffer(
+                "Hybrid SpecDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+        this.dummyAtmoParamsCleared = false;
 
         createHalfTargets();
         this.paramsBuffers = new PerFrameParamBuffer("Hybrid SpecularParams", PARAMS_BYTES, framesNum);
@@ -273,7 +282,7 @@ public final class RtSpecularManager {
         this.tEmissiveDesc = new ImageDescriptor(6, "sampler2D", "gEmissive", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tSunIrrDesc = new ImageDescriptor(7, "sampler2D", "sunIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tDenoisedIrrDesc = new ImageDescriptor(8, "sampler2D", "denoisedIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tShadowDesc = new ImageDescriptor(9, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tSkyCloudEnvDesc = new ImageDescriptor(9, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tVoxelOccDesc = new ImageDescriptor(10, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tVoxelAlbedoDesc = new ImageDescriptor(11, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tIrcDesc = new ImageDescriptor(12, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -286,6 +295,8 @@ public final class RtSpecularManager {
         this.tBlockAtlasDesc = new ImageDescriptor(19, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tSharcKeysDesc = new StorageBufferDescriptor(20, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tSharcResolvedDesc = new StorageBufferDescriptor(21, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tBeerShadowDesc = new ImageDescriptor(22, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tAtmoParamsDesc = new StorageBufferDescriptor(23, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.dDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -356,14 +367,16 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.tEmissiveDesc)
                 .addImageDescriptor(this.tSunIrrDesc)
                 .addImageDescriptor(this.tDenoisedIrrDesc)
-                .addImageDescriptor(this.tShadowDesc)
+                .addImageDescriptor(this.tSkyCloudEnvDesc)
                 .addImageDescriptor(this.tVoxelOccDesc)
                 .addImageDescriptor(this.tVoxelAlbedoDesc)
                 .addImageDescriptor(this.tIrcDesc)
                 .addImageDescriptor(this.tOutSpecRawDesc)
                 .addImageDescriptor(this.tHizDepthDesc)
                 .addImageDescriptor(this.tVoxelSupermaskDesc)
-                .addStorageBuffer(this.tTileListDesc);
+                .addStorageBuffer(this.tTileListDesc)
+                .addImageDescriptor(this.tBeerShadowDesc)
+                .addStorageBuffer(this.tAtmoParamsDesc);
 
         if (useRt) {
             traceBuilder
@@ -462,15 +475,27 @@ public final class RtSpecularManager {
     }
 
     public void ensureDummyZeroCleared(VkCommandBuffer cmd) {
-        if (cmd == null || this.dummyZeroCleared || this.dummyZero == null) {
+        if (cmd == null) {
+            return;
+        }
+        boolean clearDummyZero = !this.dummyZeroCleared && this.dummyZero != null;
+        boolean clearDummyAtmo = !this.dummyAtmoParamsCleared && this.dummyAtmoParams != null;
+        if (!clearDummyZero && !clearDummyAtmo) {
             return;
         }
         try (MemoryStack stack = stackPush()) {
-            this.dummyClearBatch[0] = this.dummyZero;
-            clearImagesToZero(cmd, stack, this.dummyClearBatch);
-            VulkanImage.batchTransitionToShaderRead(stack, cmd, this.dummyClearBatch);
+            if (clearDummyZero) {
+                this.dummyClearBatch[0] = this.dummyZero;
+                clearImagesToZero(cmd, stack, this.dummyClearBatch);
+                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.dummyClearBatch);
+                this.dummyZeroCleared = true;
+            }
+            if (clearDummyAtmo) {
+                vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
+                RtBufferUtil.barrierTransferToComputeBuffer(stack, cmd);
+                this.dummyAtmoParamsCleared = true;
+            }
         }
-        this.dummyZeroCleared = true;
     }
 
     public boolean prepareParams(
@@ -679,7 +704,28 @@ public final class RtSpecularManager {
             LightGridManager lightGrid,
             GiManager gi,
             RtAccelerationManager rtManager,
-            SharcRadianceCache sharcCache
+            SharcRadianceCache sharcCache,
+            VulkanImage skyCloudEnvLUT
+    ) {
+        render(cmd, frameIndex, gbuffer, directLight, svgf, shadowMap, voxelWorld, lightGrid,
+                gi, rtManager, sharcCache, skyCloudEnvLUT, null, null);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            GiManager gi,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap
     ) {
         if (!isActive() || !this.preparedThisFrame) {
             this.preparedThisFrame = false;
@@ -768,7 +814,7 @@ public final class RtSpecularManager {
             this.tEmissiveDesc.setImage(gbuffer.getEmissive());
             this.tSunIrrDesc.setImage(directLight.getSunIrradiance());
             this.tDenoisedIrrDesc.setImage(svgf.getDenoisedIrradiance());
-            this.tShadowDesc.setImage(shadowMap.getDepthImage());
+            this.tSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : this.dummyZero);
             this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.tVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.tIrcDesc.setImage(gi.getIrcReadImage());
@@ -776,6 +822,15 @@ public final class RtSpecularManager {
             this.tHizDepthDesc.setImage(this.hizDepth);
             this.tVoxelSupermaskDesc.setImage(voxelWorld.getVoxelSupermask());
             this.tTileListDesc.setBuffer(this.specTileList);
+            StorageBuffer atmoBuf = (atmosphereManager != null && atmosphereManager.getParamsBuffer(frameIndex) != null)
+                    ? atmosphereManager.getParamsBuffer(frameIndex)
+                    : this.dummyAtmoParams;
+            VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
+                    : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
+                            ? atmosphereManager.getDummyWhiteBsm()
+                            : this.dummyZero);
+            this.tBeerShadowDesc.setImage(bsmImg);
+            this.tAtmoParamsDesc.setBuffer(atmoBuf);
 
             if (this.pipelinesUseRt) {
                 long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
@@ -1027,5 +1082,10 @@ public final class RtSpecularManager {
         freeHalfTargets();
         this.dummyZero = HybridResourceUtil.freeImage(this.dummyZero);
         this.dummyZeroCleared = false;
+        if (this.dummyAtmoParams != null) {
+            this.dummyAtmoParams.scheduleFree();
+            this.dummyAtmoParams = null;
+        }
+        this.dummyAtmoParamsCleared = false;
     }
 }

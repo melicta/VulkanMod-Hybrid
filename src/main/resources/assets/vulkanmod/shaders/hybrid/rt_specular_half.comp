@@ -21,6 +21,8 @@ layout (binding = 17) uniform accelerationStructureEXT tlas;
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
 #include "hybrid/atmosphere.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+#include "hybrid/clouds_common.glsl"
 #include "hybrid/specular_common.glsl"
 #include "hybrid/params.glsl"
 
@@ -54,7 +56,7 @@ layout (binding = 5) uniform sampler2D gAlbedo;
 layout (binding = 6) uniform sampler2D gEmissive;
 layout (binding = 7) uniform sampler2D sunIrradiance;
 layout (binding = 8) uniform sampler2D denoisedIrradiance;
-layout (binding = 9) uniform sampler2D shadowMap;
+layout (binding = 9) uniform sampler2D skyCloudEnvLUT;
 layout (binding = 10) uniform usampler3D voxelOccupancy;
 layout (binding = 11) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 12) uniform sampler3D inIrc;
@@ -70,6 +72,10 @@ layout (binding = 16, std430) readonly buffer SpecTileListBuf {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 layout (binding = RT_ATLAS_BINDING) uniform sampler2D blockAtlas;
 #endif
+layout (binding = 22) uniform sampler2D beerShadowMap;
+layout (binding = 23, std430) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
 
 const float SPEC_MAX_DIST = 160.0;
 const float SSR_MAX_DIST = 48.0;
@@ -106,10 +112,7 @@ vec3 evalSpecularMiss(vec3 originTlas, vec3 R, float skyLight, int dimMode) {
     if (!openToSky) {
         return caveDark;
     }
-    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    vec3 sky = evalOverworldSkyColor(
-        R, sunDir, params.sunColorAndIntensity.rgb,
-        params.sunDirAndElev.w, params.sunColorAndIntensity.w)
+    vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(R), 0.0).rgb
         * mix(1.0, 0.72, clamp(params.voxelCamOffset.w, 0.0, 1.0));
     return mix(caveDark, sky, skyScale);
 }
@@ -570,6 +573,9 @@ void traceVoxelSpecularFallback(
             : max(dot(surfN, sunDir), 0.0);
         if (ndotl > 0.0) {
             float vis = traceVoxelSunVis(hitP + surfN * 0.08, hitVoxel, sunDir, originMod);
+            if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
+                vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitP - params.voxelCamOffset.xyz, atmo.cloudShadowBounds);
+            }
             float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
             directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
         }
@@ -796,6 +802,9 @@ void main() {
                         float vis = rtIsOccludedOpaque(
                             hitTlas + surfN * 0.06, sunDir,
                             0.005, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                        if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
+                            vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
+                        }
                         float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
                         directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
                     }
@@ -829,6 +838,9 @@ void main() {
                             hitTlas + surfN * 0.10, sunDir,
                             0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
                         float vis = sunOcc ? 0.0 : 1.0;
+                        if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
+                            vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
+                        }
                         float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
                         directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
                     }

@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D outLunarMap;
+
+float lunarHash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+vec3 lunarHash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float lunarValueNoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+
+    float n000 = lunarHash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = lunarHash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = lunarHash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = lunarHash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = lunarHash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = lunarHash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = lunarHash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = lunarHash31(i + vec3(1.0, 1.0, 1.0));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+float lunarFbm5(vec3 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        sum += amp * lunarValueNoise3(p);
+        norm += amp;
+        p = p * 2.07 + vec3(13.1, 7.7, 5.3);
+        amp *= 0.5;
+    }
+    return sum / max(norm, 1e-6);
+}
+
+// Multi-scale Worley craters with raised rims and subtle central peak on major basins.
+// Returns vec2(heightDelta, albedoDelta).
+vec2 lunarCraterOctave(vec3 sp, float freq, float depth, float rimHeight, bool centralPeak) {
+    vec3 p = sp * freq;
+    vec3 cell = floor(p);
+    float h = 0.0;
+    float a = 0.0;
+
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 nc = cell + vec3(float(dx), float(dy), float(dz));
+                vec3 rnd = lunarHash33(nc);
+                // Skip some cells so crater distribution looks organic rather than tiled.
+                if (rnd.z < 0.35) {
+                    continue;
+                }
+                vec3 center = nc + 0.15 + 0.70 * rnd;
+                float radius = mix(0.24, 0.56, fract(rnd.x * 7.31 + rnd.y * 3.17));
+                float d = length(p - center);
+                float t = d / max(radius, 1e-4);
+                if (t >= 1.35) {
+                    continue;
+                }
+
+                // Parabolic bowl
+                float bowlT = clamp(t / 0.85, 0.0, 1.0);
+                float bowl = -(1.0 - bowlT * bowlT) * depth;
+
+                // Raised ejecta rim peaking around t = 0.96
+                float rimDist = (t - 0.96) / 0.28;
+                float rim = exp(-rimDist * rimDist) * rimHeight;
+
+                // Subtle central peak for largest impact basins
+                float peak = 0.0;
+                if (centralPeak && radius > 0.42 && t < 0.26) {
+                    float pt = 1.0 - t / 0.26;
+                    peak = pt * pt * (depth * 0.28);
+                }
+
+                float cHeight = bowl + rim + peak;
+                h += cHeight;
+                // Slightly brighter rim/ejecta and slightly darker crater floor
+                a += rim * 0.45 - max(-bowl, 0.0) * 0.18;
+            }
+        }
+    }
+    return vec2(h, a);
+}
+
+vec3 discToSphere(vec2 p) {
+    float r2 = dot(p, p);
+    vec2 pc = (r2 > 1.0) ? (p / sqrt(r2)) : p;
+    float z = sqrt(max(1.0 - dot(pc, pc), 0.0));
+    return normalize(vec3(pc, z));
+}
+
+// Returns vec2(height, albedo) in raw procedural units.
+vec2 evalLunarSurface(vec2 p) {
+    vec3 sp = discToSphere(p);
+
+    // Domain-warped 5-octave FBM separates dark basaltic Maria from bright Highlands
+    vec3 warp = vec3(
+        lunarFbm5(sp * 2.1 + vec3(2.4, 1.1, 4.7)),
+        lunarFbm5(sp * 2.1 + vec3(5.3, 3.8, 0.9)),
+        lunarFbm5(sp * 2.1 + vec3(1.7, 6.2, 2.3))
+    );
+    float mareField = lunarFbm5(sp * 1.85 + (warp - 0.5) * 0.95);
+    // Bias maria distribution toward realistic asymmetric near-side pattern
+    float nearBias = 0.12 * sp.x + 0.10 * sp.y - 0.06 * (sp.x * sp.y);
+    float mareMask = smoothstep(0.42, 0.58, mareField + nearBias);
+
+    float micro = lunarFbm5(sp * 11.5 + vec3(9.2, 3.7, 4.1)) - 0.5;
+
+    // Maria ~0.28 stored, Highlands ~0.72 stored
+    float albedo = mix(0.28, 0.72, mareMask) + micro * 0.11;
+    float height = mareMask * 0.16 + micro * 0.06;
+
+    // 3 scales of Worley impact craters
+    vec2 c0 = lunarCraterOctave(sp + vec3(0.12, -0.07, 0.03), 3.6, 0.34, 0.16, true);
+    vec2 c1 = lunarCraterOctave(sp + vec3(-0.31, 0.24, 0.17), 7.8, 0.20, 0.095, false);
+    vec2 c2 = lunarCraterOctave(sp + vec3(0.57, -0.43, 0.29), 15.5, 0.10, 0.05, false);
+
+    height += c0.x + c1.x + c2.x;
+    albedo += c0.y + c1.y + c2.y;
+
+    return vec2(height, clamp(albedo, 0.14, 0.94));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outLunarMap);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(size);
+    vec2 p = uv * 2.0 - 1.0;
+
+    vec2 center = evalLunarSurface(p);
+    float eps = 1.5 / float(max(size.x, 1));
+    float hx = evalLunarSurface(p + vec2(eps, 0.0)).x - evalLunarSurface(p - vec2(eps, 0.0)).x;
+    float hy = evalLunarSurface(p + vec2(0.0, eps)).x - evalLunarSurface(p - vec2(0.0, eps)).x;
+
+    const float normalStrength = 2.6;
+    vec3 n = normalize(vec3(-hx * normalStrength, -hy * normalStrength, 1.0));
+
+    float outR = sanitizeFloatMax(center.y, 1.0);
+    float outG = sanitizeFloatMax(n.x * 0.5 + 0.5, 1.0);
+    float outB = sanitizeFloatMax(n.y * 0.5 + 0.5, 1.0);
+    float outA = sanitizeFloatMax(center.x * 0.85 + 0.5, 1.0);
+
+    imageStore(outLunarMap, gid, vec4(outR, outG, outB, outA));
+}

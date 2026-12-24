@@ -34,9 +34,54 @@ const uint SPLASH_SURF_FOLIAGE_DRIP = 4u;
 
 struct SplashEvent {
     vec4 posAndAge;       // xyz = posCamRel (m), w = ageSec (starts at -dt for 0-frame lockstep with RippleGridBuf)
-    vec4 paramsAndFlags;  // x = maxLifeSec, y = energyScale [0.6..1.4], z = seedNorm [0,1], w = surfaceType (0=hard,1=soft,2=water,3=puddle,4=foliageDrip)
-    vec4 windAndLight;    // x = windX, y = windZ, z = uintBitsToFloat(packHalf2x16(ambLocal.rg)), w = uintBitsToFloat(packHalf2x16(vec2(ambLocal.b, sunVis)))
+    vec4 paramsAndFlags;  // x = maxLifeSec, y = energyScale [0.55..1.65], z = seedNorm [0,1],
+                          // w = uintBitsToFloat(packedFlags):
+                          //     bits 0..3: surfType (0..4)
+                          //     bits 4..6: faceId (0=+Y, 1=+X, 2=-X, 3=+Z, 4=-Z)
+                          //     bits 7..14: waterDepthByte (0..255 -> 0..3.2 m clear water depth)
+    uvec4 velAndLight;    // x = packHalf2x16(clamp(impactVel.xz, -32.0, 32.0))
+                          // y = packHalf2x16(vec2(clamp(impactVel.y, -32.0, 0.0), clamp(diamMm, 0.45, 4.6)))
+                          // z = packHalf2x16(ambLocal.rg)
+                          // w = packHalf2x16(vec2(ambLocal.b, sunVis))
 };
+
+float rainPackSplashFlags(uint surfType, uint faceId, float waterDepthM) {
+    uint dByte = uint(clamp(round(waterDepthM * (255.0 / 3.2)), 0.0, 255.0));
+    uint packed = (surfType & 0xFu) | ((faceId & 0x7u) << 4u) | (dByte << 7u);
+    return uintBitsToFloat(packed);
+}
+
+uint rainUnpackSplashSurfType(float w) {
+    return floatBitsToUint(w) & 0xFu;
+}
+
+uint rainUnpackSplashFaceId(float w) {
+    return (floatBitsToUint(w) >> 4u) & 0x7u;
+}
+
+float rainUnpackSplashWaterDepth(float w) {
+    return float((floatBitsToUint(w) >> 7u) & 0xFFu) * (3.2 / 255.0);
+}
+
+vec3 rainFaceNormal(uint faceId) {
+    if (faceId == 1u) return vec3(1.0, 0.0, 0.0);
+    if (faceId == 2u) return vec3(-1.0, 0.0, 0.0);
+    if (faceId == 3u) return vec3(0.0, 0.0, 1.0);
+    if (faceId == 4u) return vec3(0.0, 0.0, -1.0);
+    return vec3(0.0, 1.0, 0.0);
+}
+
+float rainWaterAboveDropLife(float energyScale) {
+    return mix(0.10, 0.17, clamp((energyScale - 0.55) / 1.10, 0.0, 1.0));
+}
+
+float rainWaterAboveJetLife(float energyScale) {
+    return mix(0.10, 0.16, clamp((energyScale - 0.55) / 1.10, 0.0, 1.0));
+}
+
+bool rainIsCameraUnderwater(ivec4 flagsAndFrame) {
+    return (uint(flagsAndFrame.w) & (1u << 16u)) != 0u;
+}
 
 // Encoding/decoding of auxAndState.w: 0.0 = dormant, (1.0 + lod) = alive in shell `lod`.
 bool rainIsAlive(float stateVal) {
@@ -214,6 +259,66 @@ float rainEvalDirEmitterWeight(vec3 emitterPosCellSpace, vec3 dirToTarget) {
     // Soft omnidirectional scattering for suspended falling raindrops (slight floor).
     float w = 0.72 + 0.28 * abs(dirToTarget.y);
     return w;
+}
+
+// Hue-preserving luminance/peak soft HDR knee (keeps lava orange, soul cyan, portal magenta saturated under AgX).
+vec3 rainSoftKnee(vec3 rgb, float k) {
+    vec3 c = max(rgb, vec3(0.0));
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float peak = max(c.r, max(c.g, c.b));
+    float m = max(lum, peak * 0.35);
+    return (m > 1e-6) ? (c / (1.0 + m * k)) : vec3(0.0);
+}
+
+// World-anchored BlockFogVolume trilinear lookup with mandatory toroidal edgeFade (prevents LOD2 wrap).
+vec3 rainSampleBlockFogField(sampler3D bfVol, vec3 bfAnchor, vec3 posCamRel) {
+    vec3 margin = vec3(29.0, 13.5, 29.0) - abs(posCamRel);
+    float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
+    if (edgeFade <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 q = bfAnchor + posCamRel * 2.0;
+    vec3 bfUv = vec3(q.x * (1.0 / 128.0), q.y * (1.0 / 64.0), q.z * (1.0 / 128.0));
+    vec3 col = texture(bfVol, bfUv).rgb;
+    if (any(isnan(col)) || any(isinf(col))) {
+        return vec3(0.0);
+    }
+    return max(col, vec3(0.0)) * edgeFade;
+}
+
+// Lightweight 2/3-tap front volumetric block-fog haze march (conserves haze between camera and drop/splash).
+vec3 rainMarchFrontBlockFog(
+    sampler3D bfVol,
+    vec3 bfAnchor,
+    float calib,
+    vec3 rayOrigin,
+    vec3 rayDir,
+    float dist,
+    float camWorldY,
+    bool underwaterMedia,
+    int taps
+) {
+    if (calib <= 0.0 || dist <= 0.05) {
+        return vec3(0.0);
+    }
+    float tEnd = min(dist, 32.0);
+    int n = max(taps, 1);
+    float dt = tEnd / float(n);
+    float stepCalib = underwaterMedia ? (calib * 0.85) : calib;
+    float inv4Pi = 0.0795774715;
+    vec3 accum = vec3(0.0);
+    float transmittance = 1.0;
+    for (int i = 0; i < n; i++) {
+        vec3 p = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
+        float worldY = camWorldY + p.y;
+        float density = underwaterMedia
+                ? 0.020
+                : (0.00065 + 0.0014 * exp(-max(worldY - 62.0, 0.0) * 0.045));
+        vec3 field = rainSampleBlockFogField(bfVol, bfAnchor, p);
+        accum += transmittance * field * (density * dt * inv4Pi * stepCalib);
+        transmittance *= exp(-density * dt);
+    }
+    return accum;
 }
 
 #endif

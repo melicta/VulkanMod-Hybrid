@@ -7,8 +7,10 @@ import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -18,11 +20,14 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
 
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -62,6 +67,9 @@ public class GiManager {
     private ImageDescriptor iVoxelMaskDesc;
     private ImageDescriptor iShadowDesc;
     private ImageDescriptor iIoIrcDesc;
+    private ImageDescriptor iSkyCloudEnvDesc;
+    private ImageDescriptor iBeerShadowDesc;
+    private StorageBufferDescriptor iAtmoParamsDesc;
     private AccelerationStructureDescriptor iTlasDesc;
     private StorageBufferDescriptor iSectionMetaDesc;
 
@@ -81,6 +89,9 @@ public class GiManager {
     private ImageDescriptor gVoxelMaskDesc;
     private ImageDescriptor gIrcDesc;
     private ImageDescriptor gOutGiDesc;
+    private ImageDescriptor gSkyCloudEnvDesc;
+    private ImageDescriptor gBeerShadowDesc;
+    private StorageBufferDescriptor gAtmoParamsDesc;
     private AccelerationStructureDescriptor gTlasDesc;
     private StorageBufferDescriptor gSectionMetaDesc;
     private ImageDescriptor gBlockAtlasDesc;
@@ -98,6 +109,9 @@ public class GiManager {
 
     private final VulkanImage[] prefilterReadBatch = new VulkanImage[1];
     private final VulkanImage[] prefilterWriteBatch = new VulkanImage[1];
+
+    private StorageBuffer dummyAtmoParams;
+    private boolean dummyAtmoParamsCleared = false;
 
     private int frameCounter = 0;
     private boolean hasIrcHistory = false;
@@ -159,6 +173,9 @@ public class GiManager {
         this.iVoxelMaskDesc = new ImageDescriptor(5, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iShadowDesc = new ImageDescriptor(6, "sampler2D", "shadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iIoIrcDesc = new ImageDescriptor(8, "image3D", "ioIrc", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.iSkyCloudEnvDesc = new ImageDescriptor(10, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.iBeerShadowDesc = new ImageDescriptor(11, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.iAtmoParamsDesc = new StorageBufferDescriptor(12, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         buildIrcPipeline();
 
         this.gParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -176,6 +193,9 @@ public class GiManager {
         this.gVoxelMaskDesc = new ImageDescriptor(11, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gIrcDesc = new ImageDescriptor(12, "sampler3D", "inIrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gOutGiDesc = new ImageDescriptor(13, "image2D", "outGiDiffuseHalf", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.gSkyCloudEnvDesc = new ImageDescriptor(20, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.gBeerShadowDesc = new ImageDescriptor(21, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.gAtmoParamsDesc = new StorageBufferDescriptor(22, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         buildDiffusePipeline();
 
         this.pParamsDesc = new StorageBufferDescriptor(0, "PrefilterParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -210,7 +230,10 @@ public class GiManager {
                 .addImageDescriptor(this.iVoxelAlbedoDesc)
                 .addImageDescriptor(this.iVoxelMaskDesc)
                 .addImageDescriptor(this.iShadowDesc)
-                .addImageDescriptor(this.iIoIrcDesc);
+                .addImageDescriptor(this.iIoIrcDesc)
+                .addImageDescriptor(this.iSkyCloudEnvDesc)
+                .addImageDescriptor(this.iBeerShadowDesc)
+                .addStorageBuffer(this.iAtmoParamsDesc);
         if (useRt) {
             this.iTlasDesc = new AccelerationStructureDescriptor(7, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.iSectionMetaDesc = new StorageBufferDescriptor(9, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -249,7 +272,10 @@ public class GiManager {
                 .addImageDescriptor(this.gVoxelAlbedoDesc)
                 .addImageDescriptor(this.gVoxelMaskDesc)
                 .addImageDescriptor(this.gIrcDesc)
-                .addImageDescriptor(this.gOutGiDesc);
+                .addImageDescriptor(this.gOutGiDesc)
+                .addImageDescriptor(this.gSkyCloudEnvDesc)
+                .addImageDescriptor(this.gBeerShadowDesc)
+                .addStorageBuffer(this.gAtmoParamsDesc);
         if (useRt) {
             this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -364,12 +390,32 @@ public class GiManager {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
-            RtAccelerationManager rtManager
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT
+    ) {
+        dispatchIrcUpdate(cmd, frameIndex, shadowMap, voxelWorld, lightGrid, rtManager, skyCloudEnvLUT, null, null);
+    }
+
+    public void dispatchIrcUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
+        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+        VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
+                : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
+                        ? atmosphereManager.getDummyWhiteBsm()
+                        : shadowMap.getDepthImage());
         this.iParamsDesc.setBuffer(paramsBuf);
         this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.iLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
@@ -378,6 +424,9 @@ public class GiManager {
         this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.iShadowDesc.setImage(shadowMap.getDepthImage());
         this.iIoIrcDesc.setImage(this.ircVolume);
+        this.iSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.iBeerShadowDesc.setImage(bsmImg);
+        this.iAtmoParamsDesc.setBuffer(atmoBuf);
         if (this.iTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -408,13 +457,38 @@ public class GiManager {
             RtAccelerationManager rtManager,
             SharcRadianceCache sharcCache,
             VulkanImage directIrradiance,
-            VulkanImage blockIrradiance
+            VulkanImage blockIrradiance,
+            VulkanImage skyCloudEnvLUT
+    ) {
+        dispatchDiffuseAndPrefilter(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, rtManager,
+                sharcCache, directIrradiance, blockIrradiance, skyCloudEnvLUT, null, null);
+    }
+
+    public void dispatchDiffuseAndPrefilter(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage directIrradiance,
+            VulkanImage blockIrradiance,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         StorageBuffer preBuf = this.prefilterParamsBuffers != null ? this.prefilterParamsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || preBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
+        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+        VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
+                : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
+                        ? atmosphereManager.getDummyWhiteBsm()
+                        : shadowMap.getDepthImage());
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
         Renderer.pushDebugSection("Hybrid_DiffuseGI");
@@ -434,6 +508,9 @@ public class GiManager {
         this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.gIrcDesc.setImage(this.ircVolume);
         this.gOutGiDesc.setImage(this.giDiffuseHalf);
+        this.gSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.gBeerShadowDesc.setImage(bsmImg);
+        this.gAtmoParamsDesc.setBuffer(atmoBuf);
         if (this.gTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -582,6 +659,44 @@ public class GiManager {
         }
     }
 
+    private StorageBuffer resolveAtmoParams(VkCommandBuffer cmd, AtmosphereManager atmosphereManager, int frameIndex) {
+        if (atmosphereManager != null) {
+            StorageBuffer buf = atmosphereManager.getParamsBuffer(frameIndex);
+            if (buf != null) {
+                return buf;
+            }
+        }
+        if (this.dummyAtmoParams == null) {
+            this.dummyAtmoParams = new StorageBuffer(
+                    "Hybrid GiDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+            this.dummyAtmoParamsCleared = false;
+        }
+        if (!this.dummyAtmoParamsCleared && cmd != null) {
+            vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
+            try (MemoryStack stack = stackPush()) {
+                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                b.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.dummyAtmoParams.getId())
+                        .offset(0L)
+                        .size(VK_WHOLE_SIZE);
+                VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                        .pBufferMemoryBarriers(b);
+                vkCmdPipelineBarrier2KHR(cmd, dep);
+            }
+            this.dummyAtmoParamsCleared = true;
+        }
+        return this.dummyAtmoParams;
+    }
+
     public void cleanUp() {
         this.ircPipeline = HybridResourceUtil.cleanUpPipeline(this.ircPipeline);
         this.diffusePipeline = HybridResourceUtil.cleanUpPipeline(this.diffusePipeline);
@@ -589,6 +704,11 @@ public class GiManager {
         freeParamsBuffers();
         freeScreenTargets();
         this.ircVolume = HybridResourceUtil.freeImage(this.ircVolume);
+        if (this.dummyAtmoParams != null) {
+            this.dummyAtmoParams.scheduleFree();
+            this.dummyAtmoParams = null;
+        }
+        this.dummyAtmoParamsCleared = false;
     }
 
     public VulkanImage getGiDiffuseHalf() {

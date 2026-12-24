@@ -21,6 +21,8 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentBlockFog4;  // xyz = blockFogAnchor, w = calibration (0 when inactive)
     vec4 TranslucentTlasOffset4;// xyz = tlasCamOffset, w = float(rtFlags)
     vec4 TranslucentRainRipple4;// x = rainLevel, y = rippleGridActive
+    mat4 CloudShadowVP;
+    vec4 CloudShadowBounds;
 };
 
 layout (binding = 2) uniform SectionData {

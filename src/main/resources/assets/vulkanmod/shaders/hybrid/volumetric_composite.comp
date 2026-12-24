@@ -4,6 +4,7 @@
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/atmosphere.glsl"
+#include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/specular_common.glsl"
 #include "hybrid/params.glsl"
 #define RAIN_RIPPLE_READ_BINDING 14
@@ -27,6 +28,17 @@ layout (binding = 9) uniform sampler3D froxelAccum;
 layout (binding = 11) uniform sampler2D blockFogHalf;
 layout (binding = 12) uniform usampler3D voxelOccupancy;
 layout (binding = 13) uniform sampler2D specularHalf;
+layout (binding = 15) uniform sampler2D skyViewLUT;
+layout (binding = 16) uniform sampler2D transmittanceLUT;
+layout (binding = 17) uniform sampler3D aerialPerspectiveLUT;
+layout (binding = 18) uniform sampler2D lunarMap2D;
+layout (binding = 19, std430) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
+layout (binding = 20) uniform sampler2D skyCloudEnvLUT;
+layout (binding = 21, rg16f) uniform writeonly image2D outMotion;
+layout (binding = 22) uniform sampler2D cloudMeta;
+layout (binding = 23) uniform sampler2D weatherDyn;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
 
@@ -94,27 +106,70 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
     return mix(scaled, matched, matchConf);
 }
 
-// Bilinear upsample of cloudHalf that ignores opaque-sentinel texels (alpha < 0).
-vec4 sampleCloudSafe(vec2 uv) {
-    vec2 giSize = vec2(params.renderAndGiSize.zw);
-    vec2 hp = uv * giSize - 0.5;
+// Depth-aware bilinear upsample of resolved cloud buffer (cloudHalf) + metadata (cloudMeta: r=hitKm, g=histConf).
+// Ignores opaque-sentinel texels (alpha < 0) and uses textureSize so all CloudQuality scales work seamlessly.
+vec4 sampleCloudResolvedSafe(vec2 uv, out float outHitKm, out float outHistConf) {
+    ivec2 cSizeI = max(textureSize(cloudHalf, 0), ivec2(1));
+    ivec2 mSizeI = max(textureSize(cloudMeta, 0), ivec2(1));
+    vec2 cSize = vec2(cSizeI);
+    vec2 hp = uv * cSize - 0.5;
     ivec2 base = ivec2(floor(hp));
     vec2 f = hp - vec2(base);
 
+    // First pass: find nearest foreground valid cloud distance to prevent distant cirrus bleeding over cumulus edges.
+    float refHitKm = 1e6;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), cSizeI - 1);
+            vec4 s = texelFetch(cloudHalf, tap, 0);
+            if (s.a >= 0.0 && s.a < 0.99 && !isnan(s.a) && !isinf(s.a)) {
+                ivec2 mTap = clamp(tap, ivec2(0), mSizeI - 1);
+                float hk = texelFetch(cloudMeta, mTap, 0).r;
+                if (!isnan(hk) && !isinf(hk) && hk > 0.0) {
+                    refHitKm = min(refHitKm, hk);
+                }
+            }
+        }
+    }
+
     vec4 accum = vec4(0.0);
+    float hitAccum = 0.0;
+    float confAccum = 0.0;
+    float hitWSum = 0.0;
     float wSum = 0.0;
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
-            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(giSize) - 1);
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), cSizeI - 1);
             vec4 s = texelFetch(cloudHalf, tap, 0);
-            if (s.a >= 0.0) {
-                float w = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-                accum += s * w;
+            if (s.a >= 0.0 && !isnan(s.a) && !isinf(s.a)) {
+                ivec2 mTap = clamp(tap, ivec2(0), mSizeI - 1);
+                vec2 meta = texelFetch(cloudMeta, mTap, 0).rg;
+                float hk = (isnan(meta.r) || isinf(meta.r)) ? 0.0 : max(meta.r, 0.0);
+                float hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0 : clamp(meta.g, 0.0, 1.0);
+                float wBilin = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+                float wDepth = (refHitKm < 1e5 && hk > 0.0)
+                        ? (1.0 / (1.0 + max(hk - refHitKm, 0.0) * 0.5))
+                        : 1.0;
+                float w = wBilin * wDepth;
+                vec4 safeS = vec4(sanitizeRgb(s.rgb, 60000.0), clamp(s.a, 0.0, 1.0));
+                accum += safeS * w;
+                confAccum += hc * w;
+                if (hk > 0.0 && safeS.a < 0.995) {
+                    hitAccum += hk * w;
+                    hitWSum += w;
+                }
                 wSum += w;
             }
         }
     }
-    return (wSum > 1e-4) ? (accum / wSum) : vec4(0.0, 0.0, 0.0, 1.0);
+    if (wSum > 1e-4) {
+        outHitKm = (hitWSum > 1e-4) ? (hitAccum / hitWSum) : 0.0;
+        outHistConf = clamp(confAccum / wSum, 0.0, 1.0);
+        return accum / wSum;
+    }
+    outHitKm = 0.0;
+    outHistConf = 1.0;
+    return vec4(0.0, 0.0, 0.0, 1.0);
 }
 
 // Depth/normal/material-aware 2x2 upsample of half-res denoised specular reflections.
@@ -209,20 +264,60 @@ vec4 sampleSpecularUpsampled(
     return res;
 }
 
-vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample) {
+vec3 samplePhysicalSkyView(vec3 rayDir) {
+    float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
+    float sLen = length(atmo.visualSunDirAndElev.xyz);
+    vec3 sunDir = (sLen > 1e-5) ? (atmo.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
+    return sanitizeRgb(textureLod(skyViewLUT, atmoSkyViewUvFromDir(rayDir, sunDir, camR), 0.0).rgb, 64.0);
+}
+
+vec3 evalAtmosphericSky(vec3 rayDir, vec4 albedoSample, out vec3 outCelestialDisc) {
+    outCelestialDisc = vec3(0.0);
+    if (atmo.atmoFlagsAndFrame.x == 0) {
+        float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
+        float sLen = length(atmo.visualSunDirAndElev.xyz);
+        vec3 sunDir = (sLen > 1e-5) ? (atmo.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
+        float mLen = length(atmo.visualMoonDirAndPhase.xyz);
+        vec3 moonDir = (mLen > 1e-5) ? (atmo.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
+
+        vec3 procSky = sanitizeRgb(textureLod(skyViewLUT, atmoSkyViewUvFromDir(rayDir, sunDir, camR), 0.0).rgb, 64.0);
+
+        if (atmo.visualSunDirAndElev.w > -0.05) {
+            outCelestialDisc += evalPhysicalSunDisc(
+                rayDir, sunDir, atmo.moonUpAndSunRadius.w,
+                atmo.sunRadianceAndTurb.rgb, transmittanceLUT, camR
+            );
+        }
+
+        if (moonDir.y > -0.05) {
+            outCelestialDisc += evalPhysicalMoonDisc(
+                rayDir, moonDir,
+                atmo.moonRightAndScale.xyz,
+                atmo.moonUpAndSunRadius.xyz,
+                atmo.moonSunLightDirAndInt.xyz,
+                atmo.moonRightAndScale.w,
+                atmo.visualMoonDirAndPhase.w,
+                atmo.moonRadianceAndEarth.rgb,
+                atmo.moonRadianceAndEarth.w,
+                lunarMap2D, transmittanceLUT, camR
+            );
+        }
+
+        // Preserve vanilla stars only at night; never blend daytime vanilla sky-disc / clearColor
+        // (prevents 8-triangle disc seams and sky flashes under infinite far plane).
+        if (atmo.visualSunDirAndElev.w < -0.02 && albedoSample.a > 0.001) {
+            vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+            float nightMask = smoothstep(-0.02, -0.10, atmo.visualSunDirAndElev.w) * smoothstep(0.05, 0.22, rayDir.y);
+            float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0));
+            vec3 stars = max(vanillaLin - vec3(0.012), vec3(0.0));
+            procSky += stars * (nightMask * stormAtten * 0.85);
+        }
+        return procSky;
+    }
+
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
     float rawElev = params.sunDirAndElev.w;
-    vec3 procSky = evalOverworldSkyColor(rayDir, sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
-
-    // Preserve vanilla stars only at night; never blend daytime vanilla sky-disc / clearColor
-    // (prevents 8-triangle disc seams and sky flashes under infinite far plane).
-    if (rawElev < -0.02 && albedoSample.a > 0.001) {
-        vec3 vanillaLin = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
-        float nightMask = smoothstep(-0.02, -0.10, rawElev) * smoothstep(0.05, 0.22, rayDir.y);
-        vec3 stars = max(vanillaLin - vec3(0.012), vec3(0.0));
-        procSky += stars * (nightMask * 0.85);
-    }
-    return procSky;
+    return evalOverworldSkyColor(rayDir, sunDir, params.sunColorAndIntensity.rgb, rawElev, params.sunColorAndIntensity.w);
 }
 
 void main() {
@@ -253,10 +348,12 @@ void main() {
     float cylDist = 0.0;
     uint matId = 0u;
     float specReactive = 0.0;
+    float cloudReactive = 0.0;
     bool isSky = (depth >= 0.999999);
     int envFlags = params.voxelOriginMod.w;
     int dimMode = envFlags & 0xF;
     int fogMode = (envFlags >> 4) & 0xF;
+    bool cloudsEnabledFlag = (envFlags & 0x100) != 0;
     float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
     float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
     vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
@@ -267,6 +364,11 @@ void main() {
 
     if (isSky) {
         rayDir = reconstructSkyRay(params.invCurrMVP, uv);
+        float cloudHitKm = 0.0;
+        float cloudHistConf = 1.0;
+        float cloudTrans = 1.0;
+        bool cloudsComposited = false;
+
         if (fogMode == 2) {
             hdr = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
         } else if (fogMode == 3) {
@@ -278,10 +380,17 @@ void main() {
         } else if (isUnderwater) {
             if (dimMode == 0) {
                 // Render real sky + clouds so underwater Snell's window stays bright at any depth.
-                hdr = evalAtmosphericSky(rayDir, albedoSample);
-                vec4 cloud = sampleCloudSafe(uv);
+                vec3 celestialDisc;
+                vec3 skyBase = evalAtmosphericSky(rayDir, albedoSample, celestialDisc);
+                vec4 cloud = sampleCloudResolvedSafe(uv, cloudHitKm, cloudHistConf);
                 if (cloud.a >= 0.0) {
-                    hdr = hdr * cloud.a + cloud.rgb;
+                    float cA = clamp(cloud.a, 0.0, 1.0);
+                    float discVis = cA * cA * cA * smoothstep(0.25, 0.85, cA);
+                    hdr = (skyBase * cA + celestialDisc * discVis) + cloud.rgb;
+                    cloudTrans = cloud.a;
+                    cloudsComposited = true;
+                } else {
+                    hdr = skyBase + celestialDisc;
                 }
             } else {
                 hdr = dimBackdrop * 0.6;
@@ -300,12 +409,55 @@ void main() {
                 hdr = dimBackdrop + vanillaLin * 0.85;
             }
         } else {
-            hdr = evalAtmosphericSky(rayDir, albedoSample);
-            vec4 cloud = sampleCloudSafe(uv);
+            vec3 celestialDisc;
+            vec3 skyBase = evalAtmosphericSky(rayDir, albedoSample, celestialDisc);
+            vec4 cloud = sampleCloudResolvedSafe(uv, cloudHitKm, cloudHistConf);
             if (cloud.a >= 0.0) {
-                hdr = hdr * cloud.a + cloud.rgb;
+                float cA = clamp(cloud.a, 0.0, 1.0);
+                float discVis = cA * cA * cA * smoothstep(0.25, 0.85, cA);
+                hdr = (skyBase * cA + celestialDisc * discVis) + cloud.rgb;
+                cloudTrans = cloud.a;
+                cloudsComposited = true;
+            } else {
+                hdr = skyBase + celestialDisc;
             }
         }
+
+        if (cloudsComposited) {
+            cloudReactive = clamp((1.0 - cloudTrans) * (0.12 + 0.42 * (1.0 - cloudHistConf)), 0.0, 0.55);
+        }
+
+        // Write exact unjittered sky/cloud motion vectors for FSR 3.1.4 & DLSS temporal stability.
+        ivec2 motionOutSize = imageSize(outMotion);
+        if (motionOutSize.x > 1 && px.x < motionOutSize.x && px.y < motionOutSize.y) {
+            vec3 unjitRayDir = (atmo.atmoFlagsAndFrame.x == 0)
+                    ? reconstructSkyRay(atmo.invCurrUnjitteredVP, uv)
+                    : rayDir;
+            vec4 prevClipSky = atmo.prevUnjitteredVP * vec4(unjitRayDir, 0.0);
+            vec2 skyPrevUV = uv;
+            if (prevClipSky.w > 1e-5 && !isnan(prevClipSky.w) && !isinf(prevClipSky.w)) {
+                vec2 ndcPrev = prevClipSky.xy / prevClipSky.w;
+                skyPrevUV = vec2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5);
+            }
+            vec2 prevUV = skyPrevUV;
+            if (cloudsComposited && cloudTrans < 0.98 && cloudHitKm > 0.0) {
+                vec3 prevCamRel = unjitRayDir * (cloudHitKm * 1000.0) + params.cameraDeltaAndNear.xyz;
+                vec4 prevClipCloud = atmo.prevUnjitteredVP * vec4(prevCamRel, 1.0);
+                if (prevClipCloud.w > 1e-5 && !isnan(prevClipCloud.w) && !isinf(prevClipCloud.w)) {
+                    vec2 ndcCloudPrev = prevClipCloud.xy / prevClipCloud.w;
+                    vec2 cloudPrevUV = vec2(ndcCloudPrev.x * 0.5 + 0.5, 0.5 - ndcCloudPrev.y * 0.5);
+                    prevUV = mix(skyPrevUV, cloudPrevUV, clamp(1.0 - cloudTrans, 0.0, 1.0));
+                }
+            }
+            vec2 skyMotion = uv - prevUV;
+            if (any(isnan(skyMotion)) || any(isinf(skyMotion))) {
+                skyMotion = vec2(0.0);
+            } else {
+                skyMotion = clamp(skyMotion, vec2(-16.0), vec2(16.0));
+            }
+            imageStore(outMotion, px, vec4(skyMotion, 0.0, 0.0));
+        }
+
         fogSliceW = maxFroxelW;
     } else {
         vec4 nm = texelFetch(gNormalMat, px, 0);
@@ -432,7 +584,7 @@ void main() {
                         vec3 wetF = evalFresnelSchlick(clamp(dot(wetN, V), 0.0, 1.0), vec3(0.02));
                         vec3 reflDir = reflect(rayDir, wetN);
                         vec3 reflSkyDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
-                        vec3 skySheenColor = evalOverworldSkyColor(reflSkyDir, sunDir, params.sunColorAndIntensity.rgb, params.sunDirAndElev.w, 0.0);
+                        vec3 skySheenColor = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(reflSkyDir), 0.0).rgb;
                         diffuseHdr += sanitizeRgb(skySheenColor, 16.0) * (wetF * skySheenWeight);
                     }
                 }
@@ -471,6 +623,24 @@ void main() {
                     }
                     puddleSparkle += vec3(0.22, 0.28, 0.36) * (length(rippleGrad) * 0.10 * smoothstep(0.76, 0.95, skyLight) * ws.puddle);
                     diffuseHdr += puddleSparkle;
+                }
+
+                // Instantaneous diffuse + wet-surface specular flash from 4-slot lightning pool (strictly skyLight-gated).
+                if (dimMode == 0 && skyLight > 0.02
+                        && (atmo.lightning0.w > 0.001 || atmo.lightning1.w > 0.001
+                            || atmo.lightning2.w > 0.001 || atmo.lightning3.w > 0.001)) {
+                    float flashGate = smoothstep(0.08, 0.65, skyLight);
+                    if (flashGate > 0.001) {
+                        vec3 lSpec = vec3(0.0);
+                        float wetMask = clamp(ws.puddle + ws.meniscus * 0.6 + ws.dampFilm * 0.25, 0.0, 1.0);
+                        float lRough = mix(0.45, 0.08, ws.puddle);
+                        vec3 lDiff = evalLightningSurfaceDirect(
+                            camRelPos, needWetN ? wetN : N, V, lRough, wetMask,
+                            atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3,
+                            lSpec
+                        );
+                        diffuseHdr += (albedoLinear * lDiff + lSpec) * flashGate;
+                    }
                 }
             }
 
@@ -572,13 +742,36 @@ void main() {
                 hdr = mix(horizonHaze, hdr, tailTrans);
             }
         } else {
+            if (cloudsEnabledFlag && fogMode == 0 && !isUnderwater && worldDist > 120.0) {
+                float fgHitKm = 0.0;
+                float fgHistConf = 1.0;
+                vec4 fgCloud = sampleCloudResolvedSafe(uv, fgHitKm, fgHistConf);
+                if (fgCloud.a < 0.999 && fgHitKm > 0.0 && fgHitKm * 1000.0 < worldDist) {
+                    float fgBlend = smoothstep(0.0, 20.0, worldDist - fgHitKm * 1000.0);
+                    hdr = mix(hdr, hdr * fgCloud.a + fgCloud.rgb, fgBlend);
+                    cloudReactive = max(cloudReactive,
+                            clamp((1.0 - fgCloud.a) * fgBlend * (0.12 + 0.42 * (1.0 - fgHistConf)), 0.0, 0.55));
+                }
+            }
+            if (fogMode == 0 && worldDist > 32.0) {
+                float apSkyLight = unpackSkyLight(texelFetch(gNormalMat, px, 0).a);
+                float apGate = smoothstep(0.05, 0.35, apSkyLight) * smoothstep(64.0, 220.0, worldDist) * 0.50;
+                if (apGate > 0.001) {
+                    float apW = clamp(sqrt(clamp(worldDist / 2048.0, 0.0, 1.0)), 0.5 / 32.0, 1.0 - 0.5 / 32.0);
+                    vec4 ap = texture(aerialPerspectiveLUT, vec3(uv, apW));
+                    vec3 apScatter = sanitizeRgb(ap.rgb, 64.0);
+                    float apTrans = (isnan(ap.a) || isinf(ap.a)) ? 1.0 : clamp(ap.a, 0.0, 1.0);
+                    hdr = mix(hdr, hdr * apTrans + apScatter, apGate);
+                }
+            }
             float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
-            float fogEnd = max(renderDistBlocks - 16.0, 32.0);
-            float fogStart = min(fogEnd * 0.68, max(fogEnd - 32.0, 16.0));
+            float fogEnd = max(renderDistBlocks - 20.0, 32.0);
+            float fogStart = min(fogEnd * 0.58, max(fogEnd - 36.0, 16.0));
             if (cylDist > fogStart) {
-                // Blend distant world smoothly toward exact sky+fog color reaching 0.0 at chunk border
+                // Blend distant world smoothly toward exact skyViewLUT+fog color matching unloaded void
+                // (both normal weather and lightning flashes stay locked together at chunk borders).
                 vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
-                vec3 horizonHaze = evalAtmosphericSky(rayDir, vec4(0.0)) * skyFog.a + skyFog.rgb;
+                vec3 horizonHaze = samplePhysicalSkyView(rayDir) * skyFog.a + skyFog.rgb;
                 float t = clamp((cylDist - fogStart) / max(fogEnd - fogStart, 1.0), 0.0, 1.0);
                 float s = t * t * (3.0 - 2.0 * t);
                 float tailTrans = (1.0 - s) * (1.0 - s * 0.35);
@@ -595,8 +788,8 @@ void main() {
 
     hdr = sanitizeRgb(hdr, 60000.0);
 
-    // Alpha stores FSR3 reactive mask (0.0 for static opaque; entities and specular get reactive weight; translucent blends on top).
+    // Alpha stores FSR3 reactive mask (0.0 for static opaque; entities, specular, and moving clouds get reactive weight; translucent blends on top).
     float reactive = (!isSky && matId == 8u) ? 0.55 : 0.0;
-    reactive = max(reactive, specReactive);
+    reactive = max(reactive, max(specReactive, cloudReactive));
     imageStore(outHdrColor, px, vec4(hdr, reactive));
 }

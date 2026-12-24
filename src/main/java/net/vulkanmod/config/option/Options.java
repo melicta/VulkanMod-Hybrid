@@ -581,6 +581,42 @@ public abstract class Options {
 
         gpuRainOption.setOnChange(rainDensityOption::updateActiveState);
 
+        var cloudQualityOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.cloudQuality"),
+                HybridConfig.CloudQuality.values(),
+                HybridConfig::setCloudQuality,
+                () -> HybridConfig.CLOUD_QUALITY)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case PERFORMANCE -> "vulkanmod.options.hybrid.cloudQuality.performance";
+                    case BALANCED -> "vulkanmod.options.hybrid.cloudQuality.balanced";
+                    case HIGH -> "vulkanmod.options.hybrid.cloudQuality.high";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.cloudQuality.tooltip"))
+                .setImpact(PerformanceImpact.MEDIUM);
+
+        var dynamicWeatherOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.dynamicWeather"),
+                HybridConfig::setDynamicWeatherEnabled,
+                () -> HybridConfig.DYNAMIC_WEATHER_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.dynamicWeather.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
+        var cloudShadowsOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.cloudShadows"),
+                HybridConfig::setCloudShadowsEnabled,
+                () -> HybridConfig.CLOUD_SHADOWS_ENABLED)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.cloudShadows.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
+        var cloudCoverageBiasOption = new RangeOption(
+                Component.translatable("vulkanmod.options.hybrid.cloudCoverageBias"),
+                -50, 50, 5,
+                v -> Component.literal(String.format(Locale.ROOT, "%+d%%", v)),
+                v -> HybridConfig.setCloudCoverageBias(v * 0.01f),
+                () -> Math.clamp(Math.round(HybridConfig.CLOUD_COVERAGE_BIAS * 100.0f), -50, 50))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.cloudCoverageBias.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
         var rtSpecularOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.rtSpecular"),
                 HybridConfig::setRtSpecularEnabled,
@@ -709,6 +745,12 @@ public abstract class Options {
                                 .setTranslator(v -> Component.literal(v.name()))
                                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.debugView.tooltip"))
                                 .setImpact(PerformanceImpact.LOW)
+                }),
+                new OptionBlock("", new Option<?>[]{
+                        cloudQualityOption,
+                        dynamicWeatherOption,
+                        cloudShadowsOption,
+                        cloudCoverageBiasOption
                 }),
                 new OptionBlock("", new Option<?>[]{
                         rtModeOption,

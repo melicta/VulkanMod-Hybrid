@@ -36,6 +36,7 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import net.vulkanmod.vulkan.memory.buffer.IndirectBuffer;
@@ -90,7 +91,6 @@ public class ShadowMap {
     private static final float FAR_Z_NEAR = -320.0f;
     private static final float FAR_Z_FAR = 160.0f;
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
-    private static final long TICK_IDLE_THRESHOLD_NS = 250_000_000L;
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 32; // vec4 minCamRel + vec4 maxCamRel
     private static final float ENTITY_PROXY_XZ_INSET = 0.045f;
@@ -119,11 +119,9 @@ public class ShadowMap {
     private final Vector3f sunColor = new Vector3f(1.0f, 0.95f, 0.88f);
     private float rawSunElevation = 0.9f;
     private float sunIntensity = 3.0f;
-    private long lastDayTime = Long.MIN_VALUE;
-    private long lastDayTimeAdvanceNs = 0L;
     private long lastMatrixUpdateNs = 0L;
-    private boolean daylightAdvancing = false;
-    private double smoothDayTime = 0.0;
+    private CelestialState celestialState = new CelestialState();
+    private FrameLightingContext frameContext;
 
     private VulkanImage depthImage;
     private VulkanImage farDepthImage;
@@ -290,6 +288,7 @@ public class ShadowMap {
         boolean hasSkyLight = (level != null && getDimensionMode(level) == DIM_OVERWORLD);
         this.skyLightActive = hasSkyLight;
         if (!hasSkyLight) {
+            this.celestialState.setNoSky();
             this.sunColor.set(0.0f, 0.0f, 0.0f);
             this.sunIntensity = 0.0f;
             this.rawSunElevation = -1.0f;
@@ -451,11 +450,8 @@ public class ShadowMap {
     }
 
     public void resetTracking() {
-        this.lastDayTime = Long.MIN_VALUE;
-        this.lastDayTimeAdvanceNs = 0L;
+        this.celestialState.reset();
         this.lastMatrixUpdateNs = 0L;
-        this.daylightAdvancing = false;
-        this.smoothDayTime = 0.0;
         this.shadowSunInitialized = false;
         this.shadowSunStepped = true;
         this.hasAnchor = false;
@@ -537,9 +533,6 @@ public class ShadowMap {
     }
 
     private void updateShadowMatrix(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
-        // Advance smoothDayTime smoothly via wall-clock dt using an EMA-estimated TPS when daylight cycle
-        // is running, eliminating 20Hz DeltaTracker partialTick phase jumps that vibrate shadow edges.
-        long dayTime = level.getDayTime();
         long nowNs = System.nanoTime();
         double dtSec = this.lastMatrixUpdateNs != 0L
                 ? Math.clamp((nowNs - this.lastMatrixUpdateNs) * 1.0e-9, 0.001, 0.5)
@@ -547,79 +540,25 @@ public class ShadowMap {
         this.lastMatrixUpdateNs = nowNs;
 
         boolean paused = Minecraft.getInstance().isPaused();
+        float rainLevel = this.frameContext != null
+                ? this.frameContext.rainLevel
+                : EnvironmentState.getRainLevel(level, DIM_OVERWORLD, partialTick);
+        float thunderLevel = this.frameContext != null
+                ? this.frameContext.thunderLevel
+                : EnvironmentState.getThunderLevel(level, DIM_OVERWORLD, partialTick);
+        int effectiveMoonPhase = (HybridConfig.TEST_MOON_PHASE >= 0)
+                ? HybridConfig.TEST_MOON_PHASE
+                : HybridBenchmarkHelper.getActiveSceneMoonPhase();
+        this.celestialState.update(
+                level, dtSec, paused, rainLevel, thunderLevel,
+                HybridConfig.SUN_ANGULAR_SCALE, effectiveMoonPhase);
 
-        if (this.lastDayTime == Long.MIN_VALUE) {
-            this.lastDayTime = dayTime;
-            this.lastDayTimeAdvanceNs = nowNs;
-            this.daylightAdvancing = false;
-            this.smoothDayTime = (double) dayTime;
-        } else if (paused) {
-            this.lastDayTimeAdvanceNs = nowNs;
-            if (dayTime != this.lastDayTime) {
-                this.lastDayTime = dayTime;
-                this.smoothDayTime = (double) dayTime;
-            }
-        } else {
-            long delta = dayTime - this.lastDayTime;
-            if (delta > 0L && delta <= 2L) {
-                this.lastDayTime = dayTime;
-                this.lastDayTimeAdvanceNs = nowNs;
-                this.daylightAdvancing = true;
-            } else if (delta != 0L) {
-                this.lastDayTime = dayTime;
-                this.lastDayTimeAdvanceNs = nowNs;
-                this.daylightAdvancing = false;
-                this.smoothDayTime = (double) dayTime;
-            } else if ((nowNs - this.lastDayTimeAdvanceNs) > TICK_IDLE_THRESHOLD_NS) {
-                this.daylightAdvancing = false;
-            }
-
-            if (this.daylightAdvancing && dtSec > 0.0) {
-                // Smooth nominal-20-TPS PLL without frame-quantized estimatedTps wobble or 20Hz hard clamping.
-                this.smoothDayTime += dtSec * 20.0;
-                double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
-                if (Math.abs(drift) > 20.0) {
-                    this.smoothDayTime = (double) dayTime;
-                } else {
-                    double nudgeAlpha = 1.0 - Math.exp(-1.5 * dtSec);
-                    this.smoothDayTime += drift * nudgeAlpha;
-                }
-            }
-        }
-        double smoothDayTime = this.smoothDayTime;
-        // Compute sun/moon direction in world space (0=sunrise/+X, 6000=noon/+Y, 12000=sunset/-X).
-        double dayFraction = Mth.frac(smoothDayTime / 24000.0 - 0.25);
-        double sunAngle = dayFraction * (Math.PI * 2.0);
-        float rawX = (float) (-Math.sin(sunAngle));
-        float rawY = (float) Math.cos(sunAngle);
-        float rawZ = 0.22f;
-
-        this.sunDirection.set(rawX, rawY, rawZ).normalize();
-        this.rawSunElevation = this.sunDirection.y;
-
-        if (this.rawSunElevation > 0.0f) {
-            float elev = Mth.clamp(this.rawSunElevation, 0.0f, 1.0f);
-            float warmBlend = Mth.clamp(elev / 0.35f, 0.0f, 1.0f);
-            this.sunColor.set(
-                    1.0f,
-                    0.50f + 0.46f * warmBlend,
-                    0.20f + 0.70f * warmBlend
-            );
-            float sunFadeT = Mth.clamp(this.rawSunElevation / 0.16f, 0.0f, 1.0f);
-            float sunFade = sunFadeT * sunFadeT * (3.0f - 2.0f * sunFadeT);
-            this.sunIntensity = 3.20f * sunFade;
-        } else {
-            this.sunColor.set(0.38f, 0.52f, 0.85f);
-            float moonFadeT = Mth.clamp((-this.rawSunElevation) / 0.18f, 0.0f, 1.0f);
-            float moonFade = moonFadeT * moonFadeT * (3.0f - 2.0f * moonFadeT);
-            this.sunIntensity = 0.34f * moonFade;
-            this.sunDirection.negate();
-        }
-
-        if (this.sunDirection.y < 0.14f) {
-            this.sunDirection.y = 0.14f;
-            this.sunDirection.normalize();
-        }
+        // ShadowMap uses clamped shadowLightDir (y >= 0.14) and active spectral color/intensity
+        // while visual sky/sun/moon shaders read unclamped visualSunDir/visualMoonDir from CelestialState.
+        this.sunDirection.set(this.celestialState.getShadowLightDir());
+        this.sunColor.set(this.celestialState.getShadowLightColor());
+        this.sunIntensity = this.celestialState.getShadowLightIntensity();
+        this.rawSunElevation = this.celestialState.getSunElevation();
 
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr, this.sunDirection.x);
         MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 4L, this.sunDirection.y);
@@ -1766,6 +1705,20 @@ public class ShadowMap {
 
     public float getRawSunElevation() {
         return this.rawSunElevation;
+    }
+
+    public CelestialState getCelestialState() {
+        return this.celestialState;
+    }
+
+    public void setCelestialState(CelestialState celestialState) {
+        if (celestialState != null) {
+            this.celestialState = celestialState;
+        }
+    }
+
+    public void setFrameContext(FrameLightingContext frameContext) {
+        this.frameContext = frameContext;
     }
 
     public static MappedBuffer getShadowVP() {

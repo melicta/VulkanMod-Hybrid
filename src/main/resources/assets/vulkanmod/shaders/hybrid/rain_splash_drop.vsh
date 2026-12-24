@@ -56,26 +56,51 @@ void main() {
 
     uint subId = uint(gl_VertexIndex) / 6u;
     uint cornerIdx = uint(gl_VertexIndex) % 6u;
-    uint surfType = uint(floor(ev.paramsAndFlags.w + 0.5));
-    float seed = ev.paramsAndFlags.z;
+    uint surfType = rainUnpackSplashSurfType(ev.paramsAndFlags.w);
+    uint faceId = rainUnpackSplashFaceId(ev.paramsAndFlags.w);
+    vec3 surfN = rainFaceNormal(faceId);
+    float energyScale = ev.paramsAndFlags.y;
+    float dropLife = (surfType == SPLASH_SURF_WATER) ? rainWaterAboveDropLife(energyScale) : ev.paramsAndFlags.x;
     float age = ev.posAndAge.w;
-    float maxLife = max(ev.paramsAndFlags.x, 1e-4);
-    float energyScale = clamp(ev.paramsAndFlags.y, 0.35, 2.0);
+    if (age < 0.0 || age >= dropLife) {
+        emitDegenerate();
+        return;
+    }
+    float lifeNorm = clamp(age / max(dropLife, 1e-4), 0.0, 1.0);
+    vec2 vInXZ = unpackHalf2x16(ev.velAndLight.x);
+    vec2 vInYDiam = unpackHalf2x16(ev.velAndLight.y);
+    vec3 vIn = vec3(vInXZ.x, vInYDiam.x, vInXZ.y);
+    vec2 ambRG = unpackHalf2x16(ev.velAndLight.z);
+    vec2 ambBSun = unpackHalf2x16(ev.velAndLight.w);
+    vec3 ambLocal = max(vec3(ambRG, ambBSun.x), vec3(0.0));
+    float sunVis = clamp(ambBSun.y, 0.0, 1.0);
+    float seed = ev.paramsAndFlags.z;
 
+    // Unified surface-frame decomposition (works identically on horizontal floors/water AND vertical walls).
+    float vN = max(-dot(vIn, surfN), 0.1);
+    vec3 vTvec = vIn + vN * surfN;
+    float vT = length(vTvec);
+    vec3 fallbackT1 = (abs(surfN.y) > 0.5) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, -1.0, 0.0);
+    vec3 t1 = (vT > 1e-3) ? (vTvec / vT) : fallbackT1;
+    vec3 t2 = cross(surfN, t1);
+    float slant = smoothstep(0.08, 1.15, vT / max(vN, 0.5));
+
+    // Dynamic droplet count (vertexCount = 36, max 6 quads).
+    float eNorm = clamp((energyScale - 0.55) / 1.10, 0.0, 1.0);
     uint dropCount;
     if (surfType == SPLASH_SURF_HARD) {
-        dropCount = (seed > 0.45) ? 6u : 5u;
-    } else if (surfType == SPLASH_SURF_SOFT) {
-        dropCount = (seed > 0.50) ? 3u : 2u;
+        dropCount = clamp(uint(round(mix(3.0, 6.0, eNorm))), 3u, 6u);
     } else if (surfType == SPLASH_SURF_WATER) {
-        dropCount = 4u;
+        dropCount = clamp(uint(round(mix(3.0, 6.0, eNorm * (0.65 + 0.35 * slant)))), 3u, 6u);
     } else if (surfType == SPLASH_SURF_PUDDLE) {
-        dropCount = 3u;
+        dropCount = clamp(uint(round(mix(2.0, 5.0, eNorm))), 2u, 5u);
+    } else if (surfType == SPLASH_SURF_SOFT) {
+        dropCount = (seed > 0.5) ? 3u : 2u;
     } else {
         dropCount = 1u;
     }
 
-    if (subId >= dropCount || age < 0.0 || age > maxLife) {
+    if (subId >= dropCount) {
         emitDegenerate();
         return;
     }
@@ -98,30 +123,58 @@ void main() {
         p = base + v0 * t - vec3(0.0, 0.5 * g * t * t, 0.0);
         v = v0 - vec3(0.0, g * t, 0.0);
     } else {
+        // Branchless Wrapped-Cauchy forward azimuth bias (Rioboo / Mundo / Gielen).
         float sector = 6.2831853 / float(dropCount);
-        float azimuth = float(subId) * sector + seed * 6.2831853 + (r0 - 0.5) * sector * 0.65;
-        float speed;
-        if (surfType == SPLASH_SURF_HARD) {
-            speed = mix(0.85, 1.95, r1) * energyScale;
-        } else if (surfType == SPLASH_SURF_SOFT) {
-            speed = mix(0.45, 1.05, r1) * energyScale;
-        } else {
-            speed = mix(0.70, 1.45, r1) * energyScale;
+        float theta0 = (float(subId) + 0.5 + (r0 - 0.5) * 0.65) * sector + (seed - 0.5) * sector - 3.14159265;
+        float cos0 = cos(theta0);
+        float sin0 = sin(theta0);
+        float rho = slant * ((surfType == SPLASH_SURF_SOFT) ? 0.45 : 0.66);
+        float denom = max(1.0 + rho * rho + 2.0 * rho * cos0, 1e-4);
+        float cosPhi = ((1.0 + rho * rho) * cos0 + 2.0 * rho) / denom;
+        float sinPhi = ((1.0 - rho * rho) * sin0) / denom;
+
+        // Bird (2009) backward crown suppression.
+        if (slant > 0.55 && cosPhi < -0.25 && r1 < (slant - 0.55) * (-cosPhi) * 1.8) {
+            emitDegenerate();
+            return;
         }
-        float elev = mix(radians(28.0), radians(70.0), r2);
-        float cosE = cos(elev);
-        vec2 windXZ = ev.windAndLight.xy;
-        vec3 v0 = vec3(cos(azimuth) * cosE * speed, sin(elev) * speed, sin(azimuth) * cosE * speed);
-        v0.xz += windXZ * 0.18;
 
-        // Closed-form damped ballistic kinematics (drag coefficient k in [3.6, 5.2] s^-1).
+        // Asymmetric elevation angle and ejection speed.
+        float b = cosPhi * slant;
+        float eScale = clamp(energyScale, 0.35, 2.0);
+        float eMin;
+        float eMax;
+        float baseSpeed;
+        if (surfType == SPLASH_SURF_HARD) {
+            eMin = radians(mix(26.0, 14.0, max(b, 0.0)) + 24.0 * max(-b, 0.0));
+            eMax = radians(mix(62.0, 40.0, max(b, 0.0)) + 14.0 * max(-b, 0.0));
+            baseSpeed = mix(0.85, 1.95, r1) * eScale;
+        } else if (surfType == SPLASH_SURF_SOFT) {
+            eMin = radians(mix(32.0, 24.0, max(b, 0.0)) + 18.0 * max(-b, 0.0));
+            eMax = radians(mix(66.0, 50.0, max(b, 0.0)) + 8.0 * max(-b, 0.0));
+            baseSpeed = mix(0.45, 1.05, r1) * eScale;
+        } else {
+            eMin = radians(mix(36.0, 20.0, max(b, 0.0)) + 18.0 * max(-b, 0.0));
+            eMax = radians(mix(64.0, 46.0, max(b, 0.0)) + 12.0 * max(-b, 0.0));
+            baseSpeed = mix(0.70, 1.45, r1) * eScale;
+        }
+        float elev = mix(eMin, eMax, r2);
+        float kv = (surfType == SPLASH_SURF_SOFT) ? 0.40 : 0.65;
+        float speed = baseSpeed * max(0.28, 1.0 + kv * slant * cosPhi);
+        vec3 v0 = speed * (cos(elev) * (cosPhi * t1 + sinPhi * t2) + sin(elev) * surfN);
+
+        // Closed-form drag toward boundary-layer air (drag coefficient k in [3.6, 5.2] s^-1).
         float k = mix(3.6, 5.2, r3);
-        float e = exp(-k * t);
-        float oneMinusE = 1.0 - e;
-        p = base + (v0 / k) * oneMinusE - vec3(0.0, (g / k) * (t - oneMinusE / k), 0.0);
-        v = v0 * e - vec3(0.0, (g / k) * oneMinusE, 0.0);
+        vec3 wAir = vec3(vIn.x, 0.0, vIn.z) * 0.38;
+        if (faceId != 0u) {
+            wAir -= surfN * min(dot(wAir, surfN), 0.0);
+        }
+        vec3 vInf = wAir + vec3(0.0, -g / k, 0.0);
+        float e = exp(-k * age);
+        p = base + vInf * age + ((v0 - vInf) / k) * (1.0 - e);
+        v = vInf + (v0 - vInf) * e;
 
-        if (p.y < base.y - 0.006) {
+        if (dot(p - base, surfN) < -0.006) {
             emitDegenerate();
             return;
         }
@@ -161,14 +214,11 @@ void main() {
 
     gl_Position = params.currUnjitteredVP * vec4(vertPos, 1.0);
 
-    vec2 lightRG = unpackHalf2x16(floatBitsToUint(ev.windAndLight.z));
-    vec2 lightBS = unpackHalf2x16(floatBitsToUint(ev.windAndLight.w));
-
     vUv = corner;
     vPosCamRel = vertPos;
-    vLifeNorm = clamp(t / maxLife, 0.0, 1.0);
-    vAmbLocal = max(vec3(lightRG, lightBS.x), vec3(0.0));
-    vSunVis = clamp(lightBS.y, 0.0, 1.0);
+    vLifeNorm = lifeNorm;
+    vAmbLocal = ambLocal;
+    vSunVis = sunVis;
     vViewDist = viewDist;
     vCoverage = coverage;
     vSurfType = float(surfType);

@@ -23,8 +23,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class DirectLightManager {
 
-    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) = 368 bytes
-    public static final int PARAMS_BYTES = 368;
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) + mat4 cloudShadowVP (64) + vec4 cloudShadowBounds (16) = 448 bytes
+    public static final int PARAMS_BYTES = 448;
 
     private int width;
     private int height;
@@ -69,6 +69,7 @@ public class DirectLightManager {
     private ImageDescriptor dOutResStateCurrDesc;
     private ImageDescriptor dOutResStatsCurrDesc;
     private ImageDescriptor dOutPrevDistDesc;
+    private ImageDescriptor dBeerShadowDesc;
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
     private ImageDescriptor dShadowFarDesc;
@@ -82,6 +83,12 @@ public class DirectLightManager {
     private boolean hasPrevHistory = false;
     private boolean prevHistoryValid = false;
     private int prevGridOriginBlockX, prevGridOriginBlockY, prevGridOriginBlockZ;
+
+    private final Matrix4f cloudShadowVP = new Matrix4f();
+    private float cloudShadowOriginX = 0.0f;
+    private float cloudShadowOriginZ = 0.0f;
+    private float cloudShadowHalfExtent = 0.0f;
+    private boolean cloudShadowActive = false;
 
     public void init(int width, int height, int framesNum) {
         this.width = Math.max(1, width);
@@ -158,6 +165,7 @@ public class DirectLightManager {
         this.dOutResStateCurrDesc = new ImageDescriptor(9, "uimage2D", "outResStateCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutResStatsCurrDesc = new ImageDescriptor(10, "uimage2D", "outResStatsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dOutPrevDistDesc = new ImageDescriptor(11, "image2D", "outPrevDistHistory", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.dBeerShadowDesc = new ImageDescriptor(12, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dOutSunDesc = new ImageDescriptor(13, "image2D", "outSunIrradiance", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -184,6 +192,7 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutResStateCurrDesc)
                 .addImageDescriptor(this.dOutResStatsCurrDesc)
                 .addImageDescriptor(this.dOutPrevDistDesc)
+                .addImageDescriptor(this.dBeerShadowDesc)
                 .addImageDescriptor(this.dOutSunDesc)
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
@@ -227,6 +236,18 @@ public class DirectLightManager {
 
     public void resetHistory() {
         this.hasPrevHistory = false;
+    }
+
+    public void setCloudShadowParams(Matrix4f vp, float originX, float originZ, float halfExtent, boolean active) {
+        if (vp != null) {
+            this.cloudShadowVP.set(vp);
+        } else {
+            this.cloudShadowVP.identity();
+        }
+        this.cloudShadowOriginX = originX;
+        this.cloudShadowOriginZ = originZ;
+        this.cloudShadowHalfExtent = halfExtent;
+        this.cloudShadowActive = active && (vp != null);
     }
 
     public boolean prepareParams(
@@ -291,6 +312,18 @@ public class DirectLightManager {
             VoxelWorldManager voxelWorld,
             RtAccelerationManager rtManager
     ) {
+        dispatchDirectLighting(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, rtManager, null);
+    }
+
+    public void dispatchDirectLighting(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            VulkanImage beerShadowMap
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
             return;
@@ -310,6 +343,7 @@ public class DirectLightManager {
         this.dOutResStateCurrDesc.setImage(this.resState[this.currPing]);
         this.dOutResStatsCurrDesc.setImage(this.resStats[this.currPing]);
         this.dOutPrevDistDesc.setImage(this.distHistory[this.currPing]);
+        this.dBeerShadowDesc.setImage(beerShadowMap != null ? beerShadowMap : shadowMap.getDepthImage());
         this.dOutSunDesc.setImage(this.sunIrradiance);
         this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
@@ -412,6 +446,14 @@ public class DirectLightManager {
                         rtManager != null ? rtManager.getTlasCamOffsetY() : 0.0f,
                         rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
                         rtManager != null ? (float) rtManager.getRtFlags() : 0.0f)
+                // offset 368: cloudShadowVP
+                .putMat4(this.cloudShadowVP)
+                // offset 432: cloudShadowBounds (originX, originZ, halfExtent, active)
+                .putVec4(
+                        this.cloudShadowOriginX,
+                        this.cloudShadowOriginZ,
+                        this.cloudShadowHalfExtent,
+                        this.cloudShadowActive ? 1.0f : 0.0f)
                 .finish(PARAMS_BYTES);
     }
 

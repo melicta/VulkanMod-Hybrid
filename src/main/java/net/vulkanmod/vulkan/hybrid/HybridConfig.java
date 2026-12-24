@@ -95,6 +95,33 @@ public final class HybridConfig {
 		}
 	}
 
+	public enum CloudQuality {
+		PERFORMANCE(4, false, 40),
+		BALANCED(2, true, 56),
+		HIGH(1, true, 64);
+
+		public final int scaleDiv;
+		public final boolean useCheckerboard;
+		public final int maxSteps;
+
+		CloudQuality(int scaleDiv, boolean useCheckerboard, int maxSteps) {
+			this.scaleDiv = scaleDiv;
+			this.useCheckerboard = useCheckerboard;
+			this.maxSteps = maxSteps;
+		}
+
+		public static CloudQuality parse(String value) {
+			if (value == null || value.isBlank()) {
+				return BALANCED;
+			}
+			return switch (value.trim().toLowerCase(Locale.ROOT)) {
+				case "perf", "performance", "low" -> PERFORMANCE;
+				case "high", "ultra" -> HIGH;
+				default -> BALANCED;
+			};
+		}
+	}
+
 	private static final Config STARTUP_CONFIG = Initializer.CONFIG;
 
 	public static volatile boolean ENABLED = parseBooleanProperty(
@@ -301,6 +328,71 @@ public final class HybridConfig {
 		1.0f,
 		0.25f,
 		1.5f
+	);
+	public static volatile CloudQuality CLOUD_QUALITY = CloudQuality.parse(
+		resolveString(
+			"vulkanmod.hybrid.cloudQuality",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridCloudQuality : "balanced",
+			"balanced"
+		)
+	);
+	public static volatile boolean DYNAMIC_WEATHER_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.dynamicWeather",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridDynamicWeather
+	);
+	public static volatile float CLOUD_COVERAGE_BIAS = parseFloatProperty(
+		"vulkanmod.hybrid.cloudCoverageBias",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridCloudCoverageBias : 0.0f,
+		0.0f,
+		-0.5f,
+		0.5f
+	);
+	public static volatile float SUN_ANGULAR_SCALE = parseFloatProperty(
+		"vulkanmod.hybrid.sunAngularScale",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridSunAngularScale : 1.8f,
+		1.8f,
+		1.0f,
+		3.0f
+	);
+	public static volatile boolean CLOUD_SHADOWS_ENABLED = parseBooleanProperty(
+		"vulkanmod.hybrid.cloudShadows",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridCloudShadows
+	);
+	public static volatile boolean ATMO_ASYNC_COMPUTE = parseBooleanProperty(
+		"vulkanmod.hybrid.atmoAsync",
+		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridAtmoAsync
+	);
+	public static final int TEST_MOON_PHASE = parseIntClamped(
+		"vulkanmod.hybrid.testMoonPhase",
+		-1,
+		-1,
+		-1,
+		7
+	);
+	public static final float TEST_CLOUD_COVERAGE = parseFloatProperty(
+		"vulkanmod.hybrid.testCloudCoverage",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		1.0f
+	);
+	public static final float TEST_CLOUD_TYPE = parseFloatProperty(
+		"vulkanmod.hybrid.testCloudType",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		1.0f
+	);
+	public static final float TEST_WIND_SPEED = parseFloatProperty(
+		"vulkanmod.hybrid.testWindSpeed",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		50.0f
+	);
+	public static final boolean PROFILE_ATMO_DETAIL = parseBooleanProperty(
+		"vulkanmod.hybrid.profileAtmoDetail",
+		false
 	);
 
 	public static final int MAT_SOLID = 1;
@@ -551,6 +643,55 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setCloudQuality(CloudQuality quality) {
+		CloudQuality resolved = quality != null ? quality : CloudQuality.BALANCED;
+		CLOUD_QUALITY = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridCloudQuality = resolved.name().toLowerCase(Locale.ROOT);
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleCloudResize();
+		}
+	}
+
+	public static void setDynamicWeatherEnabled(boolean enabled) {
+		DYNAMIC_WEATHER_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridDynamicWeather = enabled;
+		}
+	}
+
+	public static void setCloudCoverageBias(float bias) {
+		float clamped = Float.isFinite(bias) ? Math.clamp(bias, -0.5f, 0.5f) : 0.0f;
+		CLOUD_COVERAGE_BIAS = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridCloudCoverageBias = clamped;
+		}
+	}
+
+	public static void setSunAngularScale(float scale) {
+		float clamped = Float.isFinite(scale) ? Math.clamp(scale, 1.0f, 3.0f) : 1.8f;
+		SUN_ANGULAR_SCALE = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridSunAngularScale = clamped;
+		}
+	}
+
+	public static void setCloudShadowsEnabled(boolean enabled) {
+		CLOUD_SHADOWS_ENABLED = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridCloudShadows = enabled;
+		}
+	}
+
+	public static void setAtmoAsyncCompute(boolean enabled) {
+		ATMO_ASYNC_COMPUTE = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridAtmoAsync = enabled;
+		}
+	}
+
 	public static void setRtPositionFetch(boolean enabled) {
 		RT_POSITION_FETCH = enabled;
 		if (Initializer.CONFIG != null) {
@@ -610,7 +751,7 @@ public final class HybridConfig {
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, atmoAsync={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -636,7 +777,13 @@ public final class HybridConfig {
 				RT_RAIN_PUDDLES_ENABLED,
 				GPU_RAIN_ENABLED,
 				String.format(Locale.ROOT, "%.2f", RAIN_DENSITY),
-				RAIN_SPLASHES_ENABLED
+				RAIN_SPLASHES_ENABLED,
+				CLOUD_QUALITY.name(),
+				DYNAMIC_WEATHER_ENABLED,
+				String.format(Locale.ROOT, "%.2f", CLOUD_COVERAGE_BIAS),
+				String.format(Locale.ROOT, "%.2f", SUN_ANGULAR_SCALE),
+				CLOUD_SHADOWS_ENABLED,
+				ATMO_ASYNC_COMPUTE
 			);
 		}
 	}

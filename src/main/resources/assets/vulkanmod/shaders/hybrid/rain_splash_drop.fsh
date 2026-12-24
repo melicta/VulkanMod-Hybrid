@@ -13,6 +13,7 @@ layout (binding = 0, std430) readonly buffer RainParamsBuf {
 
 layout (binding = 3) uniform sampler2D GDepth;
 layout (binding = 4) uniform sampler3D FroxelAccum;
+layout (binding = 5) uniform sampler3D BlockFogVolume;
 
 layout (location = 0) in vec2 vUv;            // x in [-1, 1], y in [0, 1] (0=tail, 1=head)
 layout (location = 1) in vec3 vPosCamRel;
@@ -68,9 +69,11 @@ void main() {
         discard;
     }
 
-    // Glassy Fresnel rim + directional sun glint using spawn-cached ambLocal & sunVis (0 RT/CSM/IRC/LightGrid taps).
+    // Glassy Schlick Fresnel rim + directional sun glint using spawn-cached ambLocal & sunVis (0 RT/CSM/IRC/LightGrid taps).
     float nz = sqrt(max(1.0 - clamp(dxNorm * dxNorm, 0.0, 1.0), 0.0));
-    float fresnel = 0.20 + 0.80 * pow(1.0 - nz, 2.2);
+    float omNz = max(1.0 - nz, 0.0);
+    float omNz2 = omNz * omNz;
+    float fresnel = 0.02 + 0.98 * (omNz2 * omNz2);
     float dyHead = (vUv.y - 0.76) / 0.16;
     float headHighlight = exp(-(dyHead * dyHead)) * exp(-vUv.x * vUv.x * 5.5);
 
@@ -83,18 +86,33 @@ void main() {
     float phase = 0.35 + 0.45 * (backAmt * backAmt) + 0.55 * min(12.56637 * phaseHG(cosFwd, 0.55), 3.0);
 
     vec3 tint = mix(vec3(0.76, 0.86, 0.96), vec3(0.84, 0.92, 1.0), isWaterOrPuddle * 0.7 + vSeed * 0.3);
-    vec3 bodyRad = (vAmbLocal * (0.34 + 0.48 * fresnel) + sunCol * (vSunVis * 0.14 * phase)) * tint;
-    vec3 glintRad = (sunCol * (vSunVis * (0.85 * phase + 0.95 * headHighlight)) + vAmbLocal * (0.95 * headHighlight + 0.65 * fresnel)) * tint;
-    // Soft 0.08 HDR knee.
-    glintRad = glintRad / (vec3(1.0) + glintRad * 0.08);
+    vec3 localGlass = vec3(0.95, 0.98, 1.0);
+    vec3 bodyRad = vAmbLocal * (0.32 + 0.62 * fresnel) * localGlass + sunCol * (vSunVis * 0.12 * phase) * tint;
+    vec3 glintRad = sunCol * (vSunVis * (0.85 * phase + 0.95 * headHighlight)) * tint
+            + vAmbLocal * (1.10 * headHighlight + 0.75 * fresnel) * localGlass;
+    // Hue-preserving 0.08 HDR knee.
+    glintRad = rainSoftKnee(glintRad, 0.08);
     vec3 L_glint = glintRad * (alpha * (0.18 + 0.85 * headHighlight + 0.35 * fresnel));
 
-    // Apply volumetric fog (FroxelAccum) transmittance + in-scatter.
+    // Apply volumetric fog (FroxelAccum) transmittance + in-scatter + 2-tap front BlockFog haze.
     float fogW = clamp(sqrt(clamp((vViewDist - 0.5) / 319.5, 0.0, 1.0)), 0.01, 0.99);
     vec4 froxel = texture(FroxelAccum, vec3(screenUv, fogW));
     float fogTrans = clamp(froxel.a, 0.25, 1.0);
     vec3 fogRgb = sanitizeRgb(froxel.rgb, HDR_CLAMP_MAX);
+    vec3 frontBf = (params.blockFogAnchorAndCalib.w > 0.0)
+            ? rainMarchFrontBlockFog(
+                BlockFogVolume,
+                params.blockFogAnchorAndCalib.xyz,
+                params.blockFogAnchorAndCalib.w,
+                params.eyeCamRelAndFov.xyz,
+                viewDir,
+                vViewDist,
+                params.camWorldPosAndTime.y,
+                false,
+                2
+            )
+            : vec3(0.0);
 
-    vec3 finalRgb = (bodyRad * alpha + L_glint) * fogTrans + fogRgb * alpha;
+    vec3 finalRgb = (bodyRad * alpha + L_glint) * fogTrans + (fogRgb + frontBf) * alpha;
     outColor = vec4(sanitizeRgb(finalRgb, HDR_CLAMP_MAX), alpha);
 }

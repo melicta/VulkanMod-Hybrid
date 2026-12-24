@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+
+// Dispatch (32, 32, 1): each workgroup integrates one texel of the 32x32 Multi-Scat LUT
+// using 64 isotropic Fibonacci sphere directions in parallel (Hillaire EGSR 2020 §5.5.2).
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} params;
+
+layout(set = 0, binding = 1) uniform sampler2D transmittanceLUT;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outMultiScat;
+
+shared vec3 sLum[64];
+shared vec3 sFms[64];
+
+void main() {
+    ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    ivec2 size = imageSize(outMultiScat);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationIndex;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(size);
+    vec2 unitUv = atmoSubUvToUnit(uv, vec2(size));
+
+    float muS = unitUv.x * 2.0 - 1.0;
+    float r = clamp(
+        ATMO_BOTTOM_RADIUS_KM + unitUv.y * ATMO_HEIGHT_KM,
+        ATMO_BOTTOM_RADIUS_KM + 0.001,
+        ATMO_TOP_RADIUS_KM - 0.001
+    );
+
+    vec3 ro = vec3(0.0, r, 0.0);
+    vec3 sunDir = vec3(sqrt(max(1.0 - muS * muS, 0.0)), muS, 0.0);
+
+    // Uniform 64-direction Fibonacci sphere sample
+    float iF = float(tid) + 0.5;
+    float cosT = 1.0 - 2.0 * (iF / 64.0);
+    float sinT = sqrt(max(1.0 - cosT * cosT, 0.0));
+    float phi = 2.399963229728653 * iF;
+    vec3 rd = vec3(cos(phi) * sinT, cosT, sin(phi) * sinT);
+
+    float tTop = atmoRaySphereNearest(ro, rd, ATMO_TOP_RADIUS_KM);
+    float tGround = atmoRaySphereNearest(ro, rd, ATMO_BOTTOM_RADIUS_KM);
+    bool hitGround = (tGround > 0.0);
+    float tMax = hitGround ? tGround : max(tTop, 0.0);
+
+    vec3 trans = vec3(1.0);
+    vec3 lum = vec3(0.0);
+    vec3 fms = vec3(0.0);
+
+    const float isoPhase = 1.0 / (4.0 * ATMO_PI);
+    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+    vec3 groundAlbedo = clamp(params.groundAlbedoAndPlanetH.rgb, vec3(0.0), vec3(1.0));
+
+    if (tMax > 0.0) {
+        const int STEPS = 20;
+        float dt = tMax / float(STEPS);
+
+        for (int i = 0; i < STEPS; ++i) {
+            float t = (float(i) + 0.5) * dt;
+            vec3 p = ro + rd * t;
+            float pR = length(p);
+            float alt = pR - ATMO_BOTTOM_RADIUS_KM;
+            AtmoMedium m = sampleAtmoMedium(alt, turbidity);
+
+            vec3 stepTrans = exp(-m.extinction * dt);
+            vec3 scatter = m.rayleighScat + vec3(m.mieScat);
+
+            vec3 upP = p / max(pR, 1e-6);
+            float muSP = dot(upP, sunDir);
+            float shadowHit = atmoRaySphereNearest(p + upP * 0.001, sunDir, ATMO_BOTTOM_RADIUS_KM);
+            vec3 sunTrans = (shadowHit > 0.0)
+                ? vec3(0.0)
+                : atmoSampleTransmittance(transmittanceLUT, pR, muSP);
+
+            vec3 safeExt = max(m.extinction, vec3(1e-6));
+            vec3 integ = (vec3(1.0) - stepTrans) / safeExt;
+
+            lum += trans * (scatter * isoPhase * sunTrans) * integ;
+            fms += trans * scatter * integ;
+            trans *= stepTrans;
+        }
+
+        if (hitGround) {
+            vec3 pG = ro + rd * tGround;
+            vec3 upG = normalize(pG);
+            float muSG = dot(upG, sunDir);
+            if (muSG > 0.0) {
+                vec3 sunTransG = atmoSampleTransmittance(transmittanceLUT, ATMO_BOTTOM_RADIUS_KM, muSG);
+                lum += trans * sunTransG * (muSG * groundAlbedo * ATMO_INV_PI);
+            }
+        }
+    }
+
+    sLum[tid] = sanitizeRgb(lum, 10.0);
+    sFms[tid] = sanitizeRgb(fms, 10.0);
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sLum[tid] += sLum[tid + stride];
+            sFms[tid] += sFms[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        vec3 l2nd = sLum[0] * (1.0 / 64.0);
+        vec3 fMs = clamp(sFms[0] * (1.0 / 64.0), vec3(0.0), vec3(0.95));
+        vec3 psiMs = l2nd / max(vec3(1.0) - fMs, vec3(0.05));
+        imageStore(outMultiScat, gid, vec4(sanitizeRgb(psiMs, 10.0), 1.0));
+    }
+}

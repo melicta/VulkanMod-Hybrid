@@ -64,6 +64,10 @@ public final class HybridBenchmarkHelper {
     private static volatile long lockedDayTime = 3500L;
     private static volatile float activeSceneRain = -1.0f;
     private static volatile float activeSceneThunder = -1.0f;
+    private static volatile int activeSceneMoonPhase = -1;
+    private static volatile float activeSceneCloudCoverage = -1.0f;
+    private static volatile float activeSceneCloudType = -1.0f;
+    private static volatile float activeSceneWindSpeed = -1.0f;
 
     private HybridBenchmarkHelper() {
     }
@@ -74,6 +78,22 @@ public final class HybridBenchmarkHelper {
 
     public static float getActiveSceneThunder() {
         return activeSceneThunder;
+    }
+
+    public static int getActiveSceneMoonPhase() {
+        return activeSceneMoonPhase;
+    }
+
+    public static float getActiveSceneCloudCoverage() {
+        return activeSceneCloudCoverage;
+    }
+
+    public static float getActiveSceneCloudType() {
+        return activeSceneCloudType;
+    }
+
+    public static float getActiveSceneWindSpeed() {
+        return activeSceneWindSpeed;
     }
 
     public static void reset() {
@@ -87,6 +107,10 @@ public final class HybridBenchmarkHelper {
         statsReset = false;
         activeSceneRain = -1.0f;
         activeSceneThunder = -1.0f;
+        activeSceneMoonPhase = -1;
+        activeSceneCloudCoverage = -1.0f;
+        activeSceneCloudType = -1.0f;
+        activeSceneWindSpeed = -1.0f;
         restoreOptionsIfSaved();
     }
 
@@ -240,6 +264,16 @@ public final class HybridBenchmarkHelper {
                 if (Float.isNaN(HybridConfig.TEST_YAW)) {
                     yaw = targetYaw + (float) (Math.sin(t) * 28.0);
                 }
+            } else if ("cloud_fast_wind".equals(HybridConfig.BENCH_SCENE) && hybrid != null) {
+                float t = hybrid.getWorldFrameCounter() * 0.025f;
+                if (Float.isNaN(HybridConfig.TEST_YAW)) {
+                    yaw = targetYaw + (float) (Math.sin(t) * 32.0);
+                }
+            } else if ("cloud_flythrough".equals(HybridConfig.BENCH_SCENE) && hybrid != null) {
+                float t = hybrid.getWorldFrameCounter() * 0.018f;
+                py = 360.0 + Math.sin(t) * 180.0;
+                px = targetX + Math.sin(t * 0.45) * 48.0;
+                pz = targetZ + t * 22.0;
             }
             clientPlayer.setPos(px, py, pz);
             clientPlayer.xo = px;
@@ -302,12 +336,24 @@ public final class HybridBenchmarkHelper {
         player.onUpdateAbilities();
 
         boolean isRainScene = scene.startsWith("rain_");
+        boolean isWeatherCloudScene = isRainScene
+                || scene.startsWith("sky_")
+                || scene.startsWith("cloud_")
+                || scene.startsWith("weather_")
+                || "night_full_moon".equals(scene)
+                || "night_crescent_clouds".equals(scene);
+        if (!isWeatherCloudScene || isRainScene) {
+            activeSceneMoonPhase = -1;
+            activeSceneCloudCoverage = -1.0f;
+            activeSceneCloudType = -1.0f;
+            activeSceneWindSpeed = -1.0f;
+        }
         if (HybridConfig.TEST_RAIN > 0.01f || HybridConfig.TEST_THUNDER > 0.01f) {
             boolean thunder = HybridConfig.TEST_THUNDER > 0.01f;
             level.setWeatherParameters(0, 12000, true, thunder);
             level.setRainLevel(HybridConfig.TEST_RAIN > 0.01f ? HybridConfig.TEST_RAIN : 1.0f);
             level.setThunderLevel(thunder ? HybridConfig.TEST_THUNDER : 0.0f);
-        } else if (!isRainScene) {
+        } else if (!isWeatherCloudScene) {
             activeSceneRain = -1.0f;
             activeSceneThunder = -1.0f;
             level.setWeatherParameters(12000, 0, false, false);
@@ -336,6 +382,25 @@ public final class HybridBenchmarkHelper {
             case "rain_storm" -> setupRainCourtyardScene(level, 1.0f, 1.0f, false, 6000L);
             case "rain_shelter" -> setupRainCourtyardScene(level, 1.0f, 0.85f, true, 5200L);
             case "rain_motion" -> setupRainCourtyardScene(level, 1.0f, 0.85f, false, 5200L);
+            case "sky_clear" -> setupSkyCloudScene(level, player, 0.0f, 0.15f, 8.0f, -1, 0.0f, 0.0f, 3500L, 15.0f, -12.0f, 12.0);
+            case "cloud_partly" -> setupSkyCloudScene(level, player, 0.45f, 0.25f, 10.0f, -1, 0.0f, 0.0f, 3200L, 15.0f, -14.0f, 12.0);
+            case "cloud_overcast" -> setupSkyCloudScene(level, player, 0.90f, 0.55f, 12.0f, -1, 0.2f, 0.0f, 4500L, 15.0f, -10.0f, 12.0);
+            case "cloud_cb_anvil" -> setupSkyCloudScene(level, player, 0.72f, 0.92f, 14.0f, -1, 0.35f, 0.5f, 5000L, 15.0f, -16.0f, 12.0);
+            case "weather_thunderstorm" -> {
+                applyCloudOverrides(0.95f, 0.95f, 28.0f, -1);
+                setupRainCourtyardScene(level, 1.0f, 1.0f, false, 6500L);
+                targetPitch = -8.0f;
+            }
+            case "sky_sunset_after_rain" -> {
+                applyCloudOverrides(0.55f, 0.35f, 11.0f, -1);
+                setupRainCourtyardScene(level, 0.15f, 0.0f, false, 12150L);
+                targetYaw = 90.0f;
+                targetPitch = -8.0f;
+            }
+            case "night_full_moon" -> setupSkyCloudScene(level, player, 0.20f, 0.20f, 7.0f, 0, 0.0f, 0.0f, 18000L, 0.0f, -25.0f, 12.0);
+            case "night_crescent_clouds" -> setupSkyCloudScene(level, player, 0.55f, 0.30f, 9.0f, 3, 0.0f, 0.0f, 18500L, 0.0f, -20.0f, 12.0);
+            case "cloud_fast_wind" -> setupSkyCloudScene(level, player, 0.60f, 0.40f, 42.0f, -1, 0.0f, 0.0f, 3800L, 15.0f, -16.0f, 12.0);
+            case "cloud_flythrough" -> setupSkyCloudScene(level, player, 0.68f, 0.45f, 12.0f, -1, 0.0f, 0.0f, 3500L, 0.0f, -4.0f, 12.0);
             default -> setupDayScene(level, player);
         }
 
@@ -990,6 +1055,40 @@ public final class HybridBenchmarkHelper {
         targetYaw = 15.0f;
         targetPitch = 14.0f;
         lockedDayTime = 2500L;
+    }
+
+    private static void applyCloudOverrides(float coverage, float cloudType, float windSpeed, int moonPhase) {
+        activeSceneCloudCoverage = (HybridConfig.TEST_CLOUD_COVERAGE >= 0.0f) ? HybridConfig.TEST_CLOUD_COVERAGE : coverage;
+        activeSceneCloudType = (HybridConfig.TEST_CLOUD_TYPE >= 0.0f) ? HybridConfig.TEST_CLOUD_TYPE : cloudType;
+        activeSceneWindSpeed = (HybridConfig.TEST_WIND_SPEED >= 0.0f) ? HybridConfig.TEST_WIND_SPEED : windSpeed;
+        activeSceneMoonPhase = (HybridConfig.TEST_MOON_PHASE >= 0) ? HybridConfig.TEST_MOON_PHASE : moonPhase;
+    }
+
+    private static void setupSkyCloudScene(ServerLevel level, ServerPlayer player,
+                                           float coverage, float cloudType, float windSpeed,
+                                           int moonPhase, float rain, float thunder,
+                                           long dayTime, float yaw, float pitch, double elevOffset) {
+        applyCloudOverrides(coverage, cloudType, windSpeed, moonPhase);
+        float effRain = (HybridConfig.TEST_RAIN >= 0.0f) ? HybridConfig.TEST_RAIN : rain;
+        float effThunder = (HybridConfig.TEST_THUNDER >= 0.0f) ? HybridConfig.TEST_THUNDER : thunder;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        boolean raining = effRain > 0.01f;
+        boolean thundering = effThunder > 0.01f;
+        level.setWeatherParameters(raining ? 0 : 12000, raining ? 12000 : 0, raining, thundering);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+
+        int bx = (int) Math.floor(player.getX());
+        int bz = (int) Math.floor(player.getZ());
+        level.getChunk(bx >> 4, bz >> 4);
+        int camSurfaceY = Math.max(64, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz));
+        targetX = bx + 0.5;
+        targetY = camSurfaceY + elevOffset;
+        targetZ = bz + 0.5;
+        targetYaw = yaw;
+        targetPitch = pitch;
+        lockedDayTime = dayTime;
     }
 
     private static void setupDayScene(ServerLevel level, ServerPlayer player) {

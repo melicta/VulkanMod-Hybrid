@@ -114,7 +114,7 @@ vec3 sampleTranslucentSkyReflection(
     return (sky + sunColor * (sunGlint * sunVis * step(-0.02, rawElev))) * skyGate;
 }
 
-// Analytical cloud reflection matching cloud_halfres.comp wind & noise scale 1:1.
+// Analytical cloud reflection matching cloud_raymarch.comp / clouds_common.glsl wind & noise scale 1:1.
 vec3 evalWaterSkyAndClouds(
     sampler3D cloudNoiseTex, vec3 R, vec3 sunDir, vec3 sunColor, float rawElev,
     int dimMode, vec3 envFogLin, vec3 worldPos, float timeSec, float skyGate,

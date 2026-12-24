@@ -14,6 +14,7 @@ import net.vulkanmod.vulkan.hybrid.ParamWriter;
 import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import net.vulkanmod.vulkan.hybrid.VoxelWorldManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
@@ -58,6 +59,7 @@ public final class SharcRadianceCache {
 
     private StorageBuffer dummyKeysBuffer;
     private StorageBuffer dummyResolvedBuffer;
+    private StorageBuffer dummyAtmoParamsBuffer;
     private boolean dummyCleared = false;
 
     private StorageBuffer keysBuffer;
@@ -83,6 +85,9 @@ public final class SharcRadianceCache {
     private StorageBufferDescriptor uKeysDesc;
     private StorageBufferDescriptor uAccumDesc;
     private StorageBufferDescriptor uResolvedDesc;
+    private ImageDescriptor uSkyCloudEnvDesc;
+    private ImageDescriptor uBeerShadowDesc;
+    private StorageBufferDescriptor uAtmoParamsDesc;
 
     private ComputePipeline resolvePipeline;
     private StorageBufferDescriptor rParamsDesc;
@@ -112,6 +117,8 @@ public final class SharcRadianceCache {
                 "Hybrid SharcDummyKeys", DUMMY_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
         this.dummyResolvedBuffer = new StorageBuffer(
                 "Hybrid SharcDummyResolved", DUMMY_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+        this.dummyAtmoParamsBuffer = new StorageBuffer(
+                "Hybrid SharcDummyAtmoParams", AtmosphereManager.PARAMS_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
         this.dummyCleared = false;
 
         this.paramsBuffers = new PerFrameParamBuffer("Hybrid SharcParams", PARAMS_BYTES, this.framesNum);
@@ -137,6 +144,9 @@ public final class SharcRadianceCache {
         this.uKeysDesc = new StorageBufferDescriptor(11, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.uAccumDesc = new StorageBufferDescriptor(12, "SharcAccumBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.uResolvedDesc = new StorageBufferDescriptor(13, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uSkyCloudEnvDesc = new ImageDescriptor(14, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.uBeerShadowDesc = new ImageDescriptor(15, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.uAtmoParamsDesc = new StorageBufferDescriptor(16, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "SharcParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rKeysDesc = new StorageBufferDescriptor(1, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -187,6 +197,9 @@ public final class SharcRadianceCache {
                 .addStorageBuffer(this.uKeysDesc)
                 .addStorageBuffer(this.uAccumDesc)
                 .addStorageBuffer(this.uResolvedDesc)
+                .addImageDescriptor(this.uSkyCloudEnvDesc)
+                .addImageDescriptor(this.uBeerShadowDesc)
+                .addStorageBuffer(this.uAtmoParamsDesc)
                 .build();
 
         this.resolvePipeline = ComputePipeline.builder("sharc_resolve")
@@ -276,7 +289,8 @@ public final class SharcRadianceCache {
             return;
         }
         boolean clearDummy = !this.dummyCleared
-                && this.dummyKeysBuffer != null && this.dummyResolvedBuffer != null;
+                && this.dummyKeysBuffer != null && this.dummyResolvedBuffer != null
+                && this.dummyAtmoParamsBuffer != null;
         boolean clearActive = this.active && this.pendingClear
                 && this.keysBuffer != null && this.accumBuffer != null && this.resolvedBuffer != null;
         if (clearDummy || clearActive) {
@@ -287,6 +301,7 @@ public final class SharcRadianceCache {
                 if (clearDummy) {
                     vkCmdFillBuffer(cmd, this.dummyKeysBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
                     vkCmdFillBuffer(cmd, this.dummyResolvedBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+                    vkCmdFillBuffer(cmd, this.dummyAtmoParamsBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
                     this.dummyCleared = true;
                 }
                 if (clearActive) {
@@ -395,7 +410,23 @@ public final class SharcRadianceCache {
             ShadowMap shadowMap,
             VoxelWorldManager voxelWorld,
             LightGridManager lightGrid,
-            RtAccelerationManager rtManager
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT
+    ) {
+        dispatchUpdate(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, rtManager, skyCloudEnvLUT, null, null);
+    }
+
+    public void dispatchUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap
     ) {
         if (!isActive() || this.updatePipeline == null || this.paramsBuffers == null
                 || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -405,6 +436,13 @@ public final class SharcRadianceCache {
         if (paramsBuf == null) {
             return;
         }
+        StorageBuffer atmoBuf = (atmosphereManager != null && atmosphereManager.getParamsBuffer(frameIndex) != null)
+                ? atmosphereManager.getParamsBuffer(frameIndex)
+                : this.dummyAtmoParamsBuffer;
+        VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
+                : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
+                        ? atmosphereManager.getDummyWhiteBsm()
+                        : shadowMap.getDepthImage());
 
         this.uParamsDesc.setBuffer(paramsBuf);
         this.uLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -423,6 +461,9 @@ public final class SharcRadianceCache {
         this.uKeysDesc.setBuffer(this.keysBuffer);
         this.uAccumDesc.setBuffer(this.accumBuffer);
         this.uResolvedDesc.setBuffer(this.resolvedBuffer);
+        this.uSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.uBeerShadowDesc.setImage(bsmImg);
+        this.uAtmoParamsDesc.setBuffer(atmoBuf);
 
         this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID / 8, PROBE_GRID / 8, 1);
     }
@@ -485,6 +526,10 @@ public final class SharcRadianceCache {
         if (this.dummyResolvedBuffer != null) {
             this.dummyResolvedBuffer.scheduleFree();
             this.dummyResolvedBuffer = null;
+        }
+        if (this.dummyAtmoParamsBuffer != null) {
+            this.dummyAtmoParamsBuffer.scheduleFree();
+            this.dummyAtmoParamsBuffer = null;
         }
         this.dummyCleared = false;
         this.framesNum = 0;
