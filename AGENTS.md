@@ -23,9 +23,9 @@
     + instanced shadow_proxy.vsh, depth-only shadow_terrain_solid.vsh)
   → MrtGbuffer (1720×720: gAlbedo, gNormalMat[0/1], gMotion [+STORAGE_BIT], gEmissive, gDepth)
   → Pre-Window A 1a (ATMO_LUTS):
-      atmo_skyview.comp (dirty-rebuilt trans/multiscat) | weather_sim.comp | cloud_macro_update.comp
+      atmo_skyview.comp (dirty-rebuilt trans/multiscat)
   → Pre-Window A 1b (ATMO_LUTS):
-      cloud_shadow_bsm.comp (amortized 512² Beer Shadow Map)
+      cloud_prep.comp (unified 512² cloudCoverageMap R16F + 512² beerShadowMap RGBA8)
       | atmo_env_oct.comp (leaves skyCloudEnvLUT in GENERAL for Window A pre-barrier, readInFragment = true)
   → Window A (1 batched pre-barrier, NO barriers between dispatches):
       restir_di_temporal.comp | irc_update.comp | froxel_inject.comp
@@ -83,11 +83,10 @@
 | `transmittanceLUT`, `multiScatLUT` | `R16G16B16A16_SFLOAT` (`256×64`, `32²`) | Hillaire 2020 atmosphere LUTs; dirty-rebuilt on turbidity/ground-albedo change |
 | `skyViewLUT`, `skyCloudEnvLUT` | `R16G16B16A16_SFLOAT` (`192×108`, `64×32`) | Per-frame sky-view & octahedral sky/cloud env LUTs; **keep `skyCloudEnvLUT` behind existing cave guards** |
 | `aerialPerspectiveLUT` | `R16G16B16A16_SFLOAT` (`32³`) | Camera-frustum aerial perspective volume written in Window A; **gate behind existing cave guards** |
-| `weatherMap[0/1]`, `weatherDyn[0/1]` | `R16G16B16A16_SFLOAT` (`256²`) | Ping-ponged 2D dynamic weather ROM (`weather_sim.comp`, `16384 m` domain) |
-| `cloudMacroVol[0/1]`, `cloudMacroSupermask` | `R8G8B8A8_UNORM` (`128×32×128`), `R8_UNORM` (`32×8×32`) | 3D macro-voxel profile + chamfer DF + brick supermask (`cloud_macro_update.comp`, `1/16` tile/frame) |
-| `cloudShapeNoise3D`, `cloudDetailNoise3D`, `curlNoise2D`, `cirrusNoise2D` | `R8G8B8A8_UNORM` (`128³`, `64³`, `128²`, `256²`) | One-time procedural cloud noise LUTs (`cloud_noise_init*.comp`) |
-| `beerShadowMap` | `R16G16B16A16_SFLOAT` (`512²`) | Amortized `1/4`-tile Beer Shadow Map (`cloud_shadow_bsm.comp`): `.r = frontDepthM`, `.g = totalOpticalDepth`, `.b = meanSigma`, **`.a = baseTransmittance` (`[0.08, 1.0]`)** |
-| `cloudRaw`, `cloudAux`, `cloudHist[0/1]`, `cloudMeta[0/1]` | `RGBA16F`, `RG16F`, `RGBA16F`, `RGBA16F` | Sized dynamically by `HybridConfig.CloudQuality` (`PERFORMANCE`: `1/4`, `40` steps; `BALANCED`: `1/2` checker, `56` steps; `HIGH`: `1/1` checker, `64` steps) |
+| `cloudCoverageMap` | `R16_SFLOAT` (`512²`) | Per-frame radial-distorted local cloud coverage map written by `cloud_prep.comp` |
+| `worleyBubbly3D`, `worleySwirley3D`, `cloudNoise2D` | `R8_UNORM` (`64³`), `R8_UNORM` (`64³`), `RGBA8_UNORM` (`512²`) | One-time procedural cloud noise LUTs: F1 Worley bubbly/swirley curl 3D (`cloud_noise_init.comp`) & 2D multi-channel + Blue Noise `.b` (`cloud_noise_init_2d.comp`) |
+| `beerShadowMap` | `R8G8B8A8_UNORM` (`512²`) | Per-frame Beer Shadow Map written by unified `cloud_prep.comp` |
+| `cloudRaw`, `cloudAux`, `cloudHist[0/1]`, `cloudMeta[0/1]` | `RGBA16F`, `RG16F`, `RGBA16F`, `RGBA16F` | Sized dynamically by `HybridConfig.CloudQuality` (`PERFORMANCE`: `1/2` res `2×2` checker, `24` steps, no congestus; `BALANCED`: `1/1` res `2×2` checker, `32` steps, congestus; `HIGH`: `1/1` res `2×2` checker, `48` steps, congestus). `cloudMeta`: `.r=hitKm, .g=pixelAge/20, .b=ambientScatterLuma, .a=disoccFlag` |
 | `exposureStateBuffer` | `16 B` SSBO | Owned by `PostProcessManager`. GPU-only reset via `pendingExposureReset` — **NEVER CPU-write while frames are in flight** |
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a) >> 8) & 0xFFu) / 240.0, 0.0, 1.0)` (NOT 4-bit `>> 12 & 0xF`). `_hybridSkyLight` is intentionally unused in primary FS |
 
@@ -101,7 +100,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 - `SharcRadianceCache.PARAMS_BYTES = 256` (`HYBRID_SHARC_PARAMS_FIELDS`)
 - `RainParticleManager.PARAMS_BYTES = 608` (`HYBRID_RAIN_PARAMS_FIELDS`)
 - `AtmosphereManager.PARAMS_BYTES = 512` (`HYBRID_ATMOSPHERE_PARAMS_FIELDS`)
-- `WeatherSimulationManager.PARAMS_BYTES = 176` (`HYBRID_WEATHER_PARAMS_FIELDS`)
+- `WeatherSimulationManager.PARAMS_BYTES = 256` (`HYBRID_WEATHER_PARAMS_FIELDS`)
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
 
@@ -117,7 +116,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 | `DirectLightParams` (`448 B`) | `432` | `cloudShadowBounds` | `(bsmOriginX, bsmOriginZ, bsmHalfExtent, active)` |
 | `AtmosphereParams` (`512 B`) | `320` / `352` | `moonSunLightDirAndInt.w` / `moonRadianceAndEarth` | Phase factor in `moonSunLightDirAndInt.w`; un-phased lunar radiance in `moonRadianceAndEarth.rgb` |
 | `AtmosphereParams` (`512 B`) | `416` / `432..495` / `496` | `cloudShadowBounds` / `lightning0..3` / `atmoFlagsAndFrame` | BSM bounds; 4-slot cam-rel lightning pool; `ivec4(dimMode, atmoFlags, frame, 32)` |
-| `WeatherParams` (`176 B`) | `96` / `112` / `128` / `160` | `simSliceInfo` / `gridDims` / `macroAnchorXZ` / `cloudAdvectXZ` | `(weatherQuad, macroTile, resetMask, frame)`; `(256,128,32,32)`; `(originXZ, 32, 32)`; `(cuAdvXZ, ciAdvXZ)` |
+| `WeatherParams` (`256 B`) | `96` / `112` / `128` / `144` / `240` | `weatherAxesAndDay` / `l0CoverageAndBlend` / `l0DetailAndSharp` / `l0OpticsAndShadow` / `weatherFlagsAndFrame` | 3-axis weather + day factor; L0 coverage & stratus blend; detail & edge sharpness; extinction/scattering/shadow; flags & frame |
 | `GiParams` (`352 B`) | `268` | `worldPhase.w` | `dimMode + clamp(nightVisionScale, 0, 1) * 0.5` |
 | `GiParams` (`352 B`) | `320` | `originSecDelta` | Toroidal voxel section origin shift |
 | `GiParams` (`352 B`) | `336` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
@@ -138,6 +137,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 | `TranslucentUB` | — | `TranslucentEnvMeta4` | `(dimMode, fogMode, hasSkyLight, renderDistBlocks)` |
 | `TranslucentUB` | — | `TranslucentBlockFog4` | `(blockFogAnchor.xyz, calibration)` (`0` when inactive) |
 | `TranslucentUB` | — | `TranslucentTlasOffset4` | `(tlasCamOffset.xyz, float(rtFlags))` |
+| `TranslucentUB` | — | `TranslucentRainRipple4.zw` | `visualSunDir.xz` (`SkyViewLUT` bound on slot 7 / binding 12) |
 
 ## 5. Math, Shadow, Voxel, Dimension & Vulkan Pitfalls
 
@@ -180,7 +180,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 63 hybrid GLSL shaders (41 .comp, 11 .vsh, 11 .fsh; + 16 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 16 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -207,11 +207,12 @@ done
   -Dvulkanmod.hybrid.autoScreenshotFrames=180 -Dvulkanmod.hybrid.autoQuit=true
 
 # 4. Steady-state perf + visual check (validation off; never run two runClient instances at once)
-# Valid benchScene values (29):
+# Valid benchScene values (33):
 #   Original (14): showcase, forest, day, night, hall, sunroom, cave, cave_far,
 #                  cave_leak, partial, underwater, nether, end, death_respawn
 #   Rain (5):      rain_normal, rain_heavy, rain_storm, rain_shelter, rain_motion
-#   Sky/Cloud (10): sky_clear, cloud_partly, cloud_overcast, cloud_cb_anvil,
+#   Sky/Cloud (14): sky_clear, sky_clear_sun, cloud_ref_clear, cloud_ref_rain,
+#                   cloud_ref_thunder, cloud_partly, cloud_overcast, cloud_cb_anvil,
 #                   weather_thunderstorm, sky_sunset_after_rain, night_full_moon,
 #                   night_crescent_clouds, cloud_fast_wind, cloud_flythrough
 ./gradlew --console=plain runClient \
