@@ -30,7 +30,7 @@ import static org.lwjgl.vulkan.VK10.*;
 /**
  * Step 6 volumetric atmosphere &amp; clouds manager:
  * <ul>
- *     <li>Amortized {@code 512x512} Beer Shadow Map ({@code cloud_shadow_bsm.comp})</li>
+ *     <li>Unified {@code 512x512} cloud coverage map + Beer Shadow Map ({@code cloud_prep.comp})</li>
  *     <li>Split Window A/B volumetric clouds ({@code cloud_raymarch.comp} +
  *         {@code cloud_temporal_resolve.comp}) with dynamic {@link HybridConfig.CloudQuality} sizing</li>
  *     <li>{@code 128x64x64} froxel volumetric fog ({@code froxel_inject.comp} + {@code froxel_raymarch.comp})
@@ -51,12 +51,11 @@ public class VolumetricManager {
     private static final float CLOUD_TOP_Y = WeatherSimulationManager.MACRO_ORIGIN_Y + WeatherSimulationManager.MACRO_HEIGHT_M;
 
     public static final int BSM_DIM = 512;
-    public static final float BSM_HALF_EXTENT_M = 1536.0f;
+    public static final float BSM_HALF_EXTENT_M = 256.0f;
     private static final float BSM_ANCHOR_SNAP_M = 64.0f;
-    private static final float BSM_REF_Y = 540.0f;
-    private static final float BSM_Z_RANGE = 2560.0f;
+    private static final float BSM_Z_RANGE = 4096.0f;
     private static final float BSM_SUN_DOT_REBUILD = 0.998f;
-    private static final float BSM_MIN_LIGHT_Y = 0.14f;
+    private static final float BSM_MIN_LIGHT_Y = 0.06f;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
@@ -106,6 +105,7 @@ public class VolumetricManager {
     private final Vector3f bsmLightDir = new Vector3f(0.0f, 1.0f, 0.0f);
     private final Vector3f lastBsmSunDir = new Vector3f(0.0f, 1.0f, 0.0f);
     private double bsmOriginX = 0.0;
+    private double bsmOriginY = 0.0;
     private double bsmOriginZ = 0.0;
     private float bsmHalfExtentM = BSM_HALF_EXTENT_M;
     private int bsmTileIdx = 0;
@@ -121,40 +121,32 @@ public class VolumetricManager {
     private float camFracCellY;
     private float camFracCellZ;
 
-    // cloud_shadow_bsm.comp (16 B PC, bindings 0..9)
-    private ComputePipeline bsmPipeline;
-    private StorageBufferDescriptor bVolParamsDesc;
-    private StorageBufferDescriptor bAtmoParamsDesc;
-    private StorageBufferDescriptor bWeatherParamsDesc;
-    private ImageDescriptor bMacroVolDesc;
-    private ImageDescriptor bWeatherMapDesc;
-    private ImageDescriptor bWeatherDynDesc;
-    private ImageDescriptor bShapeNoiseDesc;
-    private ImageDescriptor bDetailNoiseDesc;
-    private ImageDescriptor bCurlNoiseDesc;
-    private ImageDescriptor bOutBsmDesc;
+    // cloud_prep.comp (zero push constants, bindings 0..5)
+    private ComputePipeline cloudPrepPipeline;
+    private StorageBufferDescriptor pVolParamsDesc;
+    private StorageBufferDescriptor pAtmoParamsDesc;
+    private StorageBufferDescriptor pWeatherParamsDesc;
+    private ImageDescriptor pNoise2dDesc;
+    private ImageDescriptor pOutCoverageDesc;
+    private ImageDescriptor pOutBsmDesc;
 
-    // cloud_raymarch.comp (16 B PC, bindings 0..16)
+    // cloud_raymarch.comp (16 B PC, bindings 0..12)
     private ComputePipeline cloudRaymarchPipeline;
     private StorageBufferDescriptor crVolParamsDesc;
     private StorageBufferDescriptor crAtmoParamsDesc;
     private StorageBufferDescriptor crWeatherParamsDesc;
     private ImageDescriptor crDepthDesc;
-    private ImageDescriptor crMacroVolDesc;
-    private ImageDescriptor crMacroSupermaskDesc;
-    private ImageDescriptor crWeatherMapDesc;
-    private ImageDescriptor crWeatherDynDesc;
-    private ImageDescriptor crShapeNoiseDesc;
-    private ImageDescriptor crDetailNoiseDesc;
-    private ImageDescriptor crCurlNoiseDesc;
-    private ImageDescriptor crCirrusNoiseDesc;
+    private ImageDescriptor crCoverageMapDesc;
+    private ImageDescriptor crNoise2dDesc;
+    private ImageDescriptor crWorleyBubblyDesc;
+    private ImageDescriptor crWorleySwirleyDesc;
     private ImageDescriptor crSkyViewDesc;
     private ImageDescriptor crTransDesc;
     private ImageDescriptor crBsmDesc;
     private ImageDescriptor crOutRawDesc;
     private ImageDescriptor crOutAuxDesc;
 
-    // cloud_temporal_resolve.comp (16 B PC, bindings 0..10)
+    // cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
     private ComputePipeline cloudResolvePipeline;
     private StorageBufferDescriptor ctVolParamsDesc;
     private StorageBufferDescriptor ctAtmoParamsDesc;
@@ -164,7 +156,6 @@ public class VolumetricManager {
     private ImageDescriptor ctInAuxDesc;
     private ImageDescriptor ctInResolvedPrevDesc;
     private ImageDescriptor ctInMetaPrevDesc;
-    private ImageDescriptor ctWeatherDynDesc;
     private ImageDescriptor ctOutResolvedDesc;
     private ImageDescriptor ctOutMetaDesc;
 
@@ -212,12 +203,14 @@ public class VolumetricManager {
     private ImageDescriptor mSkyCloudEnvDesc;
     private ImageDescriptor mOutMotionDesc;
     private ImageDescriptor mCloudMetaDesc;
-    private ImageDescriptor mWeatherDynDesc;
+    private StorageBufferDescriptor mWeatherParamsDesc;
     private ImageDescriptor mOutHdrDesc;
 
     // Pre-allocated zero-alloc barrier batches
     private final VulkanImage[] compositeWriteBatch = new VulkanImage[3];
     private final VulkanImage[] finalReadBatch = new VulkanImage[3];
+    private final VulkanImage[] prepReadBatch = new VulkanImage[1];
+    private final VulkanImage[] prepWriteBatch = new VulkanImage[2];
     private final VulkanImage[] singleImageBatch = new VulkanImage[1];
 
     private int ping = 0;
@@ -270,16 +263,15 @@ public class VolumetricManager {
                 ? HybridConfig.CLOUD_QUALITY
                 : HybridConfig.CloudQuality.BALANCED;
         this.allocatedCloudQuality = q;
-        int targetW = Math.max(2, HybridResourceUtil.divUp(this.renderWidth, q.scaleDiv));
-        int targetH = Math.max(2, HybridResourceUtil.divUp(this.renderHeight, q.scaleDiv));
-        if (q.useCheckerboard) {
-            targetW = (targetW + 1) & ~1;
-            targetH = (targetH + 1) & ~1;
-        }
+        int checkerDim = Math.max(1, q.checkerDim);
+        int targetW = Math.max(checkerDim, HybridResourceUtil.divUp(this.renderWidth, q.scaleDiv));
+        int targetH = Math.max(checkerDim, HybridResourceUtil.divUp(this.renderHeight, q.scaleDiv));
+        targetW = HybridResourceUtil.divUp(targetW, checkerDim) * checkerDim;
+        targetH = HybridResourceUtil.divUp(targetH, checkerDim) * checkerDim;
         this.cloudTargetW = targetW;
         this.cloudTargetH = targetH;
-        this.cloudRawW = q.useCheckerboard ? (targetW / 2) : targetW;
-        this.cloudRawH = q.useCheckerboard ? (targetH / 2) : targetH;
+        this.cloudRawW = Math.max(1, targetW / checkerDim);
+        this.cloudRawH = Math.max(1, targetH / checkerDim);
     }
 
     private void createFroxelImages() {
@@ -294,7 +286,7 @@ public class VolumetricManager {
     private void createBsmImage() {
         this.beerShadowMap = VulkanImage.builder(BSM_DIM, BSM_DIM)
                 .setName("Hybrid CloudBeerShadowMap")
-                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
@@ -302,6 +294,9 @@ public class VolumetricManager {
         this.bsmInitialized = false;
         this.bsmForceFull = true;
         this.hasBsmAnchor = false;
+        this.bsmOriginX = 0.0;
+        this.bsmOriginY = 0.0;
+        this.bsmOriginZ = 0.0;
         this.bsmTileIdx = 0;
     }
 
@@ -314,7 +309,7 @@ public class VolumetricManager {
             this.cloudHistory[i] = HybridResourceUtil.createComputeTarget2D(
                     "Hybrid CloudResolved_" + i, this.cloudTargetW, this.cloudTargetH, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
             this.cloudMeta[i] = HybridResourceUtil.createComputeTarget2D(
-                    "Hybrid CloudMeta_" + i, this.cloudTargetW, this.cloudTargetH, VK_FORMAT_R16G16_SFLOAT, true, true);
+                    "Hybrid CloudMeta_" + i, this.cloudTargetW, this.cloudTargetH, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         }
         this.ping = 0;
         this.lastCurrPing = 0;
@@ -340,51 +335,38 @@ public class VolumetricManager {
     }
 
     private void createPipelines() {
-        // 1. cloud_shadow_bsm.comp (16 B PC, bindings 0..9)
-        this.bVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bMacroVolDesc = new ImageDescriptor(3, "sampler3D", "cloudMacroVol", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bWeatherMapDesc = new ImageDescriptor(4, "sampler2D", "weatherMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bWeatherDynDesc = new ImageDescriptor(5, "sampler2D", "weatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bShapeNoiseDesc = new ImageDescriptor(6, "sampler3D", "cloudShapeNoise3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bDetailNoiseDesc = new ImageDescriptor(7, "sampler3D", "cloudDetailNoise3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bCurlNoiseDesc = new ImageDescriptor(8, "sampler2D", "curlNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bOutBsmDesc = new ImageDescriptor(9, "image2D", "outBeerShadowMap", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        // 1. cloud_prep.comp (zero push constants, bindings 0..5)
+        this.pVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.pAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.pWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.pNoise2dDesc = new ImageDescriptor(3, "sampler2D", "cloudNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.pOutCoverageDesc = new ImageDescriptor(4, "image2D", "outCoverageMap", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.pOutBsmDesc = new ImageDescriptor(5, "image2D", "outBeerShadowMap", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
-        this.bsmPipeline = ComputePipeline.builder("cloud_shadow_bsm")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_shadow_bsm.comp")
-                .setPushConstantSize(16)
-                .addStorageBuffer(this.bVolParamsDesc)
-                .addStorageBuffer(this.bAtmoParamsDesc)
-                .addStorageBuffer(this.bWeatherParamsDesc)
-                .addImageDescriptor(this.bMacroVolDesc)
-                .addImageDescriptor(this.bWeatherMapDesc)
-                .addImageDescriptor(this.bWeatherDynDesc)
-                .addImageDescriptor(this.bShapeNoiseDesc)
-                .addImageDescriptor(this.bDetailNoiseDesc)
-                .addImageDescriptor(this.bCurlNoiseDesc)
-                .addImageDescriptor(this.bOutBsmDesc)
+        this.cloudPrepPipeline = ComputePipeline.builder("cloud_prep")
+                .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_prep.comp")
+                .addStorageBuffer(this.pVolParamsDesc)
+                .addStorageBuffer(this.pAtmoParamsDesc)
+                .addStorageBuffer(this.pWeatherParamsDesc)
+                .addImageDescriptor(this.pNoise2dDesc)
+                .addImageDescriptor(this.pOutCoverageDesc)
+                .addImageDescriptor(this.pOutBsmDesc)
                 .build();
 
-        // 2. cloud_raymarch.comp (16 B PC, bindings 0..16)
+        // 2. cloud_raymarch.comp (16 B PC, bindings 0..12)
         this.crVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.crAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.crWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.crDepthDesc = new ImageDescriptor(3, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crMacroVolDesc = new ImageDescriptor(4, "sampler3D", "cloudMacroVol", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crMacroSupermaskDesc = new ImageDescriptor(5, "sampler3D", "cloudMacroSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crWeatherMapDesc = new ImageDescriptor(6, "sampler2D", "weatherMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crWeatherDynDesc = new ImageDescriptor(7, "sampler2D", "weatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crShapeNoiseDesc = new ImageDescriptor(8, "sampler3D", "cloudShapeNoise3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crDetailNoiseDesc = new ImageDescriptor(9, "sampler3D", "cloudDetailNoise3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crCurlNoiseDesc = new ImageDescriptor(10, "sampler2D", "curlNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crCirrusNoiseDesc = new ImageDescriptor(11, "sampler2D", "cirrusNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crSkyViewDesc = new ImageDescriptor(12, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crTransDesc = new ImageDescriptor(13, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crBsmDesc = new ImageDescriptor(14, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.crOutRawDesc = new ImageDescriptor(15, "image2D", "outCloudRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.crOutAuxDesc = new ImageDescriptor(16, "image2D", "outCloudAux", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.crCoverageMapDesc = new ImageDescriptor(4, "sampler2D", "cloudCoverageMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crNoise2dDesc = new ImageDescriptor(5, "sampler2D", "cloudNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crWorleyBubblyDesc = new ImageDescriptor(6, "sampler3D", "worleyBubbly3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crWorleySwirleyDesc = new ImageDescriptor(7, "sampler3D", "worleySwirley3D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crSkyViewDesc = new ImageDescriptor(8, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crTransDesc = new ImageDescriptor(9, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crBsmDesc = new ImageDescriptor(10, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.crOutRawDesc = new ImageDescriptor(11, "image2D", "outCloudRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.crOutAuxDesc = new ImageDescriptor(12, "image2D", "outCloudAux", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.cloudRaymarchPipeline = ComputePipeline.builder("cloud_raymarch")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_raymarch.comp")
@@ -393,14 +375,10 @@ public class VolumetricManager {
                 .addStorageBuffer(this.crAtmoParamsDesc)
                 .addStorageBuffer(this.crWeatherParamsDesc)
                 .addImageDescriptor(this.crDepthDesc)
-                .addImageDescriptor(this.crMacroVolDesc)
-                .addImageDescriptor(this.crMacroSupermaskDesc)
-                .addImageDescriptor(this.crWeatherMapDesc)
-                .addImageDescriptor(this.crWeatherDynDesc)
-                .addImageDescriptor(this.crShapeNoiseDesc)
-                .addImageDescriptor(this.crDetailNoiseDesc)
-                .addImageDescriptor(this.crCurlNoiseDesc)
-                .addImageDescriptor(this.crCirrusNoiseDesc)
+                .addImageDescriptor(this.crCoverageMapDesc)
+                .addImageDescriptor(this.crNoise2dDesc)
+                .addImageDescriptor(this.crWorleyBubblyDesc)
+                .addImageDescriptor(this.crWorleySwirleyDesc)
                 .addImageDescriptor(this.crSkyViewDesc)
                 .addImageDescriptor(this.crTransDesc)
                 .addImageDescriptor(this.crBsmDesc)
@@ -408,7 +386,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.crOutAuxDesc)
                 .build();
 
-        // 3. cloud_temporal_resolve.comp (16 B PC, bindings 0..10)
+        // 3. cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
         this.ctVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.ctAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.ctWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -417,9 +395,8 @@ public class VolumetricManager {
         this.ctInAuxDesc = new ImageDescriptor(5, "sampler2D", "inCloudAux", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.ctInResolvedPrevDesc = new ImageDescriptor(6, "sampler2D", "inCloudResolvedPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.ctInMetaPrevDesc = new ImageDescriptor(7, "sampler2D", "inCloudMetaPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.ctWeatherDynDesc = new ImageDescriptor(8, "sampler2D", "weatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.ctOutResolvedDesc = new ImageDescriptor(9, "image2D", "outCloudResolved", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.ctOutMetaDesc = new ImageDescriptor(10, "image2D", "outCloudMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.ctOutResolvedDesc = new ImageDescriptor(8, "image2D", "outCloudResolved", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.ctOutMetaDesc = new ImageDescriptor(9, "image2D", "outCloudMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.cloudResolvePipeline = ComputePipeline.builder("cloud_temporal_resolve")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_temporal_resolve.comp")
@@ -432,7 +409,6 @@ public class VolumetricManager {
                 .addImageDescriptor(this.ctInAuxDesc)
                 .addImageDescriptor(this.ctInResolvedPrevDesc)
                 .addImageDescriptor(this.ctInMetaPrevDesc)
-                .addImageDescriptor(this.ctWeatherDynDesc)
                 .addImageDescriptor(this.ctOutResolvedDesc)
                 .addImageDescriptor(this.ctOutMetaDesc)
                 .build();
@@ -472,7 +448,7 @@ public class VolumetricManager {
         this.mSkyCloudEnvDesc = new ImageDescriptor(20, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mOutMotionDesc = new ImageDescriptor(21, "image2D", "outMotion", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.mCloudMetaDesc = new ImageDescriptor(22, "sampler2D", "cloudMeta", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.mWeatherDynDesc = new ImageDescriptor(23, "sampler2D", "weatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mWeatherParamsDesc = new StorageBufferDescriptor(23, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -499,7 +475,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mSkyCloudEnvDesc)
                 .addImageDescriptor(this.mOutMotionDesc)
                 .addImageDescriptor(this.mCloudMetaDesc)
-                .addImageDescriptor(this.mWeatherDynDesc)
+                .addStorageBuffer(this.mWeatherParamsDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -588,6 +564,9 @@ public class VolumetricManager {
         this.frameCounter = 0;
         this.bsmForceFull = true;
         this.hasBsmAnchor = false;
+        this.bsmOriginX = 0.0;
+        this.bsmOriginY = 0.0;
+        this.bsmOriginZ = 0.0;
         this.bsmTileIdx = 0;
         if (this.blockFog != null) {
             this.blockFog.resetHistory();
@@ -631,15 +610,18 @@ public class VolumetricManager {
         }
 
         double snapX = Math.floor(camX / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
+        double snapY = Math.floor(camY / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
         double snapZ = Math.floor(camZ / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
         boolean anchorMoved = !this.hasBsmAnchor
-                || Math.abs(snapX - this.bsmOriginX) > 128.0
-                || Math.abs(snapZ - this.bsmOriginZ) > 128.0;
+                || Math.abs(snapX - this.bsmOriginX) > 64.0
+                || Math.abs(snapY - this.bsmOriginY) > 64.0
+                || Math.abs(snapZ - this.bsmOriginZ) > 64.0;
         boolean sunChanged = !this.hasBsmAnchor
                 || this.bsmLightDir.dot(this.lastBsmSunDir) < BSM_SUN_DOT_REBUILD;
 
         if (anchorMoved || sunChanged) {
             this.bsmOriginX = snapX;
+            this.bsmOriginY = snapY;
             this.bsmOriginZ = snapZ;
             this.lastBsmSunDir.set(this.bsmLightDir);
             this.bsmForceFull = true;
@@ -647,7 +629,7 @@ public class VolumetricManager {
         }
 
         float anchorRelX = (float) (this.bsmOriginX - camX);
-        float anchorRelY = (float) (BSM_REF_Y - camY);
+        float anchorRelY = (float) (this.bsmOriginY - camY);
         float anchorRelZ = (float) (this.bsmOriginZ - camZ);
 
         // Matches ShadowMap convention: constant up=(0,0,1), zZeroToOne=true for Vulkan [0,1] depth.
@@ -743,7 +725,7 @@ public class VolumetricManager {
         if (cmd != null && (!this.bsmInitialized || !this.dummyWhite2DCleared)) {
             try (MemoryStack stack = stackPush()) {
                 if (!this.bsmInitialized && this.beerShadowMap != null) {
-                    clearImageToWhiteTransmittance(stack, cmd, this.beerShadowMap);
+                    clearImageColor(stack, cmd, this.beerShadowMap, 1.0f, 1.0f, 1.0f, 1.0f);
                     this.bsmInitialized = true;
                 }
                 if (!this.dummyWhite2DCleared && this.dummyWhite2D != null) {
@@ -760,18 +742,20 @@ public class VolumetricManager {
     }
 
     /**
-     * Pre-Window A sub-batch 1b: updates the amortized {@code 512x512} cloud Beer Shadow Map.
-     * Leaves {@code beerShadowMap} in {@code SHADER_READ_ONLY_OPTIMAL} for {@code atmo_env_oct.comp}
-     * and all Window A/B consumers.
+     * Pre-Window A sub-batch: runs unified {@code cloud_prep.comp} ({@code 512x512}, {@code 64x64} WGs)
+     * writing {@code cloudCoverageMap} ({@code R16F}) and {@code beerShadowMap} ({@code RGBA8_UNORM}).
+     * Leaves both targets in {@code GENERAL} so {@link AtmosphereManager#dispatchPreWindowAEnv}
+     * immediately transitions them to {@code SHADER_READ_ONLY_OPTIMAL} with {@code readInFragment = true}
+     * in one batched barrier.
      */
-    public void dispatchCloudShadowBsm(
+    public void dispatchCloudPrep(
             MemoryStack stack,
             VkCommandBuffer cmd,
             int frameIndex,
             WeatherSimulationManager weatherMgr,
             AtmosphereManager atmoMgr
     ) {
-        if (!this.bsmActive || this.beerShadowMap == null || this.bsmPipeline == null
+        if (this.beerShadowMap == null || this.cloudPrepPipeline == null
                 || weatherMgr == null || !weatherMgr.isReady()
                 || atmoMgr == null || !atmoMgr.isReady()) {
             return;
@@ -779,37 +763,30 @@ public class VolumetricManager {
         StorageBuffer volBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         StorageBuffer atmoBuf = atmoMgr.getParamsBuffer(frameIndex);
         StorageBuffer weatherBuf = weatherMgr.getParamsBuffer(frameIndex);
-        if (volBuf == null || atmoBuf == null || weatherBuf == null) {
+        VulkanImage coverageMap = weatherMgr.getCloudCoverageMap();
+        VulkanImage noise2d = weatherMgr.getCloudNoise2D();
+        if (volBuf == null || atmoBuf == null || weatherBuf == null || coverageMap == null || noise2d == null) {
             return;
         }
 
-        this.singleImageBatch[0] = this.beerShadowMap;
-        VulkanImage.batchTransitionToCompute(stack, cmd, null, this.singleImageBatch);
+        this.prepReadBatch[0] = noise2d;
+        this.prepWriteBatch[0] = coverageMap;
+        this.prepWriteBatch[1] = this.beerShadowMap;
+        VulkanImage.batchTransitionToCompute(stack, cmd, this.prepReadBatch, this.prepWriteBatch);
 
-        this.bVolParamsDesc.setBuffer(volBuf);
-        this.bAtmoParamsDesc.setBuffer(atmoBuf);
-        this.bWeatherParamsDesc.setBuffer(weatherBuf);
-        this.bMacroVolDesc.setImage(weatherMgr.getCurrMacroVol());
-        this.bWeatherMapDesc.setImage(weatherMgr.getCurrWeatherMap());
-        this.bWeatherDynDesc.setImage(weatherMgr.getCurrWeatherDyn());
-        this.bShapeNoiseDesc.setImage(weatherMgr.getCloudShapeNoise3D());
-        this.bDetailNoiseDesc.setImage(weatherMgr.getCloudDetailNoise3D());
-        this.bCurlNoiseDesc.setImage(weatherMgr.getCurlNoise2D());
-        this.bOutBsmDesc.setImage(this.beerShadowMap);
+        this.pVolParamsDesc.setBuffer(volBuf);
+        this.pAtmoParamsDesc.setBuffer(atmoBuf);
+        this.pWeatherParamsDesc.setBuffer(weatherBuf);
+        this.pNoise2dDesc.setImage(noise2d);
+        this.pOutCoverageDesc.setImage(coverageMap);
+        this.pOutBsmDesc.setImage(this.beerShadowMap);
 
-        int fullFlag = this.bsmForceFull ? 1 : 0;
-        int tileDim = this.bsmForceFull ? BSM_DIM : (BSM_DIM / 2);
-        int gx = HybridResourceUtil.divUp(tileDim, 8);
-        int gy = HybridResourceUtil.divUp(tileDim, 8);
-
-        this.bsmPipeline.bind(cmd, frameIndex);
-        this.bsmPipeline.pushConstantsInt4(cmd, this.bsmTileIdx, fullFlag, BSM_DIM, 0);
-        this.bsmPipeline.dispatch(cmd, gx, gy, 1);
-
-        VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.singleImageBatch);
+        int gx = HybridResourceUtil.divUp(BSM_DIM, 8);
+        int gy = HybridResourceUtil.divUp(BSM_DIM, 8);
+        this.cloudPrepPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
         this.bsmForceFull = false;
-        this.bsmTileIdx = (this.bsmTileIdx + 1) & 3;
+        this.bsmTileIdx = 0;
     }
 
     /**
@@ -835,20 +812,18 @@ public class VolumetricManager {
             return;
         }
 
-        VulkanImage bsmImg = (this.beerShadowMap != null) ? this.beerShadowMap : atmoMgr.getDummyWhiteBsm();
+        VulkanImage bsmImg = (this.bsmActive && this.beerShadowMap != null)
+                ? this.beerShadowMap
+                : atmoMgr.getDummyWhiteBsm();
 
         this.crVolParamsDesc.setBuffer(volBuf);
         this.crAtmoParamsDesc.setBuffer(atmoBuf);
         this.crWeatherParamsDesc.setBuffer(weatherBuf);
         this.crDepthDesc.setImage(gbuffer.getDepth());
-        this.crMacroVolDesc.setImage(weatherMgr.getCurrMacroVol());
-        this.crMacroSupermaskDesc.setImage(weatherMgr.getMacroSupermask());
-        this.crWeatherMapDesc.setImage(weatherMgr.getCurrWeatherMap());
-        this.crWeatherDynDesc.setImage(weatherMgr.getCurrWeatherDyn());
-        this.crShapeNoiseDesc.setImage(weatherMgr.getCloudShapeNoise3D());
-        this.crDetailNoiseDesc.setImage(weatherMgr.getCloudDetailNoise3D());
-        this.crCurlNoiseDesc.setImage(weatherMgr.getCurlNoise2D());
-        this.crCirrusNoiseDesc.setImage(weatherMgr.getCirrusNoise2D());
+        this.crCoverageMapDesc.setImage(weatherMgr.getCloudCoverageMap());
+        this.crNoise2dDesc.setImage(weatherMgr.getCloudNoise2D());
+        this.crWorleyBubblyDesc.setImage(weatherMgr.getWorleyBubbly3D());
+        this.crWorleySwirleyDesc.setImage(weatherMgr.getWorleySwirley3D());
         this.crSkyViewDesc.setImage(atmoMgr.getSkyViewLUT());
         this.crTransDesc.setImage(atmoMgr.getTransmittanceLUT());
         this.crBsmDesc.setImage(bsmImg);
@@ -862,7 +837,7 @@ public class VolumetricManager {
                 cmd,
                 this.cloudTargetW,
                 this.cloudTargetH,
-                this.allocatedCloudQuality.useCheckerboard ? 1 : 0,
+                this.allocatedCloudQuality.checkerDim,
                 this.allocatedCloudQuality.maxSteps
         );
         this.cloudRaymarchPipeline.dispatch(cmd, gx, gy, 1);
@@ -900,7 +875,6 @@ public class VolumetricManager {
         this.ctInAuxDesc.setImage(this.cloudAuxCurr);
         this.ctInResolvedPrevDesc.setImage(this.cloudHistory[prevPing]);
         this.ctInMetaPrevDesc.setImage(this.cloudMeta[prevPing]);
-        this.ctWeatherDynDesc.setImage(weatherMgr.getCurrWeatherDyn());
         this.ctOutResolvedDesc.setImage(this.cloudHistory[this.ping]);
         this.ctOutMetaDesc.setImage(this.cloudMeta[this.ping]);
 
@@ -911,7 +885,7 @@ public class VolumetricManager {
                 cmd,
                 this.cloudTargetW,
                 this.cloudTargetH,
-                this.allocatedCloudQuality.useCheckerboard ? 1 : 0,
+                this.allocatedCloudQuality.checkerDim,
                 this.hasHistory ? 1 : 0
         );
         this.cloudResolvePipeline.dispatch(cmd, gx, gy, 1);
@@ -1087,9 +1061,10 @@ public class VolumetricManager {
                 : this.cloudHistory[0];
         boolean motionStorage = gbuffer.isMotionStorageSupported() && gbuffer.getMotion() != null;
         VulkanImage motionOut = motionStorage ? gbuffer.getMotion() : getOrCreateDummyMotionOut();
-        VulkanImage weatherDynTex = (weatherMgr != null && weatherMgr.getCurrWeatherDyn() != null)
-                ? weatherMgr.getCurrWeatherDyn()
-                : getOrCreateDummyWhite2D(cmd);
+        // paramsBuf is 544 B >= WeatherParams.PARAMS_BYTES (256 B), safe fallback if weatherMgr is null.
+        StorageBuffer weatherParamsBuf = (weatherMgr != null && weatherMgr.getParamsBuffer(frameIndex) != null)
+                ? weatherMgr.getParamsBuffer(frameIndex)
+                : paramsBuf;
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
         Renderer.pushDebugSection("Hybrid_Volumetrics");
@@ -1122,7 +1097,7 @@ public class VolumetricManager {
             this.mSkyCloudEnvDesc.setImage(atmosphereManager.getSkyCloudEnvLUT());
             this.mOutMotionDesc.setImage(motionOut);
             this.mCloudMetaDesc.setImage(outCloudMeta);
-            this.mWeatherDynDesc.setImage(weatherDynTex);
+            this.mWeatherParamsDesc.setBuffer(weatherParamsBuf);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -1146,7 +1121,10 @@ public class VolumetricManager {
         this.prevDimensionMode = this.pendingDimensionMode;
         this.prevFogMode = this.pendingFogMode;
         this.prevCloudsEnabled = this.pendingCloudsEnabled;
-        this.frameCounter++;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || !mc.isPaused()) {
+            this.frameCounter++;
+        }
     }
 
     private void writeParams(
@@ -1266,12 +1244,17 @@ public class VolumetricManager {
     }
 
     private void clearImageToWhiteTransmittance(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
+        clearImageColor(stack, cmd, img, 0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    private void clearImageColor(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img,
+                                 float r, float g, float b, float a) {
         img.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue clear = VkClearColorValue.calloc(stack);
-        clear.float32(0, 0.0f);
-        clear.float32(1, 0.0f);
-        clear.float32(2, 0.0f);
-        clear.float32(3, 1.0f);
+        clear.float32(0, r);
+        clear.float32(1, g);
+        clear.float32(2, b);
+        clear.float32(3, a);
         VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
         range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                 .baseMipLevel(0)
@@ -1375,7 +1358,7 @@ public class VolumetricManager {
     }
 
     public void cleanUp() {
-        this.bsmPipeline = HybridResourceUtil.cleanUpPipeline(this.bsmPipeline);
+        this.cloudPrepPipeline = HybridResourceUtil.cleanUpPipeline(this.cloudPrepPipeline);
         this.cloudRaymarchPipeline = HybridResourceUtil.cleanUpPipeline(this.cloudRaymarchPipeline);
         this.cloudResolvePipeline = HybridResourceUtil.cleanUpPipeline(this.cloudResolvePipeline);
         this.froxelInjectPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelInjectPipeline);

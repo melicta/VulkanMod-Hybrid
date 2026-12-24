@@ -96,18 +96,22 @@ public final class HybridConfig {
 	}
 
 	public enum CloudQuality {
-		PERFORMANCE(4, false, 40),
-		BALANCED(2, true, 56),
-		HIGH(1, true, 64);
+		PERFORMANCE(2, 2, 24, false),
+		BALANCED(1, 2, 32, true),
+		HIGH(1, 2, 48, true);
 
 		public final int scaleDiv;
+		public final int checkerDim;
 		public final boolean useCheckerboard;
 		public final int maxSteps;
+		public final boolean enableCongestus;
 
-		CloudQuality(int scaleDiv, boolean useCheckerboard, int maxSteps) {
+		CloudQuality(int scaleDiv, int checkerDim, int maxSteps, boolean enableCongestus) {
 			this.scaleDiv = scaleDiv;
-			this.useCheckerboard = useCheckerboard;
+			this.checkerDim = checkerDim;
+			this.useCheckerboard = checkerDim > 1;
 			this.maxSteps = maxSteps;
+			this.enableCongestus = enableCongestus;
 		}
 
 		public static CloudQuality parse(String value) {
@@ -250,6 +254,10 @@ public final class HybridConfig {
 	public static final boolean AUTO_QUIT = Boolean.getBoolean(
 		"vulkanmod.hybrid.autoQuit"
 	);
+	public static final String AUTO_LOAD_WORLD = System.getProperty(
+		"vulkanmod.hybrid.autoLoadWorld",
+		""
+	).trim();
 
 	/**
 	 * World-anchored near-field block-light volumetric light field (replaces the old froxel

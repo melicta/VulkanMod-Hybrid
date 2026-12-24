@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid.atmosphere;
 
+import net.minecraft.client.Minecraft;
 import net.vulkanmod.vulkan.hybrid.EnvironmentState;
 import net.vulkanmod.vulkan.hybrid.FrameLightingContext;
 import net.vulkanmod.vulkan.hybrid.HybridResourceUtil;
@@ -63,7 +64,7 @@ public class AtmosphereManager {
     private VulkanImage skyCloudEnvLUT;
     private VulkanImage aerialPerspectiveLUT;
     private VulkanImage dummyWhiteBsm;
-    private VulkanImage dummyMacroVol3D;
+    private VulkanImage dummyZeroCoverage;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
@@ -89,11 +90,12 @@ public class AtmosphereManager {
 
     private ComputePipeline envOctPipeline;
     private StorageBufferDescriptor envParamsDesc;
+    private StorageBufferDescriptor envWeatherParamsDesc;
     private ImageDescriptor envSkyViewDesc;
     private ImageDescriptor envOutDesc;
-    private ImageDescriptor envMacroVolDesc;
-    private ImageDescriptor envWeatherMapDesc;
-    private ImageDescriptor envBsmDesc;
+    private ImageDescriptor envCoverageDesc;
+    private ImageDescriptor envNoise2DDesc;
+    private ImageDescriptor envTransDesc;
 
     private ComputePipeline aerialLutPipeline;
     private StorageBufferDescriptor aerialParamsDesc;
@@ -115,7 +117,7 @@ public class AtmosphereManager {
     private boolean lutsInitialized = false;
     private boolean lunarMapInitialized = false;
     private boolean dummyBsmCleared = false;
-    private boolean dummyMacroCleared = false;
+    private boolean dummyZeroCovCleared = false;
     private boolean dirtyTransAndMs = true;
     private boolean activeThisFrame = false;
 
@@ -159,9 +161,9 @@ public class AtmosphereManager {
                 .setLinearFiltering(true)
                 .setClamp(true)
                 .createVulkanImage();
-        this.dummyMacroVol3D = VulkanImage.builder(1, 1, 1)
-                .setName("Hybrid AtmoDummyMacroVol3D")
-                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+        this.dummyZeroCoverage = VulkanImage.builder(1, 1)
+                .setName("Hybrid AtmoDummyZeroCoverage")
+                .setFormat(VK_FORMAT_R16_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(true)
                 .setClamp(true)
@@ -206,19 +208,21 @@ public class AtmosphereManager {
                 .build();
 
         this.envParamsDesc = new StorageBufferDescriptor(0, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.envSkyViewDesc = new ImageDescriptor(1, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.envOutDesc = new ImageDescriptor(2, "image2D", "outSkyCloudEnv", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.envMacroVolDesc = new ImageDescriptor(3, "sampler3D", "cloudMacroVol", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.envWeatherMapDesc = new ImageDescriptor(4, "sampler2D", "weatherMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.envBsmDesc = new ImageDescriptor(5, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.envWeatherParamsDesc = new StorageBufferDescriptor(1, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.envSkyViewDesc = new ImageDescriptor(2, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.envOutDesc = new ImageDescriptor(3, "image2D", "outSkyCloudEnv", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.envCoverageDesc = new ImageDescriptor(4, "sampler2D", "cloudCoverageMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.envNoise2DDesc = new ImageDescriptor(5, "sampler2D", "cloudNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.envTransDesc = new ImageDescriptor(6, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.envOctPipeline = ComputePipeline.builder("atmo_env_oct")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/atmo_env_oct.comp")
                 .addStorageBuffer(this.envParamsDesc)
+                .addStorageBuffer(this.envWeatherParamsDesc)
                 .addImageDescriptor(this.envSkyViewDesc)
                 .addImageDescriptor(this.envOutDesc)
-                .addImageDescriptor(this.envMacroVolDesc)
-                .addImageDescriptor(this.envWeatherMapDesc)
-                .addImageDescriptor(this.envBsmDesc)
+                .addImageDescriptor(this.envCoverageDesc)
+                .addImageDescriptor(this.envNoise2DDesc)
+                .addImageDescriptor(this.envTransDesc)
                 .build();
 
         this.aerialParamsDesc = new StorageBufferDescriptor(0, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -275,13 +279,13 @@ public class AtmosphereManager {
         this.skyCloudEnvLUT = HybridResourceUtil.freeImage(this.skyCloudEnvLUT);
         this.aerialPerspectiveLUT = HybridResourceUtil.freeImage(this.aerialPerspectiveLUT);
         this.dummyWhiteBsm = HybridResourceUtil.freeImage(this.dummyWhiteBsm);
-        this.dummyMacroVol3D = HybridResourceUtil.freeImage(this.dummyMacroVol3D);
+        this.dummyZeroCoverage = HybridResourceUtil.freeImage(this.dummyZeroCoverage);
         refreshAllLutsBatch();
 
         this.lutsInitialized = false;
         this.lunarMapInitialized = false;
         this.dummyBsmCleared = false;
-        this.dummyMacroCleared = false;
+        this.dummyZeroCovCleared = false;
         this.dirtyTransAndMs = true;
         this.activeThisFrame = false;
         this.lastBuiltTurbidity = -1.0f;
@@ -316,7 +320,7 @@ public class AtmosphereManager {
 
     /**
      * Packs {@code AtmosphereParams} for {@code frameIndex}, performs one-time initialization
-     * for {@code dummyWhiteBsm}, {@code dummyMacroVol3D}, and {@code lunarMap2D}, and determines
+     * for {@code dummyWhiteBsm}, {@code dummyZeroCoverage}, and {@code lunarMap2D}, and determines
      * whether per-frame LUT dispatches should run (Overworld only).
      *
      * @return {@code true} when the caller should invoke {@link #dispatchPreWindowASky},
@@ -402,18 +406,16 @@ public class AtmosphereManager {
             thunder = ctx.thunderLevel;
         }
 
-        float groundR = 0.14f;
-        float groundG = 0.22f;
-        float groundB = 0.09f;
-        if (ctx.biomeTemperature < 0.15f) {
-            groundR = 0.65f;
-            groundG = 0.70f;
-            groundB = 0.76f;
-        } else if (ctx.biomeTemperature > 0.85f && ctx.biomeHumidity < 0.2f) {
-            groundR = 0.38f;
-            groundG = 0.30f;
-            groundB = 0.20f;
-        }
+        float temp = ctx.biomeTemperature;
+        float hum = ctx.biomeHumidity;
+        float snowW = smoothstep(0.25f, 0.05f, temp);
+        float desertW = smoothstep(0.75f, 0.95f, temp) * smoothstep(0.30f, 0.12f, hum);
+        float groundR = lerp(0.15f, 0.26f, desertW);
+        float groundG = lerp(0.16f, 0.23f, desertW);
+        float groundB = lerp(0.18f, 0.19f, desertW);
+        groundR = lerp(groundR, 0.58f, snowW);
+        groundG = lerp(groundG, 0.62f, snowW);
+        groundB = lerp(groundB, 0.68f, snowW);
 
         float camAltitudeKm = Math.max(0.05f, ((float) camY - 62.0f) * 0.001f + 0.20f);
         float cloudCover = (weatherMgr != null)
@@ -490,9 +492,12 @@ public class AtmosphereManager {
                 .putIVec4(ctx.dimMode, atmoFlags, this.frameCounter, AERIAL_DIM)
                 .finish(PARAMS_BYTES);
 
-        this.frameCounter++;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || !mc.isPaused()) {
+            this.frameCounter++;
+        }
 
-        if (cmd != null && (!this.dummyBsmCleared || !this.dummyMacroCleared || !this.lunarMapInitialized)) {
+        if (cmd != null && (!this.dummyBsmCleared || !this.dummyZeroCovCleared || !this.lunarMapInitialized)) {
             try (MemoryStack stack = stackPush()) {
                 initOneTimeResources(stack, cmd, frameIndex);
             }
@@ -531,9 +536,9 @@ public class AtmosphereManager {
         if (!this.dummyBsmCleared && this.dummyWhiteBsm != null) {
             this.dummyWhiteBsm.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkClearColorValue clear = VkClearColorValue.calloc(stack);
-            clear.float32(0, 0.0f);
-            clear.float32(1, 0.0f);
-            clear.float32(2, 0.0f);
+            clear.float32(0, 1.0f);
+            clear.float32(1, 1.0f);
+            clear.float32(2, 1.0f);
             clear.float32(3, 1.0f);
             VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
             range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
@@ -548,24 +553,24 @@ public class AtmosphereManager {
             this.dummyBsmCleared = true;
         }
 
-        if (!this.dummyMacroCleared && this.dummyMacroVol3D != null) {
-            this.dummyMacroVol3D.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (!this.dummyZeroCovCleared && this.dummyZeroCoverage != null) {
+            this.dummyZeroCoverage.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkClearColorValue clear = VkClearColorValue.calloc(stack);
             clear.float32(0, 0.0f);
-            clear.float32(1, 1.0f);
+            clear.float32(1, 0.0f);
             clear.float32(2, 0.0f);
-            clear.float32(3, 1.0f);
+            clear.float32(3, 0.0f);
             VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
             range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                     .baseMipLevel(0)
                     .levelCount(1)
                     .baseArrayLayer(0)
                     .layerCount(1);
-            vkCmdClearColorImage(cmd, this.dummyMacroVol3D.getId(),
+            vkCmdClearColorImage(cmd, this.dummyZeroCoverage.getId(),
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
-            this.write1[0] = this.dummyMacroVol3D;
+            this.write1[0] = this.dummyZeroCoverage;
             VulkanImage.batchTransitionToShaderRead(stack, cmd, this.write1);
-            this.dummyMacroCleared = true;
+            this.dummyZeroCovCleared = true;
         }
 
         if (!this.lunarMapInitialized && this.lunarMap2D != null && this.lunarInitPipeline != null) {
@@ -642,9 +647,9 @@ public class AtmosphereManager {
 
     /**
      * Sub-batch 1b: updates the octahedral sky/cloud environment LUT ({@code atmo_env_oct.comp})
-     * using {@code skyViewLUT}, optional macro cloud volume, weather map, and Beer shadow map.
-     * Leaves {@code skyCloudEnvLUT} in {@code GENERAL} so the caller's existing Window A
-     * pre-barrier transitions it into {@code SHADER_READ_ONLY_OPTIMAL} with
+     * using {@code skyViewLUT}, {@code WeatherParams}, {@code cloudCoverageMap}, {@code cloudNoise2D},
+     * and Beer shadow map. Leaves {@code skyCloudEnvLUT} in {@code GENERAL} so the caller's existing
+     * Window A pre-barrier transitions it into {@code SHADER_READ_ONLY_OPTIMAL} with
      * {@code readInFragment = true} at zero extra cost.
      */
     public void dispatchPreWindowAEnv(
@@ -659,27 +664,32 @@ public class AtmosphereManager {
             return;
         }
 
-        VulkanImage macroVol = (weatherMgr != null && weatherMgr.getCurrMacroVol() != null)
-                ? weatherMgr.getCurrMacroVol()
-                : this.dummyMacroVol3D;
-        VulkanImage weatherMap = (weatherMgr != null && weatherMgr.getCurrWeatherMap() != null)
-                ? weatherMgr.getCurrWeatherMap()
+        StorageBuffer weatherParamsBuf = (weatherMgr != null && weatherMgr.getParamsBuffer(frameIndex) != null)
+                ? weatherMgr.getParamsBuffer(frameIndex)
+                : paramsBuf;
+        VulkanImage covMap = (weatherMgr != null && weatherMgr.getCloudCoverageMap() != null)
+                ? weatherMgr.getCloudCoverageMap()
+                : this.dummyZeroCoverage;
+        VulkanImage noise2D = (weatherMgr != null && weatherMgr.getCloudNoise2D() != null)
+                ? weatherMgr.getCloudNoise2D()
                 : this.dummyWhiteBsm;
         VulkanImage bsm = (beerShadowMap != null) ? beerShadowMap : this.dummyWhiteBsm;
 
         this.read4[0] = this.skyViewLUT;
-        this.read4[1] = macroVol;
-        this.read4[2] = weatherMap;
+        this.read4[1] = covMap;
+        this.read4[2] = noise2D;
         this.read4[3] = bsm;
         this.write1[0] = this.skyCloudEnvLUT;
-        VulkanImage.batchTransitionToCompute(stack, cmd, this.read4, this.write1);
+        // readInFragment = true keeps skyViewLUT, cloudCoverageMap, and beerShadowMap visible to terrain_translucent.fsh.
+        VulkanImage.batchTransitionCompute(stack, cmd, this.read4, this.write1, null, true);
 
         this.envParamsDesc.setBuffer(paramsBuf);
+        this.envWeatherParamsDesc.setBuffer(weatherParamsBuf);
         this.envSkyViewDesc.setImage(this.skyViewLUT);
         this.envOutDesc.setImage(this.skyCloudEnvLUT);
-        this.envMacroVolDesc.setImage(macroVol);
-        this.envWeatherMapDesc.setImage(weatherMap);
-        this.envBsmDesc.setImage(bsm);
+        this.envCoverageDesc.setImage(covMap);
+        this.envNoise2DDesc.setImage(noise2D);
+        this.envTransDesc.setImage(this.transmittanceLUT);
         this.envOctPipeline.dispatch(cmd, frameIndex,
                 HybridResourceUtil.divUp(ENV_OCT_W, 8),
                 HybridResourceUtil.divUp(ENV_OCT_H, 8), 1);
@@ -753,7 +763,7 @@ public class AtmosphereManager {
                 && this.skyCloudEnvLUT != null
                 && this.aerialPerspectiveLUT != null
                 && this.dummyWhiteBsm != null
-                && this.dummyMacroVol3D != null
+                && this.dummyZeroCoverage != null
                 && this.lunarInitPipeline != null
                 && this.transmittancePipeline != null
                 && this.multiScatPipeline != null
@@ -767,6 +777,21 @@ public class AtmosphereManager {
     }
 
     private static float clamp01(float v) {
+        if (!Float.isFinite(v)) {
+            return 0.0f;
+        }
         return Math.max(0.0f, Math.min(1.0f, v));
+    }
+
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * t;
+    }
+
+    private static float smoothstep(float edge0, float edge1, float x) {
+        if (!Float.isFinite(x) || edge0 == edge1) {
+            return 0.0f;
+        }
+        float t = clamp01((x - edge0) / (edge1 - edge0));
+        return t * t * (3.0f - 2.0f * t);
     }
 }

@@ -161,18 +161,23 @@
     vec4 lightning3; \
     ivec4 atmoFlagsAndFrame;
 
-// WeatherSimulationManager.PARAMS_BYTES = 176
+// WeatherSimulationManager.PARAMS_BYTES = 256
 #define HYBRID_WEATHER_PARAMS_FIELDS \
     vec4 simTimeAndDt; \
-    vec4 originDeltaAndMacroY; \
-    vec4 mcWeatherTargets; \
-    vec4 windBaseAndShear; \
-    vec4 userOverrides; \
-    vec4 camPosLocal; \
-    ivec4 simSliceInfo; \
-    ivec4 gridDims; \
-    vec4 macroAnchorXZ; \
-    vec4 attractorWeights; \
-    vec4 cloudAdvectXZ;
+    vec4 camCloudPosAndScale; \
+    vec4 windL0AndL1XZ; \
+    vec4 windL2AndCongestusXZ; \
+    vec4 advectL0AndL1XZ; \
+    vec4 advectL2AndCongestusXZ; \
+    vec4 weatherAxesAndDay; \
+    vec4 l0CoverageAndBlend; \
+    vec4 l0DetailAndSharp; \
+    vec4 l0OpticsAndShadow; \
+    vec4 l1Params; \
+    vec4 highCloudAmounts; \
+    vec4 windBaseAndStorm; \
+    vec4 layerRadiiM; \
+    vec4 highRadiiM; \
+    ivec4 weatherFlagsAndFrame;
 
 #endif

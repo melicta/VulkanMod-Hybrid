@@ -124,6 +124,7 @@ public class HybridWorldRenderer {
     private float prevJitterX = 0.0f;
     private float prevJitterY = 0.0f;
     private int frameCounter = 0;
+    private int haltonFrameCounter = 0;
     private int worldFrameCounter = 0;
 
     private double prevCamX;
@@ -152,6 +153,9 @@ public class HybridWorldRenderer {
     private boolean hasSmoothEyeSkyLight = false;
     private float smoothRainWetness = 0.0f;
     private boolean hasSmoothRainWetness = false;
+    private float smoothBiomeTemp = 0.65f;
+    private float smoothBiomeHum = 0.45f;
+    private boolean hasSmoothBiome = false;
     private boolean tonemapHudActive = false;
 
     public static void registerUniforms() {
@@ -382,6 +386,7 @@ public class HybridWorldRenderer {
         this.prevCameraType = null;
         this.pendingLevelReset = true;
         this.worldFrameCounter = 0;
+        this.haltonFrameCounter = 0;
         this.prevJitterX = 0.0f;
         this.prevJitterY = 0.0f;
         this.cameraDelta.zero();
@@ -389,6 +394,9 @@ public class HybridWorldRenderer {
         this.hasSmoothEyeSkyLight = false;
         this.smoothRainWetness = 0.0f;
         this.hasSmoothRainWetness = false;
+        this.smoothBiomeTemp = 0.65f;
+        this.smoothBiomeHum = 0.45f;
+        this.hasSmoothBiome = false;
     }
 
     public void scheduleRenderScaleResize() {
@@ -535,7 +543,7 @@ public class HybridWorldRenderer {
         this.currUnjitteredProj.set(proj);
 
         if (HybridConfig.JITTER_ENABLED && HybridConfig.UPSCALER_MODE != HybridConfig.UpscalerMode.NONE) {
-            int haltonIdx = (this.frameCounter % HALTON_SEQUENCE_LENGTH) + 1;
+            int haltonIdx = (this.haltonFrameCounter % HALTON_SEQUENCE_LENGTH) + 1;
             float jitterPxX = halton(haltonIdx, 2) - 0.5f;
             float jitterPxY = halton(haltonIdx, 3) - 0.5f;
 
@@ -846,15 +854,29 @@ public class HybridWorldRenderer {
             this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
             var biome = level.getBiome(this.eyeBlockPos).value();
             float rawTemp = biome.getBaseTemperature();
-            this.frameContext.biomeTemperature = Float.isFinite(rawTemp) ? Math.clamp(rawTemp, 0.0f, 1.5f) : 0.65f;
+            float targetTemp = Float.isFinite(rawTemp) ? Math.clamp(rawTemp, 0.0f, 1.5f) : 0.65f;
             this.frameContext.biomeHasRain = biome.hasPrecipitation();
-            this.frameContext.biomeHumidity = this.frameContext.biomeHasRain
+            float targetHum = this.frameContext.biomeHasRain
                     ? Math.clamp(0.45f + this.frameContext.rainLevel * 0.45f, 0.0f, 1.0f)
                     : 0.12f;
+            if (!this.hasSmoothBiome || cameraCut || dtSec <= 0.0) {
+                this.smoothBiomeTemp = targetTemp;
+                this.smoothBiomeHum = targetHum;
+                this.hasSmoothBiome = true;
+            } else {
+                float alpha = 1.0f - (float) Math.exp(-dtSec * 0.5);
+                this.smoothBiomeTemp += (targetTemp - this.smoothBiomeTemp) * alpha;
+                this.smoothBiomeHum += (targetHum - this.smoothBiomeHum) * alpha;
+            }
+            this.frameContext.biomeTemperature = this.smoothBiomeTemp;
+            this.frameContext.biomeHumidity = this.smoothBiomeHum;
         } else {
             this.frameContext.biomeTemperature = 0.65f;
             this.frameContext.biomeHumidity = 0.0f;
             this.frameContext.biomeHasRain = false;
+            this.smoothBiomeTemp = 0.65f;
+            this.smoothBiomeHum = 0.45f;
+            this.hasSmoothBiome = false;
         }
         if (this.frameContext.isUnderwater && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD && level != null) {
             this.frameContext.waterSurfaceY = EnvironmentState.findWaterSurfaceY(
@@ -1038,9 +1060,10 @@ public class HybridWorldRenderer {
                         cmd,
                         currentFrame,
                         this.frameContext,
+                        this.celestialState,
                         this.pendingCamX, this.pendingCamY, this.pendingCamZ,
                         timeSec,
-                        (float) dtSec,
+                        (mc != null && mc.isPaused()) ? 0.0f : (float) dtSec,
                         cameraCut,
                         effCloudCoverage,
                         effCloudType,
@@ -1068,7 +1091,7 @@ public class HybridWorldRenderer {
             VulkanImage skyCloudEnv = (this.atmosphereManager != null)
                     ? this.atmosphereManager.getSkyCloudEnvLUT()
                     : null;
-            VulkanImage beerShadowImg = bsmActive
+            VulkanImage beerShadowImg = (bsmActive && weatherActive)
                     ? this.volumetricManager.getBeerShadowMap()
                     : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
 
@@ -1102,19 +1125,16 @@ public class HybridWorldRenderer {
                 }
 
                 try (MemoryStack stack = stackPush()) {
-                    // 1a. Pre-Window A sub-batch 1a: sky-view LUT + 2D weather ROM + 3D macro-voxel DF.
-                    // 1b. Pre-Window A sub-batch 1b: amortized Beer Shadow Map + octahedral sky/cloud env LUT.
+                    // 1a. Pre-Window A sub-batch 1a: sky-view LUT.
+                    // 1b. Pre-Window A sub-batch 1b: unified cloud_prep (coverageMap + BSM) + octahedral sky/cloud env LUT.
                     //     skyCloudEnvLUT stays in GENERAL and piggybacks onto Window A's pre-barrier below.
                     GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.ATMO_LUTS);
                     try {
                         if (atmoActive) {
                             this.atmosphereManager.dispatchPreWindowASky(stack, cmd, currentFrame);
                         }
-                        if (weatherActive) {
-                            this.weatherSimulationManager.dispatchPreWindowASim(stack, cmd, currentFrame);
-                        }
-                        if (bsmActive && weatherActive && atmoActive) {
-                            this.volumetricManager.dispatchCloudShadowBsm(
+                        if (weatherActive && atmoActive) {
+                            this.volumetricManager.dispatchCloudPrep(
                                     stack, cmd, currentFrame, this.weatherSimulationManager, this.atmosphereManager);
                         }
                         if (atmoActive) {
@@ -1140,14 +1160,14 @@ public class HybridWorldRenderer {
                         this.windowAReadBatch[6] = this.atmosphereManager != null ? this.atmosphereManager.getSkyViewLUT() : null;
                         this.windowAReadBatch[7] = skyCloudEnv;
                         this.windowAReadBatch[8] = beerShadowImg;
-                        this.windowAReadBatch[9] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrMacroVol() : null;
-                        this.windowAReadBatch[10] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getMacroSupermask() : null;
-                        this.windowAReadBatch[11] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrWeatherMap() : null;
-                        this.windowAReadBatch[12] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurrWeatherDyn() : null;
-                        this.windowAReadBatch[13] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudShapeNoise3D() : null;
-                        this.windowAReadBatch[14] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudDetailNoise3D() : null;
-                        this.windowAReadBatch[15] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCurlNoise2D() : null;
-                        this.windowAReadBatch[16] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCirrusNoise2D() : null;
+                        this.windowAReadBatch[9] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudCoverageMap() : null;
+                        this.windowAReadBatch[10] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudNoise2D() : null;
+                        this.windowAReadBatch[11] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getWorleyBubbly3D() : null;
+                        this.windowAReadBatch[12] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getWorleySwirley3D() : null;
+                        this.windowAReadBatch[13] = null;
+                        this.windowAReadBatch[14] = null;
+                        this.windowAReadBatch[15] = null;
+                        this.windowAReadBatch[16] = null;
 
                         this.windowAWriteBatch[0] = this.directLightManager.getResStateTmp();
                         this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
@@ -1374,10 +1394,8 @@ public class HybridWorldRenderer {
             boolean rainRippleActive = this.rainParticleManager != null
                     && this.rainParticleManager.getRippleGridBuffer() != null
                     && this.rainParticleManager.isRippleFieldActive();
-            VulkanImage cloudNoiseImg = this.weatherSimulationManager != null
-                    ? this.weatherSimulationManager.getCloudShapeNoise3D()
-                    : null;
-            VulkanImage translucentBsm = this.volumetricManager.isBsmActive()
+            boolean weatherWasActive = this.weatherSimulationManager != null && this.weatherSimulationManager.isActiveThisFrame();
+            VulkanImage translucentBsm = (this.volumetricManager.isBsmActive() && weatherWasActive)
                     ? this.volumetricManager.getBeerShadowMap()
                     : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
             this.translucentPassManager.render(
@@ -1392,7 +1410,6 @@ public class HybridWorldRenderer {
                     this.volumetricManager.getBlockFogAnchorY(),
                     this.volumetricManager.getBlockFogAnchorZ(),
                     this.volumetricManager.isBlockFogVolumeActive(),
-                    cloudNoiseImg,
                     this.voxelWorldManager,
                     this.shadowMap,
                     this.giManager,
@@ -1525,7 +1542,8 @@ public class HybridWorldRenderer {
                     this.shadowMap != null ? this.shadowMap.getRawSunElevation() : 0.0f,
                     cameraCut,
                     this.frameContext.dimMode,
-                    this.frameContext.hasSkyLight
+                    this.frameContext.hasSkyLight,
+                    this.weatherSimulationManager != null ? this.weatherSimulationManager.getLocalStormStrength() : 0.0f
             );
         }
 
@@ -1554,6 +1572,9 @@ public class HybridWorldRenderer {
         this.hasPrevForward = validForward;
         this.prevCameraType = currCameraType;
         this.frameCounter++;
+        if (mc == null || !mc.isPaused()) {
+            this.haltonFrameCounter++;
+        }
         this.worldFrameCounter++;
     }
 
@@ -1723,6 +1744,9 @@ public class HybridWorldRenderer {
         }
         this.screenshotHelper.cleanUp();
         this.movingEntityTracker.reset();
+        this.smoothBiomeTemp = 0.65f;
+        this.smoothBiomeHum = 0.45f;
+        this.hasSmoothBiome = false;
         if (instance == this) {
             instance = null;
         }

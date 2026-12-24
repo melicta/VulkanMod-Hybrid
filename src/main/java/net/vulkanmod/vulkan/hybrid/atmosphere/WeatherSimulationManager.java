@@ -13,7 +13,6 @@ import net.vulkanmod.vulkan.hybrid.RainPhysicsModel;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
-import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Vector2f;
 import org.lwjgl.system.MemoryStack;
@@ -25,121 +24,143 @@ import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
- * Phase 2 volumetric cloud noise, 2D dynamic weather simulation, and 3D macro-voxel
- * distance-field manager (Nubis³-adapted):
+ * Photon v1.4-inspired continuous 3-axis weather model, pure-FOSS GPU cloud noise LUTs,
+ * local radial-distorted coverage map target, and 4-slot lightning flash pool:
  * <ul>
- *     <li>One-time procedural 3D/2D noise LUTs ({@code cloud_noise_init.comp},
- *         {@code cloud_noise_init_2d.comp})</li>
- *     <li>Amortized 1/4-quadrant 2D semi-Lagrangian weather ROM ({@code weather_sim.comp})</li>
- *     <li>Amortized 1/16-tile 3D macro-voxel profile + chamfer DF + brick supermask
- *         ({@code cloud_macro_update.comp})</li>
- *     <li>Zero-allocation CPU wind, storm, coverage, and 4-slot lightning flash pool</li>
+ *     <li>One-time 3D non-inverted F1 Worley noise LUTs ({@code worleyBubbly3D},
+ *         {@code worleySwirley3D}, {@code 64³ R8_UNORM}) via {@code cloud_noise_init.comp}</li>
+ *     <li>One-time 2D multi-channel cloud + Blue Noise LUT ({@code cloudNoise2D},
+ *         {@code 512² RGBA8_UNORM}) via {@code cloud_noise_init_2d.comp}</li>
+ *     <li>Per-frame {@code cloudCoverageMap} ({@code 512² R16_SFLOAT}) written by unified
+ *         {@code cloud_prep.comp} alongside {@code beerShadowMap}</li>
+ *     <li>Zero-allocation CPU 3-axis weather (temperature, humidity, wind) → multi-layer
+ *         {@link CloudsParams} + drift-free world-space cloud coordinates &amp; advection</li>
  * </ul>
- * All compute pipelines use SSBO + image bindings + push constants only (no UBOs) so
+ * All compute pipelines use SSBO + image bindings + push constants only (zero UBOs) so
  * {@code DescriptorSets.useComputeCache = true} remains active with zero descriptor churn.
  */
 public class WeatherSimulationManager {
 
-    public static final int PARAMS_BYTES = 176;
+    public static final int PARAMS_BYTES = 256;
 
-    public static final int SHAPE_DIM = 128;
-    public static final int DETAIL_DIM = 64;
-    public static final int CURL_DIM = 128;
-    public static final int CIRRUS_DIM = 256;
+    // Legacy domain constants kept for Rain/Volumetric/WeatherPhysicsTest compatibility
     public static final int WEATHER_DIM = 256;
-    public static final int MACRO_XZ = 128;
-    public static final int MACRO_Y = 32;
-    public static final int SUPERMASK_XZ = 32;
-    public static final int SUPERMASK_Y = 8;
-
     public static final float WEATHER_DOMAIN_M = 16384.0f;
-    public static final float MACRO_ORIGIN_Y = 220.0f;
-    public static final float MACRO_HEIGHT_M = 640.0f;
-    public static final float MACRO_CELL_M = 32.0f;
+    public static final float MACRO_ORIGIN_Y = 260.0f;
+    public static final float MACRO_HEIGHT_M = 960.0f;
+
+    // Photon-scale cloud geometry constants (1 MC block = CLOUDS_SCALE cloud meters)
+    public static final float CLOUDS_SCALE = 10.0f;
+    public static final float CLOUD_SEA_LEVEL_Y = 63.0f;
+    public static final float CLOUD_PLANET_RADIUS_M = 6_360_000.0f;
+
+    public static final float CUMULUS_ALT_M = 1200.0f;
+    public static final float CUMULUS_THICK_M = 1200.0f;
+    public static final float ALTO_ALT_M = 3200.0f;
+    public static final float ALTO_THICK_M = 480.0f;
+    public static final float CONGESTUS_ALT_M = 400.0f;
+    public static final float CONGESTUS_THICK_M = 12800.0f;
+    public static final float CIRRUS_ALT_M = 6000.0f;
+    public static final float CIRRUS_THICK_M = 1500.0f;
+
+    public static final int WORLEY_DIM = 64;
+    public static final int NOISE2D_DIM = 512;
+    public static final int COVERAGE_MAP_DIM = 512;
 
     public static final int MAX_LIGHTNING_SLOTS = 4;
 
-    private static final float WEATHER_TEXEL_M = WEATHER_DOMAIN_M / WEATHER_DIM;
-    private static final int MACRO_CELL_BLOCK = (int) MACRO_CELL_M;
-    private static final int MACRO_HALF_EXTENT_M = (MACRO_XZ / 2) * MACRO_CELL_BLOCK;
-    private static final int MACRO_SNAP_THRESHOLD_M = 128;
-    private static final int WEATHER_HALF_EXTENT_M = (int) (WEATHER_DOMAIN_M * 0.5f);
+    private static final double CLOUD_WRAP_BLOCKS = 400_000.0;
+    private static final double CLOUD_WRAP_M = CLOUD_WRAP_BLOCKS * CLOUDS_SCALE;
+    private static final double PHI = 1.6180339887498948;
+
     private static final float LIGHTNING_DECAY_TAU_SEC = 0.28f;
     private static final float LIGHTNING_SNAP_EPS = 0.005f;
     private static final float WIND_VEER_COS = 0.9659258f; // cos(15 deg)
     private static final float WIND_VEER_SIN = 0.2588190f; // sin(15 deg)
 
-    // Static noise LUTs (initialized once)
-    private VulkanImage cloudShapeNoise3D;
-    private VulkanImage cloudDetailNoise3D;
-    private VulkanImage curlNoise2D;
-    private VulkanImage cirrusNoise2D;
+    private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
+    private static final float L0_BASE_WIND_MPS = 25.0f;
+    private static final float L1_BASE_WIND_MPS = 25.0f;
+    private static final float L2_BASE_WIND_MPS = 40.0f;
+    private static final float CONG_BASE_WIND_MPS = 20.0f;
 
-    // Dynamic ping-pong weather maps & 3D macro-voxel volume + supermask
-    private final VulkanImage[] weatherMap = new VulkanImage[2];
-    private final VulkanImage[] weatherDyn = new VulkanImage[2];
-    private final VulkanImage[] cloudMacroVol = new VulkanImage[2];
-    private VulkanImage cloudMacroSupermask;
+    /**
+     * Pure CPU-computed multi-layer cloud shaping &amp; optics parameters (zero-alloc mutable struct).
+     */
+    public static final class CloudsParams {
+        public float temperature;
+        public float humidity;
+        public float wind;
+        public float dayFactor;
+
+        public float l0CovMin;
+        public float l0CovMax;
+        public float l0StratusBlend;
+        public float l0AltitudeScale;
+
+        public float l0Detail0;
+        public float l0Detail1;
+        public float l0EdgeSharp0;
+        public float l0EdgeSharp1;
+
+        public float l0Extinction;
+        public float l0Scattering;
+        public float l0Shadow;
+        public float crepuscularAmount;
+
+        public float l1CovMin;
+        public float l1CovMax;
+        public float l1StratusBlend;
+        public float congestusBlend;
+
+        public float cirrusAmount;
+        public float cirrocumulusAmount;
+        public float noctilucentAmount;
+    }
+
+    // Static pure-FOSS procedural noise LUTs (initialized once)
+    private VulkanImage worleyBubbly3D;
+    private VulkanImage worleySwirley3D;
+    private VulkanImage cloudNoise2D;
+
+    // Per-frame coverage map written by cloud_prep.comp
+    private VulkanImage cloudCoverageMap;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
+    private final CloudsParams cloudsParams = new CloudsParams();
 
-    // Pipelines & descriptors (zero UBOs)
+    // One-time noise init pipelines (zero UBOs)
     private ComputePipeline noise3dInitPipeline;
     private ImageDescriptor noise3dOutDesc;
 
     private ComputePipeline noise2dInitPipeline;
     private ImageDescriptor noise2dOutDesc;
 
-    private ComputePipeline weatherSimPipeline;
-    private StorageBufferDescriptor weatherParamsDesc;
-    private ImageDescriptor weatherPrevMapDesc;
-    private ImageDescriptor weatherPrevDynDesc;
-    private ImageDescriptor weatherCurlDesc;
-    private ImageDescriptor weatherOutMapDesc;
-    private ImageDescriptor weatherOutDynDesc;
-
-    private ComputePipeline macroUpdatePipeline;
-    private StorageBufferDescriptor macroParamsDesc;
-    private ImageDescriptor macroWeatherMapDesc;
-    private ImageDescriptor macroWeatherDynDesc;
-    private ImageDescriptor macroPrevVolDesc;
-    private ImageDescriptor macroOutVolDesc;
-    private ImageDescriptor macroOutSupermaskDesc;
-
     // Pre-allocated zero-alloc barrier batches
-    private final VulkanImage[] noiseInitBatch = new VulkanImage[4];
-    private final VulkanImage[] allDynamicBatch = new VulkanImage[7];
-    private final VulkanImage[] weatherRead3 = new VulkanImage[3];
-    private final VulkanImage[] weatherWrite2 = new VulkanImage[2];
-    private final VulkanImage[] macroRead3 = new VulkanImage[3];
-    private final VulkanImage[] macroWrite2 = new VulkanImage[2];
-    private final VulkanImage[] macroPostRead2 = new VulkanImage[2];
+    private final VulkanImage[] noiseInitBatch = new VulkanImage[3];
+    private final VulkanImage[] coverageBatch1 = new VulkanImage[1];
 
     // Pre-allocated math scratch
     private final Vector2f scratchWind = new Vector2f();
-    private final Vector2f scratchShear = new Vector2f();
 
     // Simulation state
     private boolean noisesReady = false;
-    private boolean historyInitialized = false;
-    private boolean pendingFullReset = true;
-    private boolean thisFrameFullReset = true;
     private boolean activeThisFrame = false;
-
-    private int writeIdx = 0;
     private int frameCounter = 0;
 
-    private int macroOriginBlockX = 0;
-    private int macroOriginBlockZ = 0;
-    private float weatherOriginX = 0.0f;
-    private float weatherOriginZ = 0.0f;
-    private boolean hasAnchors = false;
+    private double weatherClockSec = 0.0;
+    private double advectL0X = 0.0;
+    private double advectL0Z = 0.0;
+    private double advectL1X = 0.0;
+    private double advectL1Z = 0.0;
+    private double advectL2X = 0.0;
+    private double advectL2Z = 0.0;
+    private double advectCongX = 0.0;
+    private double advectCongZ = 0.0;
 
     private float localWindX = 0.0f;
     private float localWindZ = 0.0f;
-    private double cloudAdvectX = 0.0;
-    private double cloudAdvectZ = 0.0;
     private float localStormStrength = 0.0f;
     private float meanCloudCoverage = 0.36f;
 
@@ -165,26 +186,14 @@ public class WeatherSimulationManager {
     }
 
     private void createImages() {
-        this.cloudShapeNoise3D = HybridResourceUtil.createComputeTarget3D(
-                "Hybrid CloudShapeNoise3D", SHAPE_DIM, SHAPE_DIM, SHAPE_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
-        this.cloudDetailNoise3D = HybridResourceUtil.createComputeTarget3D(
-                "Hybrid CloudDetailNoise3D", DETAIL_DIM, DETAIL_DIM, DETAIL_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
-        this.curlNoise2D = HybridResourceUtil.createComputeTarget2D(
-                "Hybrid CloudCurlNoise2D", CURL_DIM, CURL_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
-        this.cirrusNoise2D = HybridResourceUtil.createComputeTarget2D(
-                "Hybrid CloudCirrusNoise2D", CIRRUS_DIM, CIRRUS_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
-
-        for (int i = 0; i < 2; i++) {
-            this.weatherMap[i] = HybridResourceUtil.createComputeTarget2D(
-                    "Hybrid WeatherMap_" + i, WEATHER_DIM, WEATHER_DIM, VK_FORMAT_R16G16B16A16_SFLOAT, true, false);
-            this.weatherDyn[i] = HybridResourceUtil.createComputeTarget2D(
-                    "Hybrid WeatherDyn_" + i, WEATHER_DIM, WEATHER_DIM, VK_FORMAT_R16G16B16A16_SFLOAT, true, false);
-            this.cloudMacroVol[i] = HybridResourceUtil.createComputeTarget3D(
-                    "Hybrid CloudMacroVol_" + i, MACRO_XZ, MACRO_Y, MACRO_XZ, VK_FORMAT_R8G8B8A8_UNORM, true, false);
-        }
-
-        this.cloudMacroSupermask = HybridResourceUtil.createComputeTarget3D(
-                "Hybrid CloudMacroSupermask", SUPERMASK_XZ, SUPERMASK_Y, SUPERMASK_XZ, VK_FORMAT_R8_UNORM, false, false);
+        this.worleyBubbly3D = HybridResourceUtil.createComputeTarget3D(
+                "Hybrid WorleyBubbly3D", WORLEY_DIM, WORLEY_DIM, WORLEY_DIM, VK_FORMAT_R8_UNORM, true, false);
+        this.worleySwirley3D = HybridResourceUtil.createComputeTarget3D(
+                "Hybrid WorleySwirley3D", WORLEY_DIM, WORLEY_DIM, WORLEY_DIM, VK_FORMAT_R8_UNORM, true, false);
+        this.cloudNoise2D = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid CloudNoise2D", NOISE2D_DIM, NOISE2D_DIM, VK_FORMAT_R8G8B8A8_UNORM, true, false);
+        this.cloudCoverageMap = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid CloudCoverageMap", COVERAGE_MAP_DIM, COVERAGE_MAP_DIM, VK_FORMAT_R16_SFLOAT, true, true);
     }
 
     private void createPipelines() {
@@ -201,53 +210,13 @@ public class WeatherSimulationManager {
                 .addImageDescriptor(this.noise2dOutDesc)
                 .setPushConstantSize(16)
                 .build();
-
-        this.weatherParamsDesc = new StorageBufferDescriptor(0, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.weatherPrevMapDesc = new ImageDescriptor(1, "sampler2D", "prevWeatherMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.weatherPrevDynDesc = new ImageDescriptor(2, "sampler2D", "prevWeatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.weatherCurlDesc = new ImageDescriptor(3, "sampler2D", "curlNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.weatherOutMapDesc = new ImageDescriptor(4, "image2D", "outWeatherMap", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.weatherOutDynDesc = new ImageDescriptor(5, "image2D", "outWeatherDyn", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.weatherSimPipeline = ComputePipeline.builder("weather_sim")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/weather_sim.comp")
-                .addStorageBuffer(this.weatherParamsDesc)
-                .addImageDescriptor(this.weatherPrevMapDesc)
-                .addImageDescriptor(this.weatherPrevDynDesc)
-                .addImageDescriptor(this.weatherCurlDesc)
-                .addImageDescriptor(this.weatherOutMapDesc)
-                .addImageDescriptor(this.weatherOutDynDesc)
-                .build();
-
-        this.macroParamsDesc = new StorageBufferDescriptor(0, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.macroWeatherMapDesc = new ImageDescriptor(1, "sampler2D", "weatherMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.macroWeatherDynDesc = new ImageDescriptor(2, "sampler2D", "weatherDyn", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.macroPrevVolDesc = new ImageDescriptor(3, "sampler3D", "prevMacroVol", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.macroOutVolDesc = new ImageDescriptor(4, "image3D", "outMacroVol", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.macroOutSupermaskDesc = new ImageDescriptor(5, "image3D", "outMacroSupermask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.macroUpdatePipeline = ComputePipeline.builder("cloud_macro_update")
-                .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_macro_update.comp")
-                .addStorageBuffer(this.macroParamsDesc)
-                .addImageDescriptor(this.macroWeatherMapDesc)
-                .addImageDescriptor(this.macroWeatherDynDesc)
-                .addImageDescriptor(this.macroPrevVolDesc)
-                .addImageDescriptor(this.macroOutVolDesc)
-                .addImageDescriptor(this.macroOutSupermaskDesc)
-                .build();
     }
 
     private void refreshBatches() {
-        this.noiseInitBatch[0] = this.cloudShapeNoise3D;
-        this.noiseInitBatch[1] = this.cloudDetailNoise3D;
-        this.noiseInitBatch[2] = this.curlNoise2D;
-        this.noiseInitBatch[3] = this.cirrusNoise2D;
-
-        this.allDynamicBatch[0] = this.weatherMap[0];
-        this.allDynamicBatch[1] = this.weatherMap[1];
-        this.allDynamicBatch[2] = this.weatherDyn[0];
-        this.allDynamicBatch[3] = this.weatherDyn[1];
-        this.allDynamicBatch[4] = this.cloudMacroVol[0];
-        this.allDynamicBatch[5] = this.cloudMacroVol[1];
-        this.allDynamicBatch[6] = this.cloudMacroSupermask;
+        this.noiseInitBatch[0] = this.worleyBubbly3D;
+        this.noiseInitBatch[1] = this.worleySwirley3D;
+        this.noiseInitBatch[2] = this.cloudNoise2D;
+        this.coverageBatch1[0] = this.cloudCoverageMap;
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -259,66 +228,76 @@ public class WeatherSimulationManager {
     }
 
     public void resetHistory() {
-        this.historyInitialized = false;
-        this.pendingFullReset = true;
-        this.hasAnchors = false;
         this.frameCounter = 0;
-        this.cloudAdvectX = 0.0;
-        this.cloudAdvectZ = 0.0;
         clearLightningPool();
     }
 
     public void cleanUp() {
         this.noise3dInitPipeline = HybridResourceUtil.cleanUpPipeline(this.noise3dInitPipeline);
         this.noise2dInitPipeline = HybridResourceUtil.cleanUpPipeline(this.noise2dInitPipeline);
-        this.weatherSimPipeline = HybridResourceUtil.cleanUpPipeline(this.weatherSimPipeline);
-        this.macroUpdatePipeline = HybridResourceUtil.cleanUpPipeline(this.macroUpdatePipeline);
 
         if (this.paramsBuffers != null) {
             this.paramsBuffers.free();
             this.paramsBuffers = null;
         }
 
-        this.cloudShapeNoise3D = HybridResourceUtil.freeImage(this.cloudShapeNoise3D);
-        this.cloudDetailNoise3D = HybridResourceUtil.freeImage(this.cloudDetailNoise3D);
-        this.curlNoise2D = HybridResourceUtil.freeImage(this.curlNoise2D);
-        this.cirrusNoise2D = HybridResourceUtil.freeImage(this.cirrusNoise2D);
-        for (int i = 0; i < 2; i++) {
-            this.weatherMap[i] = HybridResourceUtil.freeImage(this.weatherMap[i]);
-            this.weatherDyn[i] = HybridResourceUtil.freeImage(this.weatherDyn[i]);
-            this.cloudMacroVol[i] = HybridResourceUtil.freeImage(this.cloudMacroVol[i]);
-        }
-        this.cloudMacroSupermask = HybridResourceUtil.freeImage(this.cloudMacroSupermask);
+        this.worleyBubbly3D = HybridResourceUtil.freeImage(this.worleyBubbly3D);
+        this.worleySwirley3D = HybridResourceUtil.freeImage(this.worleySwirley3D);
+        this.cloudNoise2D = HybridResourceUtil.freeImage(this.cloudNoise2D);
+        this.cloudCoverageMap = HybridResourceUtil.freeImage(this.cloudCoverageMap);
         refreshBatches();
 
         this.noisesReady = false;
-        this.historyInitialized = false;
-        this.pendingFullReset = true;
-        this.thisFrameFullReset = true;
         this.activeThisFrame = false;
-        this.writeIdx = 0;
         this.frameCounter = 0;
-        this.hasAnchors = false;
+        this.weatherClockSec = 0.0;
+        this.advectL0X = 0.0;
+        this.advectL0Z = 0.0;
+        this.advectL1X = 0.0;
+        this.advectL1Z = 0.0;
+        this.advectL2X = 0.0;
+        this.advectL2Z = 0.0;
+        this.advectCongX = 0.0;
+        this.advectCongZ = 0.0;
         this.localWindX = 0.0f;
         this.localWindZ = 0.0f;
-        this.cloudAdvectX = 0.0;
-        this.cloudAdvectZ = 0.0;
         this.localStormStrength = 0.0f;
         this.meanCloudCoverage = 0.36f;
         clearLightningPool();
     }
 
     /**
-     * Initializes static noise LUTs once, handles toroidal anchor updates, and writes
-     * {@code WeatherParams} ({@value #PARAMS_BYTES} B) for {@code frameIndex}.
-     *
-     * @return {@code true} when {@link #dispatchPreWindowASim} should run this frame (Overworld only);
-     *         {@code false} when skipped (all images are transitioned to {@code SHADER_READ_ONLY_OPTIMAL}).
+     * Backward-compatible overload without explicit celestial state.
      */
     public boolean prepareParams(
             VkCommandBuffer cmd,
             int frameIndex,
             FrameLightingContext ctx,
+            double camX, double camY, double camZ,
+            float timeSec, float dtSec,
+            boolean cameraCut,
+            float testCoverage,
+            float testCloudType,
+            float testWindSpeed
+    ) {
+        return prepareParams(
+                cmd, frameIndex, ctx, null,
+                camX, camY, camZ, timeSec, dtSec, cameraCut,
+                testCoverage, testCloudType, testWindSpeed
+        );
+    }
+
+    /**
+     * Initializes static noise LUTs once, evaluates the 3-axis Photon weather model, integrates
+     * drift-free per-layer cloud advection, and writes {@code WeatherParams} ({@value #PARAMS_BYTES} B).
+     *
+     * @return {@code true} when cloud prep &amp; marching should run this frame (Overworld only).
+     */
+    public boolean prepareParams(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            FrameLightingContext ctx,
+            CelestialState celestial,
             double camX, double camY, double camZ,
             float timeSec, float dtSec,
             boolean cameraCut,
@@ -341,7 +320,7 @@ public class WeatherSimulationManager {
         if (ctx.dimMode != EnvironmentState.DIM_OVERWORLD) {
             if (cmd != null) {
                 try (MemoryStack stack = stackPush()) {
-                    VulkanImage.batchTransitionToShaderRead(stack, cmd, this.allDynamicBatch);
+                    VulkanImage.batchTransitionToShaderRead(stack, cmd, this.coverageBatch1);
                 }
             }
             this.localWindX = 0.0f;
@@ -353,51 +332,13 @@ public class WeatherSimulationManager {
             return false;
         }
 
-        float safeDt = (cameraCut || !Float.isFinite(dtSec) || dtSec <= 0.0f)
-                ? 0.016f
-                : Math.clamp(dtSec, 0.0005f, 0.05f);
+        float safeDt = (cameraCut || !Float.isFinite(dtSec) || dtSec < 0.0f)
+                ? (1.0f / 60.0f)
+                : Math.clamp(dtSec, 0.0f, 0.05f);
         float safeTime = Float.isFinite(timeSec) ? timeSec : 0.0f;
 
-        boolean forceFullReset = !this.historyInitialized || cameraCut || this.pendingFullReset || !this.hasAnchors;
-
-        int snappedWeatherOriginX = Math.floorDiv((int) Math.floor(camX), MACRO_CELL_BLOCK) * MACRO_CELL_BLOCK - WEATHER_HALF_EXTENT_M;
-        int snappedWeatherOriginZ = Math.floorDiv((int) Math.floor(camZ), MACRO_CELL_BLOCK) * MACRO_CELL_BLOCK - WEATHER_HALF_EXTENT_M;
-        int targetMacroOriginX = Math.floorDiv((int) Math.floor(camX), MACRO_CELL_BLOCK) * MACRO_CELL_BLOCK - MACRO_HALF_EXTENT_M;
-        int targetMacroOriginZ = Math.floorDiv((int) Math.floor(camZ), MACRO_CELL_BLOCK) * MACRO_CELL_BLOCK - MACRO_HALF_EXTENT_M;
-
-        float weatherDeltaTexX = 0.0f;
-        float weatherDeltaTexZ = 0.0f;
-        boolean macroSnapped = false;
-
-        if (forceFullReset) {
-            this.weatherOriginX = snappedWeatherOriginX;
-            this.weatherOriginZ = snappedWeatherOriginZ;
-            this.macroOriginBlockX = targetMacroOriginX;
-            this.macroOriginBlockZ = targetMacroOriginZ;
-            this.hasAnchors = true;
-        } else {
-            double wShiftX = snappedWeatherOriginX - (double) this.weatherOriginX;
-            double wShiftZ = snappedWeatherOriginZ - (double) this.weatherOriginZ;
-            if (Math.abs(wShiftX) >= WEATHER_HALF_EXTENT_M || Math.abs(wShiftZ) >= WEATHER_HALF_EXTENT_M) {
-                forceFullReset = true;
-                this.weatherOriginX = snappedWeatherOriginX;
-                this.weatherOriginZ = snappedWeatherOriginZ;
-                this.macroOriginBlockX = targetMacroOriginX;
-                this.macroOriginBlockZ = targetMacroOriginZ;
-            } else {
-                weatherDeltaTexX = wrapToroidalShift(wShiftX, WEATHER_TEXEL_M);
-                weatherDeltaTexZ = wrapToroidalShift(wShiftZ, WEATHER_TEXEL_M);
-                this.weatherOriginX = snappedWeatherOriginX;
-                this.weatherOriginZ = snappedWeatherOriginZ;
-
-                int dMacroX = targetMacroOriginX - this.macroOriginBlockX;
-                int dMacroZ = targetMacroOriginZ - this.macroOriginBlockZ;
-                if (Math.abs(dMacroX) >= MACRO_SNAP_THRESHOLD_M || Math.abs(dMacroZ) >= MACRO_SNAP_THRESHOLD_M) {
-                    this.macroOriginBlockX = targetMacroOriginX;
-                    this.macroOriginBlockZ = targetMacroOriginZ;
-                    macroSnapped = true;
-                }
-            }
+        if (!cameraCut) {
+            this.weatherClockSec += safeDt;
         }
 
         float rain = clamp01(ctx.rainLevel);
@@ -405,59 +346,111 @@ public class WeatherSimulationManager {
         float targetStorm = RainPhysicsModel.computeStormStrength(rain, thunder);
         computeTargetWind(safeTime, rain, thunder, testWindSpeed, this.scratchWind);
 
-        float windLerp = forceFullReset ? 1.0f : (1.0f - (float) Math.exp(-safeDt * 0.65f));
+        float windLerp = (this.frameCounter == 0 || cameraCut) ? 1.0f : (1.0f - (float) Math.exp(-safeDt * 0.65f));
         this.localWindX += (this.scratchWind.x - this.localWindX) * windLerp;
         this.localWindZ += (this.scratchWind.y - this.localWindZ) * windLerp;
         this.localStormStrength += (targetStorm - this.localStormStrength) * windLerp;
-        if (!forceFullReset) {
-            this.cloudAdvectX += (double) this.localWindX * (double) safeDt;
-            this.cloudAdvectZ += (double) this.localWindZ * (double) safeDt;
+
+        float sunElev = (celestial != null) ? celestial.getSunElevation() : ctx.rawSunElevation;
+        double smoothDayTime = (celestial != null) ? celestial.getSmoothDayTime() : 3500.0;
+        long worldDay = (long) Math.floor(smoothDayTime / 24000.0);
+
+        evaluatePhotonWeather(
+                smoothDayTime / 20.0,
+                worldDay,
+                sunElev,
+                ctx.biomeTemperature,
+                ctx.biomeHumidity,
+                rain,
+                thunder,
+                HybridConfig.CLOUD_COVERAGE_BIAS,
+                HybridConfig.DYNAMIC_WEATHER_ENABLED,
+                testCoverage,
+                testCloudType,
+                this.cloudsParams
+        );
+
+        // Per-layer wind vectors in cloud-space meters/sec (angled slightly with altitude for Coriolis veer)
+        float baseAngle = 30.0f * DEG_TO_RAD + 0.15f * (float) Math.sin(this.weatherClockSec * 0.0021);
+        float windSpeedScale = (Float.isFinite(testWindSpeed) && testWindSpeed >= 0.0f)
+                ? Math.clamp(testWindSpeed / 10.0f, 0.0f, 5.0f)
+                : (0.75f + 0.65f * this.cloudsParams.wind + 0.35f * rain + 0.35f * thunder);
+
+        float wL0x = (float) Math.cos(baseAngle) * L0_BASE_WIND_MPS * windSpeedScale;
+        float wL0z = (float) Math.sin(baseAngle) * L0_BASE_WIND_MPS * windSpeedScale;
+        float wL1x = (float) Math.cos(baseAngle + 30.0f * DEG_TO_RAD) * L1_BASE_WIND_MPS * windSpeedScale;
+        float wL1z = (float) Math.sin(baseAngle + 30.0f * DEG_TO_RAD) * L1_BASE_WIND_MPS * windSpeedScale;
+        float wL2x = (float) Math.cos(baseAngle + 60.0f * DEG_TO_RAD) * L2_BASE_WIND_MPS * windSpeedScale;
+        float wL2z = (float) Math.sin(baseAngle + 60.0f * DEG_TO_RAD) * L2_BASE_WIND_MPS * windSpeedScale;
+        float wCx = (float) Math.cos(baseAngle) * CONG_BASE_WIND_MPS * windSpeedScale;
+        float wCz = (float) Math.sin(baseAngle) * CONG_BASE_WIND_MPS * windSpeedScale;
+
+        if (!cameraCut) {
+            this.advectL0X = wrapCentered(this.advectL0X + (double) wL0x * safeDt, CLOUD_WRAP_M);
+            this.advectL0Z = wrapCentered(this.advectL0Z + (double) wL0z * safeDt, CLOUD_WRAP_M);
+            this.advectL1X = wrapCentered(this.advectL1X + (double) wL1x * safeDt, CLOUD_WRAP_M);
+            this.advectL1Z = wrapCentered(this.advectL1Z + (double) wL1z * safeDt, CLOUD_WRAP_M);
+            this.advectL2X = wrapCentered(this.advectL2X + (double) wL2x * safeDt, CLOUD_WRAP_M);
+            this.advectL2Z = wrapCentered(this.advectL2Z + (double) wL2z * safeDt, CLOUD_WRAP_M);
+            this.advectCongX = wrapCentered(this.advectCongX + (double) wCx * safeDt, CLOUD_WRAP_M);
+            this.advectCongZ = wrapCentered(this.advectCongZ + (double) wCz * safeDt, CLOUD_WRAP_M);
         }
 
-        float cape = clamp01(this.localStormStrength * 0.85f + rain * 0.25f + (ctx.biomeTemperature > 0.65f ? 0.15f : 0.0f));
-        computeVerticalShear(this.localWindX, this.localWindZ, cape, this.scratchShear);
+        // Exact drift-free cloud-space camera coordinates
+        double wrappedCamX = wrapCentered(camX, CLOUD_WRAP_BLOCKS);
+        double wrappedCamZ = wrapCentered(camZ, CLOUD_WRAP_BLOCKS);
+        float camCloudX = (float) (wrappedCamX * CLOUDS_SCALE);
+        float camCloudY = CLOUD_PLANET_RADIUS_M + (float) ((camY - CLOUD_SEA_LEVEL_Y) * CLOUDS_SCALE);
+        float camCloudZ = (float) (wrappedCamZ * CLOUDS_SCALE);
 
-        float coverageBias = HybridConfig.CLOUD_COVERAGE_BIAS;
-        this.meanCloudCoverage = estimateMeanCoverage(rain, thunder, coverageBias, testCoverage);
+        this.meanCloudCoverage = (testCoverage >= 0.0f)
+                ? clamp01(testCoverage)
+                : clamp01(0.35f * this.cloudsParams.l0CovMin + 0.65f * this.cloudsParams.l0CovMax);
 
-        float camModX = (float) (camX - Math.floor(camX / WEATHER_DOMAIN_M) * WEATHER_DOMAIN_M);
-        float camModZ = (float) (camZ - Math.floor(camZ / WEATHER_DOMAIN_M) * WEATHER_DOMAIN_M);
-        float macroCellY = MACRO_HEIGHT_M / MACRO_Y;
-        float nearRelaxRate = 0.35f;
-        float farRelaxRate = 0.32f;
-        float dissipRate = 0.06f;
-        int weatherQuad = this.frameCounter & 3;
-        int macroTile = this.frameCounter & 15;
-        this.thisFrameFullReset = forceFullReset;
-
-        int resetMask = (forceFullReset ? 1 : 0) | (macroSnapped ? 2 : 0);
+        CloudsParams cp = this.cloudsParams;
+        int weatherFlags = (HybridConfig.DYNAMIC_WEATHER_ENABLED ? 1 : 0)
+                | (HybridConfig.CLOUD_QUALITY != null && HybridConfig.CLOUD_QUALITY.enableCongestus ? 2 : 0)
+                | (cp.l0CovMax > 1.0e-4f ? 4 : 0)
+                | (cp.l1CovMax > 1.0e-4f ? 8 : 0);
 
         this.paramWriter.reset(paramsBuf)
-                // offset 0: simTimeAndDt (timeSec, dt, weatherOriginX, weatherOriginZ)
-                .putVec4(safeTime, safeDt, this.weatherOriginX, this.weatherOriginZ)
-                // offset 16: originDeltaAndMacroY (deltaTexelsXZ, macroOriginY, macroHeightM)
-                .putVec4(weatherDeltaTexX, weatherDeltaTexZ, MACRO_ORIGIN_Y, MACRO_HEIGHT_M)
-                // offset 32: mcWeatherTargets (rain, thunder, biomeTemp, biomeHum)
-                .putVec4(rain, thunder, clamp01(ctx.biomeTemperature), clamp01(ctx.biomeHumidity))
-                // offset 48: windBaseAndShear (windXZ, shearXZ)
-                .putVec4(this.localWindX, this.localWindZ, this.scratchShear.x, this.scratchShear.y)
-                // offset 64: userOverrides (coverageBias, testCoverage, testCloudType, dynamicEnabled)
-                .putVec4(coverageBias, testCoverage, testCloudType, HybridConfig.DYNAMIC_WEATHER_ENABLED ? 1.0f : 0.0f)
-                // offset 80: camPosLocal (camLocalXYZ, testWindSpeed)
-                .putVec4(camModX, (float) camY, camModZ, testWindSpeed)
-                // offset 96: simSliceInfo (weatherQuad, macroTile, resetMask, frameCounter)
-                .putIVec4(weatherQuad, macroTile, resetMask, this.frameCounter)
-                // offset 112: gridDims (weatherDim, macroXZ, macroY, supermaskXZ)
-                .putIVec4(WEATHER_DIM, MACRO_XZ, MACRO_Y, SUPERMASK_XZ)
-                // offset 128: macroAnchorXZ (macroOriginBlockXZ, cellXZ, cellY)
-                .putVec4((float) this.macroOriginBlockX, (float) this.macroOriginBlockZ, MACRO_CELL_M, macroCellY)
-                // offset 144: attractorWeights (nearRelaxRate, farRelaxRate, capeTarget, dissipRate)
-                .putVec4(nearRelaxRate, farRelaxRate, cape, dissipRate)
-                // offset 160: cloudAdvectXZ (cumulusAdvectXZ, cirrusAdvectXZ)
-                .putVec4((float) this.cloudAdvectX, (float) this.cloudAdvectZ,
-                        (float) (this.cloudAdvectX * 1.45), (float) (this.cloudAdvectZ * 1.45))
+                // offset 0: simTimeAndDt (timeSec, dtSec, rain, thunder)
+                .putVec4(safeTime, safeDt, rain, thunder)
+                // offset 16: camCloudPosAndScale (camCloudXYZ, CLOUDS_SCALE)
+                .putVec4(camCloudX, camCloudY, camCloudZ, CLOUDS_SCALE)
+                // offset 32: windL0AndL1XZ (cloud-space m/s)
+                .putVec4(wL0x, wL0z, wL1x, wL1z)
+                // offset 48: windL2AndCongestusXZ (cloud-space m/s)
+                .putVec4(wL2x, wL2z, wCx, wCz)
+                // offset 64: advectL0AndL1XZ (cloud-space m)
+                .putVec4((float) this.advectL0X, (float) this.advectL0Z, (float) this.advectL1X, (float) this.advectL1Z)
+                // offset 80: advectL2AndCongestusXZ (cloud-space m)
+                .putVec4((float) this.advectL2X, (float) this.advectL2Z, (float) this.advectCongX, (float) this.advectCongZ)
+                // offset 96: weatherAxesAndDay (temperature, humidity, wind, dayFactor)
+                .putVec4(cp.temperature, cp.humidity, cp.wind, cp.dayFactor)
+                // offset 112: l0CoverageAndBlend (covMin, covMax, stratusBlend, altitudeScale)
+                .putVec4(cp.l0CovMin, cp.l0CovMax, cp.l0StratusBlend, cp.l0AltitudeScale)
+                // offset 128: l0DetailAndSharp (detail0, detail1, edgeSharp0, edgeSharp1)
+                .putVec4(cp.l0Detail0, cp.l0Detail1, cp.l0EdgeSharp0, cp.l0EdgeSharp1)
+                // offset 144: l0OpticsAndShadow (extCoeff, scatCoeff, l0Shadow, crepuscularAmount)
+                .putVec4(cp.l0Extinction, cp.l0Scattering, cp.l0Shadow, cp.crepuscularAmount)
+                // offset 160: l1Params (l1CovMin, l1CovMax, l1StratusBlend, congestusBlend)
+                .putVec4(cp.l1CovMin, cp.l1CovMax, cp.l1StratusBlend, cp.congestusBlend)
+                // offset 176: highCloudAmounts (cirrusAmount, cirrocumulusAmount, noctilucentAmount, meanCoverage)
+                .putVec4(cp.cirrusAmount, cp.cirrocumulusAmount, cp.noctilucentAmount, this.meanCloudCoverage)
+                // offset 192: windBaseAndStorm (worldWindXZ, localStorm, camWorldY)
+                .putVec4(this.localWindX, this.localWindZ, this.localStormStrength, (float) camY)
+                // offset 208: layerRadiiM (cuBaseR, cuThick, acBaseR, acThick)
+                .putVec4(CLOUD_PLANET_RADIUS_M + CUMULUS_ALT_M, CUMULUS_THICK_M,
+                        CLOUD_PLANET_RADIUS_M + ALTO_ALT_M, ALTO_THICK_M)
+                // offset 224: highRadiiM (congBaseR, congThick, cirrusR, cirrusThick)
+                .putVec4(CLOUD_PLANET_RADIUS_M + CONGESTUS_ALT_M, CONGESTUS_THICK_M,
+                        CLOUD_PLANET_RADIUS_M + CIRRUS_ALT_M, CIRRUS_THICK_M)
+                // offset 240: weatherFlagsAndFrame (flags, frameCounter, coverageMapDim, 0)
+                .putIVec4(weatherFlags, this.frameCounter, COVERAGE_MAP_DIM, 0)
                 .finish(PARAMS_BYTES);
 
+        this.frameCounter++;
         this.activeThisFrame = true;
         return true;
     }
@@ -465,99 +458,31 @@ public class WeatherSimulationManager {
     private void initStaticNoises(MemoryStack stack, VkCommandBuffer cmd, int frameIndex) {
         VulkanImage.batchTransitionToCompute(stack, cmd, null, this.noiseInitBatch);
 
-        this.noise3dOutDesc.setImage(this.cloudShapeNoise3D);
+        this.noise3dOutDesc.setImage(this.worleyBubbly3D);
         this.noise3dInitPipeline.bind(cmd, frameIndex);
-        this.noise3dInitPipeline.pushConstantsInt4(cmd, 0, SHAPE_DIM, 0, 0);
+        this.noise3dInitPipeline.pushConstantsInt4(cmd, 0, WORLEY_DIM, 0, 0);
         this.noise3dInitPipeline.dispatch(cmd,
-                HybridResourceUtil.divUp(SHAPE_DIM, 8),
-                HybridResourceUtil.divUp(SHAPE_DIM, 8),
-                HybridResourceUtil.divUp(SHAPE_DIM, 8));
+                HybridResourceUtil.divUp(WORLEY_DIM, 8),
+                HybridResourceUtil.divUp(WORLEY_DIM, 8),
+                HybridResourceUtil.divUp(WORLEY_DIM, 8));
 
-        this.noise3dOutDesc.setImage(this.cloudDetailNoise3D);
+        this.noise3dOutDesc.setImage(this.worleySwirley3D);
         this.noise3dInitPipeline.bind(cmd, frameIndex);
-        this.noise3dInitPipeline.pushConstantsInt4(cmd, 1, DETAIL_DIM, 0, 0);
+        this.noise3dInitPipeline.pushConstantsInt4(cmd, 1, WORLEY_DIM, 0, 0);
         this.noise3dInitPipeline.dispatch(cmd,
-                HybridResourceUtil.divUp(DETAIL_DIM, 8),
-                HybridResourceUtil.divUp(DETAIL_DIM, 8),
-                HybridResourceUtil.divUp(DETAIL_DIM, 8));
+                HybridResourceUtil.divUp(WORLEY_DIM, 8),
+                HybridResourceUtil.divUp(WORLEY_DIM, 8),
+                HybridResourceUtil.divUp(WORLEY_DIM, 8));
 
-        this.noise2dOutDesc.setImage(this.curlNoise2D);
+        this.noise2dOutDesc.setImage(this.cloudNoise2D);
         this.noise2dInitPipeline.bind(cmd, frameIndex);
-        this.noise2dInitPipeline.pushConstantsInt4(cmd, 0, CURL_DIM, 0, 0);
+        this.noise2dInitPipeline.pushConstantsInt4(cmd, 0, NOISE2D_DIM, 0, 0);
         this.noise2dInitPipeline.dispatch(cmd,
-                HybridResourceUtil.divUp(CURL_DIM, 8),
-                HybridResourceUtil.divUp(CURL_DIM, 8), 1);
-
-        this.noise2dOutDesc.setImage(this.cirrusNoise2D);
-        this.noise2dInitPipeline.bind(cmd, frameIndex);
-        this.noise2dInitPipeline.pushConstantsInt4(cmd, 1, CIRRUS_DIM, 0, 0);
-        this.noise2dInitPipeline.dispatch(cmd,
-                HybridResourceUtil.divUp(CIRRUS_DIM, 8),
-                HybridResourceUtil.divUp(CIRRUS_DIM, 8), 1);
+                HybridResourceUtil.divUp(NOISE2D_DIM, 8),
+                HybridResourceUtil.divUp(NOISE2D_DIM, 8), 1);
 
         VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.noiseInitBatch);
         this.noisesReady = true;
-    }
-
-    /**
-     * Dispatches amortized 2D weather simulation and 3D macro-voxel profile/DF/supermask update
-     * prior to Window A. Flips ping-pong indices after dispatch and transitions newly written
-     * macro outputs to {@code SHADER_READ_ONLY_OPTIMAL}.
-     */
-    public void dispatchPreWindowASim(MemoryStack stack, VkCommandBuffer cmd, int frameIndex) {
-        StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
-        if (paramsBuf == null || !isReady()) {
-            return;
-        }
-
-        int curr = this.writeIdx;
-        int prev = 1 - curr;
-
-        // 1. Weather 2D simulation (1/4 quadrant or full 32x32x1 on reset)
-        this.weatherRead3[0] = this.weatherMap[prev];
-        this.weatherRead3[1] = this.weatherDyn[prev];
-        this.weatherRead3[2] = this.curlNoise2D;
-        this.weatherWrite2[0] = this.weatherMap[curr];
-        this.weatherWrite2[1] = this.weatherDyn[curr];
-        VulkanImage.batchTransitionToCompute(stack, cmd, this.weatherRead3, this.weatherWrite2);
-
-        this.weatherParamsDesc.setBuffer(paramsBuf);
-        this.weatherPrevMapDesc.setImage(this.weatherMap[prev]);
-        this.weatherPrevDynDesc.setImage(this.weatherDyn[prev]);
-        this.weatherCurlDesc.setImage(this.curlNoise2D);
-        this.weatherOutMapDesc.setImage(this.weatherMap[curr]);
-        this.weatherOutDynDesc.setImage(this.weatherDyn[curr]);
-        // Full 256x256 dispatch avoids stale ping-pong quadrants (<0.02ms on Turing).
-        this.weatherSimPipeline.dispatch(cmd, frameIndex, 32, 32, 1);
-
-        // 2. Single batched barrier between weather_sim and cloud_macro_update
-        this.macroRead3[0] = this.weatherMap[curr];
-        this.macroRead3[1] = this.weatherDyn[curr];
-        this.macroRead3[2] = this.cloudMacroVol[prev];
-        this.macroWrite2[0] = this.cloudMacroVol[curr];
-        this.macroWrite2[1] = this.cloudMacroSupermask;
-        VulkanImage.batchTransitionToCompute(stack, cmd, this.macroRead3, this.macroWrite2);
-
-        // 3. Macro-voxel 3D update (1/16 tile or full 16x8x16 on reset)
-        this.macroParamsDesc.setBuffer(paramsBuf);
-        this.macroWeatherMapDesc.setImage(this.weatherMap[curr]);
-        this.macroWeatherDynDesc.setImage(this.weatherDyn[curr]);
-        this.macroPrevVolDesc.setImage(this.cloudMacroVol[prev]);
-        this.macroOutVolDesc.setImage(this.cloudMacroVol[curr]);
-        this.macroOutSupermaskDesc.setImage(this.cloudMacroSupermask);
-        // Full 128x32x128 dispatch; shader recomputes only the active 1/16 tile and forwards others.
-        this.macroUpdatePipeline.dispatch(cmd, frameIndex, 16, 8, 16);
-
-        // 4. Transition macro outputs for sampling & flip ping-pong index
-        this.macroPostRead2[0] = this.cloudMacroVol[curr];
-        this.macroPostRead2[1] = this.cloudMacroSupermask;
-        VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.macroPostRead2);
-
-        this.writeIdx = prev;
-        this.historyInitialized = true;
-        this.pendingFullReset = false;
-        this.thisFrameFullReset = false;
-        this.frameCounter++;
     }
 
     /**
@@ -612,8 +537,8 @@ public class WeatherSimulationManager {
                 float h3 = hash01(seed * 389 + 61);
 
                 float angle = h0 * (float) (Math.PI * 2.0);
-                float dist = 220.0f + h1 * 520.0f;
-                float flashWorldY = MACRO_ORIGIN_Y + 180.0f + h2 * 260.0f;
+                float dist = 260.0f + h1 * 640.0f;
+                float flashWorldY = 220.0f + h2 * 180.0f;
                 this.lightningEntityId[slot] = -1;
                 this.lightningCamRelX[slot] = (float) Math.cos(angle) * dist;
                 this.lightningCamRelY[slot] = flashWorldY - (float) camY;
@@ -661,13 +586,215 @@ public class WeatherSimulationManager {
         this.proceduralFlashTimer = 3.0f;
     }
 
-    // ---- Pure static weather physics helpers (unit-tested by WeatherPhysicsTest) ----
+    // ---- Pure static Photon 3-axis weather model (unit-tested by WeatherPhysicsTest) ----
 
     /**
-     * Computes target horizontal wind vector (m/s) by reusing {@link RainPhysicsModel}
-     * wind speed and drifting angle helpers. Non-negative {@code windSpeedOverride} overrides
-     * the physical speed magnitude.
+     * Evaluates the continuous 3-axis Photon v1.4 weather model and maps it onto multi-layer
+     * cloud shaping, coverage, optical extinction/albedo, and crepuscular ray parameters.
      */
+    public static void evaluatePhotonWeather(
+            double worldAgeSec,
+            long worldDay,
+            float sunElev,
+            float biomeTemp,
+            float biomeHum,
+            float rainLevel,
+            float thunderLevel,
+            float coverageBias,
+            boolean dynamicEnabled,
+            float testCoverage,
+            float testCloudType,
+            CloudsParams out
+    ) {
+        double safeAge = Double.isFinite(worldAgeSec) ? worldAgeSec : 0.0;
+        float safeSunElev = Float.isFinite(sunElev) ? sunElev : 0.5f;
+        float rain = clamp01(rainLevel);
+        float thunder = clamp01(thunderLevel);
+        float bTemp = clamp01(Float.isFinite(biomeTemp) ? biomeTemp : 0.5f);
+        float bHum = clamp01(Float.isFinite(biomeHum) ? biomeHum : 0.5f);
+        float bias = Float.isFinite(coverageBias) ? coverageBias : 0.0f;
+
+        float dayFactor = smoothstep(-0.08f, 0.14f, safeSunElev);
+        float timeSunrise = (float) Math.exp(-90.0 * (safeSunElev - 0.02) * (safeSunElev - 0.02));
+        float timeMidnight = smoothstep(-0.05f, -0.35f, safeSunElev);
+
+        // 1. 3-axis continuous weather curves (Photon weather/core.glsl)
+        float temp;
+        float hum;
+        float wind;
+        if (dynamicEnabled) {
+            temp = lerp(0.0f, 1.0f, noise1D(safeAge * (0.37 * PHI / 600.0) + 2.5));
+            hum = lerp(0.22f, 0.78f, noise1D(safeAge * (0.37 * PHI / 600.0) + 46.618));
+            wind = lerp(0.05f, 0.95f, noise1D(safeAge * (0.50 * PHI / 600.0) + 83.236));
+        } else {
+            temp = 0.55f;
+            hum = 0.45f;
+            wind = 0.40f;
+        }
+
+        // Time-of-day & biome nudges
+        temp -= 0.16f * timeSunrise + 0.18f * timeMidnight;
+        temp *= 1.0f + (bTemp - 0.6f) * 0.10f;
+        hum *= 1.0f + (bHum + 0.2f) * 0.10f;
+
+        // Rain pushes humidity up and cools air toward Nimbostratus; thunder keeps convective energy
+        hum = clamp01(hum + rain * 0.95f + thunder * 0.25f);
+        wind = clamp01(wind + 0.33f * rain + 0.30f * thunder);
+        temp = clamp01(temp - 0.22f * rain * (1.0f - 0.5f * thunder));
+
+        out.temperature = temp;
+        out.humidity = hum;
+        out.wind = wind;
+        out.dayFactor = dayFactor;
+
+        // 2. Layer 0 Cumulus / Stratocumulus / Stratus / Nimbostratus blend
+        float stBlend = dampen(linearStep(0.5f, 1.0f, 1.0f - temp)) * dampen(1.0f - wind);
+        float rainStratusTarget = rain * (1.0f - 0.52f * thunder);
+        stBlend = lerp(stBlend, 0.52f, clamp01(rainStratusTarget));
+
+        // 3. Layer 0 coverage (Photon formula + cohesive overcast for rain/thunder)
+        float tempW = 1.0f - 0.15f * linearStep(0.6f, 1.0f, temp);
+        float humW = 0.40f * hum + 0.50f * hum * hum;
+        float varScale = 0.10f + 0.10f * wind;
+        float covBase = tempW * humW + 0.30f * stBlend * stBlend + bias;
+        float covMin = clamp01(covBase - 0.10f * varScale);
+        float covMax = clamp01(covBase + 1.00f * varScale);
+
+        // Cohesive overcast deck under Rain / Thunder (eliminates blue sky holes during storms)
+        if (rain > 0.0f) {
+            covMin = lerp(covMin, 0.72f, smoothstep(0.10f, 0.95f, rain));
+            covMax = lerp(covMax, 0.98f, smoothstep(0.05f, 0.85f, rain));
+        }
+        if (thunder > 0.0f) {
+            covMin = lerp(covMin, 0.82f, smoothstep(0.10f, 0.85f, thunder));
+            covMax = lerp(covMax, 1.00f, smoothstep(0.05f, 0.70f, thunder));
+        }
+
+        // 4. Layer 1 Altocumulus / Altostratus
+        float l1StBlend = cubicSmooth(linearStep(0.5f, 0.66f, 1.0f - temp));
+        float acScale = (0.5f * linearStep(0.4f, 1.0f, hum) + 0.5f)
+                * linearStep(0.4f, 0.66f, wind)
+                * linearStep(1.0f, 0.8f, temp);
+        float l1AcMin = acScale * 0.5f;
+        float l1AcMax = acScale * 1.5f;
+        float l1As = linearStep(0.25f, 0.45f, wind * hum);
+        float l1CovMin = clamp01(lerp(l1AcMin, l1As, l1StBlend));
+        float l1CovMax = clamp01(lerp(l1AcMax, l1As, l1StBlend));
+        float stormL1 = clamp01(Math.max(rain * 0.90f, thunder * 0.95f));
+        if (stormL1 > 0.01f) {
+            l1CovMin = lerp(l1CovMin, 0.74f, smoothstep(0.15f, 0.85f, stormL1));
+            l1CovMax = lerp(l1CovMax, 0.96f, smoothstep(0.10f, 0.80f, stormL1));
+            l1StBlend = Math.max(l1StBlend, 0.70f * stormL1);
+        }
+
+        // 5. Distant Cumulus Congestus
+        float l0HighCov = linearStep(0.45f, 0.50f, covMin * 0.66f + covMax * 0.33f);
+        float congBase = clamp01(1.5f * dampen(dampen(
+                linearStep(0.5f, 1.0f, temp) * linearStep(0.3f, 0.9f, hum) * wind * wind))
+                * (1.0f - l0HighCov));
+        float congThunderBoost = smoothstep(0.25f, 0.90f, thunder) * 0.65f;
+        float congBlend = clamp01(Math.max(congBase, congThunderBoost));
+
+        // 6. High-altitude planar ice clouds (Cirrus, Cirrocumulus, Noctilucent)
+        float ciTempW = 0.6f - 0.4f * sqr(linearStep(0.5f, 0.9f, temp))
+                + 0.4f * (1.0f - linearStep(0.0f, 0.2f, temp));
+        float ciHumW = 1.0f - 0.5f * linearStep(0.5f, 0.75f, hum);
+        float cirrusAmt = clamp01(0.55f * ciTempW * ciHumW) * (1.0f - smoothstep(0.35f, 0.75f, rain));
+        float ccTempW = 1.0f - 0.3f * linearStep(0.5f, 1.0f, temp);
+        float ccHumW = 0.5f + 0.5f * linearStep(0.4f, 1.0f, hum);
+        float ccWindW = (float) Math.pow(wind, 1.5);
+        float cirrocumAmt = clamp01(0.75f * dampen(ccTempW * ccHumW * ccWindW)) * (1.0f - smoothstep(0.35f, 0.75f, rain));
+
+        float nlcRand = hash01((int) (worldDay * 1973L + 37L));
+        float nlcIntensity = dampen(linearStep(0.72f, 1.0f, nlcRand));
+        float nlcAmt = nlcIntensity * (1.0f - smoothstep(0.20f, 0.60f, rain));
+
+        // 7. Apply explicit test / benchmark overrides
+        if (Float.isFinite(testCloudType) && testCloudType >= 0.0f) {
+            float ct = clamp01(testCloudType);
+            if (ct <= 0.65f) {
+                stBlend = clamp01(1.0f - ct / 0.65f);
+            } else {
+                stBlend = 0.0f;
+                congBlend = clamp01(Math.max(congBlend, (ct - 0.65f) / 0.35f));
+            }
+        }
+
+        if (Float.isFinite(testCoverage) && testCoverage >= 0.0f) {
+            float tc = clamp01(testCoverage);
+            if (tc <= 0.005f) {
+                covMin = 0.0f;
+                covMax = 0.0f;
+                l1CovMin = 0.0f;
+                l1CovMax = 0.0f;
+                congBlend = 0.0f;
+                cirrusAmt = 0.0f;
+                cirrocumAmt = 0.0f;
+                nlcAmt = 0.0f;
+            } else {
+                covMin = clamp01(tc - 0.18f * (1.0f - tc));
+                covMax = clamp01(tc + 0.22f * (1.0f - tc));
+            }
+        }
+
+        // 8. Detail weights, edge sharpening, altitude scale
+        float windTorn = linearStep(0.66f, 0.90f, wind) * (1.0f - stBlend);
+        float detail0 = lerp(0.35f * (1.0f + 0.45f * windTorn), 0.11f, stBlend * stBlend);
+        float detail1 = lerp(0.40f * (1.0f + 0.45f * windTorn), 0.14f, stBlend);
+
+        float sharp0 = lerp(4.2f, 2.8f, stBlend * stBlend);
+        float sharp1 = lerp(14.5f, 9.0f, stBlend * stBlend);
+
+        float covMeanWeighted = 0.25f * covMin + 0.75f * covMax;
+        float dynThick = Math.max(
+                lerp(0.55f, 1.0f, smoothstep(0.40f, 0.60f, covMeanWeighted)),
+                smoothstep(0.15f, 0.75f, thunder)
+        );
+        float altitudeScale = 0.8f / (dynThick * CUMULUS_THICK_M);
+
+        // 9. Optical coefficients & inter-layer shadow (dramatic darkening for Rain & Thunder!)
+        float l1Shadow = linearStep(0.70f, 1.0f, (0.25f * l1CovMin + 0.75f * l1CovMax) * (1.0f + l1StBlend))
+                * dampen(dayFactor);
+        float l0Shadow = clamp01(Math.max(l1Shadow, rain * 0.45f + thunder * 0.40f));
+
+        float extCoeff = lerp(0.05f, 0.10f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
+        extCoeff *= (1.0f - 0.30f * rain);
+        extCoeff *= (1.0f - 0.45f * l0Shadow);
+        extCoeff *= (1.0f - 0.35f * stBlend);
+        extCoeff = Math.clamp(extCoeff, 0.025f, 0.11f);
+
+        // Single-scattering albedo drops from 1.0 (white cumulus) -> 0.64 (rain) -> ~0.54 (thunder)
+        float albedo = lerp(1.0f, 0.64f, rain) * lerp(1.0f, 0.84f, thunder);
+        float scatCoeff = extCoeff * albedo;
+
+        // 10. Crepuscular rays (strongest in humid partly-to-mostly cloudy skies)
+        float crep = dampen(clamp01(2.0f * hum))
+                * linearStep(0.38f, 0.68f, (1.0f + 0.2f * stBlend * stBlend) * (0.66f * covMin + 0.33f * covMax) + 0.09f * l1CovMax)
+                * (1.0f - smoothstep(0.70f, 0.98f, rain));
+
+        out.l0CovMin = covMin;
+        out.l0CovMax = covMax;
+        out.l0StratusBlend = stBlend;
+        out.l0AltitudeScale = altitudeScale;
+        out.l0Detail0 = detail0;
+        out.l0Detail1 = detail1;
+        out.l0EdgeSharp0 = sharp0;
+        out.l0EdgeSharp1 = sharp1;
+        out.l0Extinction = extCoeff;
+        out.l0Scattering = scatCoeff;
+        out.l0Shadow = l0Shadow;
+        out.crepuscularAmount = clamp01(crep);
+        out.l1CovMin = l1CovMin;
+        out.l1CovMax = l1CovMax;
+        out.l1StratusBlend = l1StBlend;
+        out.congestusBlend = congBlend;
+        out.cirrusAmount = cirrusAmt;
+        out.cirrocumulusAmount = cirrocumAmt;
+        out.noctilucentAmount = nlcAmt;
+    }
+
+    // ---- Legacy static weather physics helpers (unit-tested by WeatherPhysicsTest) ----
+
     public static void computeTargetWind(
             float animTimeSec,
             float rainLevel,
@@ -686,10 +813,6 @@ public class WeatherSimulationManager {
         out.set((float) Math.cos(angle) * speed, (float) Math.sin(angle) * speed);
     }
 
-    /**
-     * Computes upper-level vertical wind shear vector (m/s) from base wind and convective
-     * instability ({@code cape} in {@code [0, 1]}), veering slightly clockwise with height.
-     */
     public static void computeVerticalShear(float windX, float windZ, float cape, Vector2f out) {
         float wx = Float.isFinite(windX) ? windX : 0.0f;
         float wz = Float.isFinite(windZ) ? windZ : 0.0f;
@@ -700,10 +823,6 @@ public class WeatherSimulationManager {
         out.set(sx, sz);
     }
 
-    /**
-     * Exponentially decays lightning flash intensity with time constant {@code 0.28 s},
-     * clamping to {@code [0, 1]} and snapping values below {@code 0.005} to {@code 0}.
-     */
     public static float decayLightningIntensity(float intensity, float dtSec) {
         if (!Float.isFinite(intensity) || intensity <= 0.0f) {
             return 0.0f;
@@ -714,10 +833,6 @@ public class WeatherSimulationManager {
         return next < LIGHTNING_SNAP_EPS ? 0.0f : next;
     }
 
-    /**
-     * Converts a world-space displacement (meters) into a signed, shortest-path toroidal
-     * shift in texels over the {@value #WEATHER_DIM}-texel weather domain.
-     */
     public static float wrapToroidalShift(double deltaM, float texelSizeM) {
         if (!Double.isFinite(deltaM) || !Float.isFinite(texelSizeM) || texelSizeM <= 0.0f) {
             return 0.0f;
@@ -730,10 +845,6 @@ public class WeatherSimulationManager {
         return (float) wrapped;
     }
 
-    /**
-     * Estimates mean cloud coverage in {@code [0, 1]} from MC rain/thunder state, user bias,
-     * and optional non-negative {@code testCoverage} override.
-     */
     public static float estimateMeanCoverage(
             float rainLevel,
             float thunderLevel,
@@ -750,6 +861,26 @@ public class WeatherSimulationManager {
         return clamp01(base + bias);
     }
 
+    private static float noise1D(double x) {
+        long i = (long) Math.floor(x);
+        float f = (float) (x - i);
+        float u = f * f * (3.0f - 2.0f * f);
+        float a = hash01((int) (i * 374761393L));
+        float b = hash01((int) ((i + 1L) * 374761393L));
+        return lerp(a, b, u);
+    }
+
+    /**
+     * Wraps {@code value} into {@code [-period/2, +period/2)} continuously across {@code 0.0}.
+     * Returns {@code 0.0} for non-finite inputs or non-positive periods.
+     */
+    public static double wrapCentered(double value, double period) {
+        if (!Double.isFinite(value) || !Double.isFinite(period) || period <= 0.0) {
+            return 0.0;
+        }
+        return value - Math.floor(value / period + 0.5) * period;
+    }
+
     private static float hash01(int x) {
         int h = x * 0x27d4eb2d;
         h = (h ^ (h >>> 15)) * 0x165667b1;
@@ -764,46 +895,57 @@ public class WeatherSimulationManager {
         return Math.max(0.0f, Math.min(1.0f, v));
     }
 
-    // ---- Getters ----
-
-    private int currReadIdx() {
-        return 1 - this.writeIdx;
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * t;
     }
+
+    private static float linearStep(float e0, float e1, float x) {
+        return clamp01((x - e0) / (e1 - e0));
+    }
+
+    private static float smoothstep(float e0, float e1, float x) {
+        float t = linearStep(e0, e1, x);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static float cubicSmooth(float x) {
+        float c = clamp01(x);
+        return c * c * (3.0f - 2.0f * c);
+    }
+
+    private static float dampen(float x) {
+        float c = clamp01(x);
+        return c * (2.0f - c);
+    }
+
+    private static float sqr(float x) {
+        return x * x;
+    }
+
+    // ---- Getters ----
 
     public StorageBuffer getParamsBuffer(int frameIndex) {
         return this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
     }
 
-    public VulkanImage getCloudShapeNoise3D() {
-        return this.cloudShapeNoise3D;
+    public VulkanImage getWorleyBubbly3D() {
+        return this.worleyBubbly3D;
     }
 
-    public VulkanImage getCloudDetailNoise3D() {
-        return this.cloudDetailNoise3D;
+    public VulkanImage getWorleySwirley3D() {
+        return this.worleySwirley3D;
     }
 
-    public VulkanImage getCurlNoise2D() {
-        return this.curlNoise2D;
+    public VulkanImage getCloudNoise2D() {
+        return this.cloudNoise2D;
     }
 
-    public VulkanImage getCirrusNoise2D() {
-        return this.cirrusNoise2D;
+    public VulkanImage getCloudCoverageMap() {
+        return this.cloudCoverageMap;
     }
 
-    public VulkanImage getCurrWeatherMap() {
-        return this.weatherMap[currReadIdx()];
-    }
-
-    public VulkanImage getCurrWeatherDyn() {
-        return this.weatherDyn[currReadIdx()];
-    }
-
-    public VulkanImage getCurrMacroVol() {
-        return this.cloudMacroVol[currReadIdx()];
-    }
-
-    public VulkanImage getMacroSupermask() {
-        return this.cloudMacroSupermask;
+    public CloudsParams getCloudsParams() {
+        return this.cloudsParams;
     }
 
     public float getLocalWindX() {
@@ -838,39 +980,14 @@ public class WeatherSimulationManager {
         return this.lightningIntensity[i];
     }
 
-    public int getMacroOriginBlockX() {
-        return this.macroOriginBlockX;
-    }
-
-    public int getMacroOriginBlockZ() {
-        return this.macroOriginBlockZ;
-    }
-
-    public float getWeatherOriginX() {
-        return this.weatherOriginX;
-    }
-
-    public float getWeatherOriginZ() {
-        return this.weatherOriginZ;
-    }
-
     public boolean isReady() {
         return this.paramsBuffers != null
-                && this.cloudShapeNoise3D != null
-                && this.cloudDetailNoise3D != null
-                && this.curlNoise2D != null
-                && this.cirrusNoise2D != null
-                && this.weatherMap[0] != null
-                && this.weatherMap[1] != null
-                && this.weatherDyn[0] != null
-                && this.weatherDyn[1] != null
-                && this.cloudMacroVol[0] != null
-                && this.cloudMacroVol[1] != null
-                && this.cloudMacroSupermask != null
+                && this.worleyBubbly3D != null
+                && this.worleySwirley3D != null
+                && this.cloudNoise2D != null
+                && this.cloudCoverageMap != null
                 && this.noise3dInitPipeline != null
-                && this.noise2dInitPipeline != null
-                && this.weatherSimPipeline != null
-                && this.macroUpdatePipeline != null;
+                && this.noise2dInitPipeline != null;
     }
 
     public boolean isActiveThisFrame() {

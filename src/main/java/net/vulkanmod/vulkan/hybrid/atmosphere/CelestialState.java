@@ -31,7 +31,7 @@ public final class CelestialState {
     private static final double RAYLEIGH_EXT_R = 5.802e-3;
     private static final double RAYLEIGH_EXT_G = 13.558e-3;
     private static final double RAYLEIGH_EXT_B = 33.1e-3;
-    private static final double MIE_EXT_BASE = 3.996e-3 + 4.40e-3;
+    private static final double MIE_EXT_BASE = 3.996e-3 + 0.404e-3;
     private static final double OZONE_EXT_R = 0.650e-3;
     private static final double OZONE_EXT_G = 1.881e-3;
     private static final double OZONE_EXT_B = 0.085e-3;
@@ -74,7 +74,7 @@ public final class CelestialState {
     private float directMoonIntensity = 0.0f;
     private float shadowLightIntensity = 0.0f;
     private boolean isMoonActive = false;
-    private float sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8);
+    private float sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8 * 1.95);
     private float moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * 4.5);
     private float mieTurbidity = 1.0f;
     private float earthshineIntensity = 1.0f;
@@ -107,7 +107,7 @@ public final class CelestialState {
         this.directMoonIntensity = 0.0f;
         this.shadowLightIntensity = 0.0f;
         this.isMoonActive = false;
-        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8);
+        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8 * 1.95);
         this.moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * 4.5);
         this.mieTurbidity = 1.0f;
         this.earthshineIntensity = 1.0f;
@@ -286,7 +286,7 @@ public final class CelestialState {
         // Weather turbidity and attenuation
         float weatherTurb = clamp01(this.rainLevel * 0.6f + this.thunderLevel * 0.4f);
         float weatherAttenT = clamp01(this.rainLevel * 0.5f + this.thunderLevel * 0.5f);
-        this.mieTurbidity = Mth.lerp(weatherTurb, 1.0f, 3.2f);
+        this.mieTurbidity = Mth.lerp(weatherTurb, 0.60f, 2.8f);
         float weatherSunAtten = Mth.lerp(weatherAttenT, 1.0f, 0.45f);
 
         // Spectral colors & intensities via Hillaire analytic transmittance
@@ -296,7 +296,7 @@ public final class CelestialState {
 
         evalApproxTransmittance(Math.max(this.moonElevation, 0.005f), this.mieTurbidity, this.directMoonColor);
         this.directMoonColor.mul(0.92f, 0.94f, 0.98f);
-        this.directMoonIntensity = 0.36f * (0.18f + 0.82f * this.moonPhaseFactor)
+        this.directMoonIntensity = 0.42f * (0.18f + 0.82f * this.moonPhaseFactor)
                 * smoothstep(-0.015f, 0.14f, this.moonElevation) * weatherSunAtten;
 
         // Active shadow-casting light (clamped strictly for CSM stability)
@@ -325,7 +325,7 @@ public final class CelestialState {
 
         // Angular radii
         float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
-        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * safeScale);
+        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * safeScale * 1.95f);
         this.moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG)
                 * Math.max(2.6f, safeScale * 2.5f));
         this.earthshineIntensity = 1.0f;

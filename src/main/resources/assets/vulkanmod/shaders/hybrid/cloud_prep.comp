@@ -1,0 +1,186 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+#include "hybrid/clouds_common.glsl"
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
+    HYBRID_VOLUMETRIC_PARAMS_FIELDS
+} vol;
+
+layout (std430, set = 0, binding = 1) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
+
+layout (std430, set = 0, binding = 2) readonly buffer WeatherParams {
+    HYBRID_WEATHER_PARAMS_FIELDS
+} weather;
+
+layout (set = 0, binding = 3) uniform sampler2D cloudNoise2D;
+layout (set = 0, binding = 4, r16f) uniform writeonly image2D outCoverageMap;
+layout (set = 0, binding = 5, rgba8) uniform writeonly image2D outBeerShadowMap;
+
+shared mat4 sInvBsmVP;
+shared uint sBsmValid;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        float det = determinant(atmo.cloudShadowVP);
+        if (!isnan(det) && !isinf(det) && abs(det) > 1e-12) {
+            sInvBsmVP = inverse(atmo.cloudShadowVP);
+            sBsmValid = 1u;
+        } else {
+            sInvBsmVP = mat4(1.0);
+            sBsmValid = 0u;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int dimMode = atmo.atmoFlagsAndFrame.x;
+    int atmoFlags = atmo.atmoFlagsAndFrame.y;
+    int wFlags = weather.weatherFlagsAndFrame.x;
+    vec2 camCloudXZ = weather.camCloudPosAndScale.xz;
+
+    // Task A: Cumulus local coverage map (150 km warped domain, r16f)
+    ivec2 covSize = imageSize(outCoverageMap);
+    if (px.x < covSize.x && px.y < covSize.y) {
+        float cov = 0.0;
+        if (dimMode == 0 && (atmoFlags & 1) != 0 && (wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3) {
+            vec2 covUv = (vec2(px) + 0.5) / vec2(covSize);
+            vec2 p = covUv * 2.0 - 1.0;
+            float rp = length(p);
+            if (rp < 1.05) {
+                vec2 posXZ = unprojectCumulusCoverageMap(covUv);
+                cov = evalCumulusLocalCoverage(
+                    posXZ, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D
+                );
+                cov *= smoothstep(1.05, 0.96, rp);
+            }
+        }
+        imageStore(outCoverageMap, px, vec4(sanitizeFloatMax(cov, 1.0), 0.0, 0.0, 1.0));
+    }
+
+    // Task B: Warped Beer Shadow Map (rgba8: .r=Cu, .g=Ac, .b=Ci, .a=totalT)
+    ivec2 bsmSize = imageSize(outBeerShadowMap);
+    if (px.x >= bsmSize.x || px.y >= bsmSize.y) {
+        return;
+    }
+
+    if ((atmoFlags & 1) == 0 || dimMode != 0 || sBsmValid == 0u || atmo.cloudShadowBounds.w < 0.5) {
+        imageStore(outBeerShadowMap, px, vec4(1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(bsmSize);
+    vec2 q = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float rWarp = length(q);
+    if (rWarp >= 0.96) {
+        imageStore(outBeerShadowMap, px, vec4(1.0));
+        return;
+    }
+
+    vec2 ndcXY = q / max(1.0 - rWarp, 0.04);
+    vec4 pNearH = sInvBsmVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 pFarH  = sInvBsmVP * vec4(ndcXY, 1.0, 1.0);
+    if (abs(pNearH.w) < 1e-6 || abs(pFarH.w) < 1e-6) {
+        imageStore(outBeerShadowMap, px, vec4(1.0));
+        return;
+    }
+
+    vec3 pNear = pNearH.xyz / pNearH.w;
+    vec3 pFar  = pFarH.xyz / pFarH.w;
+    vec3 rdRaw = pFar - pNear;
+    float rdLen = length(rdRaw);
+    if (rdLen < 1e-6) {
+        imageStore(outBeerShadowMap, px, vec4(1.0));
+        return;
+    }
+
+    vec3 rd = rdRaw / rdLen;
+    if (rd.y < 0.0) {
+        rd = -rd;
+    }
+
+    vec3 pMid = 0.5 * (pNear + pFar);
+    float camY = weather.windBaseAndStorm.w;
+    float tSea = ((CLOUD_SEA_LEVEL_Y - camY) - pMid.y) / max(rd.y, 0.05);
+    vec3 pSea = pMid + rd * tSea;
+    vec3 roCloud = vec3(pSea.x * CLOUD_SCALE, CLOUD_PLANET_RADIUS_M, pSea.z * CLOUD_SCALE);
+
+    float invMu = 1.0 / max(abs(rd.y), 0.08);
+    float pulseHorizon = smoothstep(-0.01, 0.06, rd.y) * smoothstep(0.30, 0.12, rd.y);
+    float distFadeStrength = 1e-8 * pulseHorizon;
+
+    float shadowCu = 1.0;
+    float shadowAc = 1.0;
+    float shadowCi = 1.0;
+
+    // Cumulus 1-tap analytical column shadow (shaped coverage, NO 3D Worley)
+    if ((wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3) {
+        float cuBaseR = weather.layerRadiiM.x;
+        float cuThick = max(weather.layerRadiiM.y, 1.0);
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, cuBaseR + 0.35 * cuThick, t0, t1) && t1 > 0.0) {
+            vec3 pCu = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pCu.xz));
+            float rawCov = evalCumulusLocalCoverage(
+                pCu.xz, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D
+            );
+            float altFrac = clamp(0.35 * cuThick * weather.l0CoverageAndBlend.w, 0.28, 0.42);
+            float dCu = evalCumulusDensityFromCov(
+                rawCov, altFrac, weather.l0CoverageAndBlend, weather.l0DetailAndSharp
+            );
+            float extCu = 0.25 * max(weather.l0OpticsAndShadow.x, 0.0);
+            shadowCu = exp(-distFade * extCu * cuThick * invMu * dCu);
+        }
+    }
+
+    // Altocumulus 1-tap analytical column shadow
+    if ((wFlags & 8) != 0 && weather.l1Params.y > 1e-3) {
+        float acBaseR = weather.layerRadiiM.z;
+        float acThick = max(weather.layerRadiiM.w, 1.0);
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, acBaseR + 0.50 * acThick, t0, t1) && t1 > 0.0) {
+            vec3 pAc = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pAc.xz));
+            float dAc = evalAltocumulusDensitySimple(
+                pAc, camCloudXZ, weather.advectL0AndL1XZ.zw, weather.l1Params, acBaseR, acThick, cloudNoise2D
+            );
+            float extAc = mix(0.05, 0.10, clamp(weather.weatherAxesAndDay.w, 0.0, 1.0))
+                        * (1.0 - 0.33 * clamp(weather.simTimeAndDt.z, 0.0, 1.0));
+            shadowAc = exp(-distFade * extAc * acThick * invMu * dAc);
+        }
+    }
+
+    // Cirrus 1-tap analytical column shadow
+    if (weather.highCloudAmounts.x > 1e-3 || weather.highCloudAmounts.y > 1e-3) {
+        float ciR = weather.highRadiiM.z;
+        float ciThick = max(weather.highRadiiM.w, 100.0);
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, ciR, t0, t1) && t1 > 0.0) {
+            vec3 pCi = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pCi.xz));
+            float dCi = evalCirrusDensity(
+                pCi.xz, 0.5, camCloudXZ,
+                weather.advectL2AndCongestusXZ.xy, weather.windL2AndCongestusXZ.xy,
+                weather.highCloudAmounts.x, weather.highCloudAmounts.y,
+                weather.weatherAxesAndDay.w, cloudNoise2D
+            );
+            shadowCi = exp(-distFade * 0.030 * ciThick * invMu * dCi) * 0.5 + 0.5;
+        }
+    }
+
+    float totalT = mix(1.0, clamp(shadowCu * shadowAc * shadowCi, 0.0, 1.0), 0.96);
+    imageStore(outBeerShadowMap, px, vec4(
+        clamp(sanitizeFloat(shadowCu), 0.02, 1.0),
+        clamp(sanitizeFloat(shadowAc), 0.02, 1.0),
+        clamp(sanitizeFloat(shadowCi), 0.5, 1.0),
+        sanitizeFloatMax(totalT, 1.0)
+    ));
+}

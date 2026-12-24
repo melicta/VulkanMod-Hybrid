@@ -6,10 +6,10 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
 layout (push_constant) uniform NoisePC {
-    ivec4 pc; // x = mode (0 = shape128, 1 = detail64), y = dim
+    ivec4 pc; // x = mode (0 = bubbly, 1 = swirley), y = dim (64)
 };
 
-layout (binding = 0, rgba8) uniform writeonly image3D outCloudNoise;
+layout (set = 0, binding = 0, r8) uniform writeonly image3D outCloudNoise;
 
 ivec3 wrapCell3(ivec3 c, int period) {
     ivec3 p = ivec3(period);
@@ -31,76 +31,8 @@ vec3 hash33f(ivec3 cell, uint seed) {
     return vec3(hash33u(cell, seed) & uvec3(0x00FFFFFFu)) * (1.0 / 16777216.0);
 }
 
-float gradDot3(ivec3 cell, vec3 d, uint seed) {
-    // 12 classic Perlin cube-edge gradients selected via hash (unit-bounded, isotropic).
-    uint h = hash33u(cell, seed).x % 12u;
-    vec3 g;
-    switch (h) {
-        case 0u:  g = vec3( 1.0,  1.0,  0.0); break;
-        case 1u:  g = vec3(-1.0,  1.0,  0.0); break;
-        case 2u:  g = vec3( 1.0, -1.0,  0.0); break;
-        case 3u:  g = vec3(-1.0, -1.0,  0.0); break;
-        case 4u:  g = vec3( 1.0,  0.0,  1.0); break;
-        case 5u:  g = vec3(-1.0,  0.0,  1.0); break;
-        case 6u:  g = vec3( 1.0,  0.0, -1.0); break;
-        case 7u:  g = vec3(-1.0,  0.0, -1.0); break;
-        case 8u:  g = vec3( 0.0,  1.0,  1.0); break;
-        case 9u:  g = vec3( 0.0, -1.0,  1.0); break;
-        case 10u: g = vec3( 0.0,  1.0, -1.0); break;
-        default:  g = vec3( 0.0, -1.0, -1.0); break;
-    }
-    return dot(g, d);
-}
-
-float perlin3DPeriodic(vec3 uvw, int period, uint seed) {
-    vec3 p = uvw * float(period);
-    ivec3 i = ivec3(floor(p));
-    vec3 f = fract(p);
-    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-
-    ivec3 c000 = wrapCell3(i + ivec3(0, 0, 0), period);
-    ivec3 c100 = wrapCell3(i + ivec3(1, 0, 0), period);
-    ivec3 c010 = wrapCell3(i + ivec3(0, 1, 0), period);
-    ivec3 c110 = wrapCell3(i + ivec3(1, 1, 0), period);
-    ivec3 c001 = wrapCell3(i + ivec3(0, 0, 1), period);
-    ivec3 c101 = wrapCell3(i + ivec3(1, 0, 1), period);
-    ivec3 c011 = wrapCell3(i + ivec3(0, 1, 1), period);
-    ivec3 c111 = wrapCell3(i + ivec3(1, 1, 1), period);
-
-    float n000 = gradDot3(c000, f - vec3(0.0, 0.0, 0.0), seed);
-    float n100 = gradDot3(c100, f - vec3(1.0, 0.0, 0.0), seed);
-    float n010 = gradDot3(c010, f - vec3(0.0, 1.0, 0.0), seed);
-    float n110 = gradDot3(c110, f - vec3(1.0, 1.0, 0.0), seed);
-    float n001 = gradDot3(c001, f - vec3(0.0, 0.0, 1.0), seed);
-    float n101 = gradDot3(c101, f - vec3(1.0, 0.0, 1.0), seed);
-    float n011 = gradDot3(c011, f - vec3(0.0, 1.0, 1.0), seed);
-    float n111 = gradDot3(c111, f - vec3(1.0, 1.0, 1.0), seed);
-
-    float nx00 = mix(n000, n100, u.x);
-    float nx10 = mix(n010, n110, u.x);
-    float nx01 = mix(n001, n101, u.x);
-    float nx11 = mix(n011, n111, u.x);
-    float nxy0 = mix(nx00, nx10, u.y);
-    float nxy1 = mix(nx01, nx11, u.y);
-    return clamp(mix(nxy0, nxy1, u.z) * 0.72 + 0.5, 0.0, 1.0);
-}
-
-float perlinFbm3D(vec3 uvw, float baseFreq, int octaves) {
-    float sum = 0.0;
-    float norm = 0.0;
-    float amp = 1.0;
-    int period = max(int(round(baseFreq)), 1);
-    for (int o = 0; o < octaves; ++o) {
-        sum += amp * perlin3DPeriodic(uvw, period, 101u + uint(o) * 37u);
-        norm += amp;
-        period *= 2;
-        amp *= 0.5;
-    }
-    return (norm > 1e-6) ? clamp(sum / norm, 0.0, 1.0) : 0.5;
-}
-
-// Inverted periodic 3D Worley noise (1 - F1), tiled seamlessly across [0, 1)^3.
-float worley3DPeriodic(vec3 uvw, int period, uint seed) {
+// Non-inverted periodic 3D Worley F1: 0 at puff centers, ~1 at crevices.
+float worleyF1_3DPeriodic(vec3 uvw, int period, uint seed) {
     vec3 p = uvw * float(period);
     ivec3 cell = ivec3(floor(p));
     vec3 f = fract(p);
@@ -117,7 +49,39 @@ float worley3DPeriodic(vec3 uvw, int period, uint seed) {
             }
         }
     }
-    return 1.0 - clamp(sqrt(minDist2), 0.0, 1.0);
+    return clamp(sqrt(minDist2), 0.0, 1.0);
+}
+
+// Periodic 3D value-gradient curl warp: strictly divergence-free and periodic via wrapCell3.
+vec3 valueGradCurl3DPeriodic(vec3 uvw, int period, uint seed) {
+    vec3 p = uvw * float(period);
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    vec3 p000 = hash33f(wrapCell3(i + ivec3(0, 0, 0), period), seed) * 2.0 - 1.0;
+    vec3 p100 = hash33f(wrapCell3(i + ivec3(1, 0, 0), period), seed) * 2.0 - 1.0;
+    vec3 p010 = hash33f(wrapCell3(i + ivec3(0, 1, 0), period), seed) * 2.0 - 1.0;
+    vec3 p110 = hash33f(wrapCell3(i + ivec3(1, 1, 0), period), seed) * 2.0 - 1.0;
+    vec3 p001 = hash33f(wrapCell3(i + ivec3(0, 0, 1), period), seed) * 2.0 - 1.0;
+    vec3 p101 = hash33f(wrapCell3(i + ivec3(1, 0, 1), period), seed) * 2.0 - 1.0;
+    vec3 p011 = hash33f(wrapCell3(i + ivec3(0, 1, 1), period), seed) * 2.0 - 1.0;
+    vec3 p111 = hash33f(wrapCell3(i + ivec3(1, 1, 1), period), seed) * 2.0 - 1.0;
+
+    vec3 k1 = p100 - p000;
+    vec3 k2 = p010 - p000;
+    vec3 k3 = p001 - p000;
+    vec3 k4 = p000 - p100 - p010 + p110;
+    vec3 k5 = p000 - p010 - p001 + p011;
+    vec3 k6 = p000 - p100 - p001 + p101;
+    vec3 k7 = -p000 + p100 + p010 - p110 + p001 - p101 - p011 + p111;
+
+    vec3 ddx = du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z);
+    vec3 ddy = du.y * (k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x);
+    vec3 ddz = du.z * (k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+
+    return vec3(ddy.z - ddz.y, ddz.x - ddx.z, ddx.y - ddy.x);
 }
 
 float remapNoise(float v, float lo0, float hi0, float lo1, float hi1) {
@@ -137,25 +101,28 @@ void main() {
     }
 
     vec3 uvw = (vec3(coord) + 0.5) / float(dim);
-    vec4 outVal;
+    float val;
 
     if (pc.x == 0) {
-        // Mode 0: 128^3 shape noise (Nubis Perlin-Worley + 3-octave inverted Worley)
-        float w4 = worley3DPeriodic(uvw, 4, 211u);
-        float w8 = worley3DPeriodic(uvw, 8, 307u);
-        float w16 = worley3DPeriodic(uvw, 16, 401u);
-        float worleyFbmLow = w4 * 0.625 + w8 * 0.25 + w16 * 0.125;
-        float pFbm = perlinFbm3D(uvw, 4.0, 3);
-        float pw = remapNoise(0.45 * pFbm + 0.55 * worleyFbmLow, 0.14, 0.80, 0.0, 1.0);
-        outVal = vec4(pw, w4, w8, w16);
+        // Mode 0: worleyBubbly3D (coprime non-harmonic F1, 0 at puff centers, ~1 at crevices)
+        float f1_5  = worleyF1_3DPeriodic(uvw, 5, 211u);
+        float f1_9  = worleyF1_3DPeriodic(uvw, 9, 307u);
+        float f1_17 = worleyF1_3DPeriodic(uvw, 17, 401u);
+        float raw = f1_5 * 0.42 + f1_9 * 0.36 + f1_17 * 0.22;
+        val = remapNoise(raw, 0.04, 0.96, 0.0, 1.0);
     } else {
-        // Mode 1: 64^3 detail noise (high-freq inverted Worley + period-24 micro-turbulence)
-        float d4 = worley3DPeriodic(uvw, 4, 521u);
-        float d8 = worley3DPeriodic(uvw, 8, 617u);
-        float d16 = worley3DPeriodic(uvw, 16, 709u);
-        float d24 = worley3DPeriodic(uvw, 24, 829u);
-        outVal = vec4(d4, d8, d16, d24);
+        // Mode 1: worleySwirley3D (periodic 3D value-gradient curl warp + coprime non-harmonic F1)
+        vec3 curl0 = valueGradCurl3DPeriodic(uvw, 3, 911u);
+        vec3 curl1 = valueGradCurl3DPeriodic(uvw, 6, 977u);
+        vec3 swirlWarp = 0.045 * (curl0 * 0.65 + curl1 * 0.35);
+        vec3 swirlUvw = fract(uvw + swirlWarp);
+        float f1_5  = worleyF1_3DPeriodic(swirlUvw, 5, 557u);
+        float f1_9  = worleyF1_3DPeriodic(swirlUvw, 9, 653u);
+        float f1_17 = worleyF1_3DPeriodic(swirlUvw, 17, 751u);
+        float raw = f1_5 * 0.40 + f1_9 * 0.36 + f1_17 * 0.24;
+        val = remapNoise(raw, 0.04, 0.96, 0.0, 1.0);
     }
 
-    imageStore(outCloudNoise, coord, clamp(outVal, vec4(0.0), vec4(1.0)));
+    val = sanitizeFloatMax(val, 1.0);
+    imageStore(outCloudNoise, coord, vec4(val, 0.0, 0.0, 1.0));
 }

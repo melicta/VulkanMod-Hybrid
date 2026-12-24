@@ -279,7 +279,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     return selRad * ((wSum / selW) * energyScale * vis);
 }
 
-vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
+vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight, float localCloudT) {
     int dimMode = getDimMode();
     if (dimMode == 1) {
         return vec3(0.055, 0.018, 0.012);
@@ -288,6 +288,9 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
         return vec3(0.030, 0.024, 0.050);
     }
     vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
+    float rainG = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+    float skyCloudOcc = max(localCloudT, rainG * 0.75);
+    sky *= mix(vec3(0.65, 0.71, 0.80), vec3(1.0), skyCloudOcc);
     vec3 caveFloor = vec3(0.006, 0.008, 0.012);
 
     if (skyLight >= 0.85) {
@@ -322,7 +325,7 @@ vec3 computeSkyGi(vec3 rayDir, vec3 p, bool exitedBox, float skyLight) {
 }
 
 vec3 traceDiffuseRay(
-        vec3 camRelPos, vec3 N, uint matId, float skyLight,
+        vec3 camRelPos, vec3 N, uint matId, float skyLight, float localCloudT,
         ivec2 fullPx, ivec2 renderSize,
         float u1, float u2, float subPick, inout uint rng
 ) {
@@ -407,7 +410,7 @@ vec3 traceDiffuseRay(
         }
         if (!didHitRt) {
             vec3 endWin = rtOriginCamRel + rayDir * 64.0 + params.voxelCamOffset.xyz;
-            return computeSkyGi(rayDir, endWin, true, skyLight) * rayTint;
+            return computeSkyGi(rayDir, endWin, true, skyLight, localCloudT) * rayTint;
         }
 
         vec3 hitCamRel = rtOriginCamRel + rayDir * hit.hitT;
@@ -608,7 +611,7 @@ vec3 traceDiffuseRay(
     }
 
     if (!didHit) {
-        return computeSkyGi(rayDir, p, exitedBox, skyLight) * rayTint;
+        return computeSkyGi(rayDir, p, exitedBox, skyLight, localCloudT) * rayTint;
     }
 
     vec4 ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
@@ -673,9 +676,14 @@ void main() {
     float u1 = fract(seed1 + fract(phaseF * 0.7548776662));
     float u2 = fract(seed2 + fract(phaseF * 0.5698402910));
 
+    float localCloudT = 1.0;
+    if (getDimMode() == 0 && atmo.cloudShadowBounds.w > 0.5) {
+        localCloudT = sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
+    }
+
     // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (64-frame R2 + blue-noise,
     // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
-    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, fullPx, renderSize, u1, u2, nextRand(rng), rng);
+    vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, localCloudT, fullPx, renderSize, u1, u2, nextRand(rng), rng);
     float nightVision = getNightVisionScale();
     if (nightVision > 0.001) {
         avgRad += vec3(0.06, 0.065, 0.075) * nightVision;
