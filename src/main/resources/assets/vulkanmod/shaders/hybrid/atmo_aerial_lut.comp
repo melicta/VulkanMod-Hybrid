@@ -48,15 +48,15 @@ void main() {
     float mLen = length(params.visualMoonDirAndPhase.xyz);
     vec3 moonDir = (mLen > 1e-5) ? (params.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
     vec3 moonRad = max(params.moonRadianceAndEarth.rgb, vec3(0.0))
-                 * max(params.moonSunLightDirAndInt.w, 0.0) * nightWeight;
+                 * vec3(0.86, 0.84, 1.16)
+                 * (0.18 + 0.82 * max(params.moonSunLightDirAndInt.w, 0.0)) * nightWeight;
     bool evalMoon = (nightWeight > 1e-4) && (moonDir.y > -0.30) && (dot(moonRad, vec3(1.0)) > 1e-5);
 
     float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
     float rain = clamp(params.weatherGlobal.x, 0.0, 1.0);
     float thunder = clamp(params.weatherGlobal.y, 0.0, 1.0);
     float storm = clamp(params.weatherGlobal.w, 0.0, 1.0);
-    float weatherHaze = 1.0 + rain * 1.35 + thunder * 0.45;
-    float stormScale = mix(1.0, 0.62, storm);
+    float weatherHaze = 1.0 + rain * 0.75 + thunder * 0.30;
 
     float camR = clamp(
         ATMO_BOTTOM_RADIUS_KM + max(params.groundAlbedoAndPlanetH.w, 0.002),
@@ -67,11 +67,11 @@ void main() {
 
     float cosSun = dot(rd, sunDir);
     float pRSun = atmoRayleighPhase(cosSun);
-    float pMSun = atmoMiePhase(cosSun, ATMO_MIE_G);
+    vec3 pMSun = atmoMiePhaseRgb(cosSun, vec3(0.84, 0.855, 0.87)) * (0.52 * (1.0 - 0.88 * rain));
 
     float cosMoon = dot(rd, moonDir);
     float pRMoon = atmoRayleighPhase(cosMoon);
-    float pMMoon = atmoMiePhase(cosMoon, ATMO_MIE_G);
+    vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88)) * 0.85;
 
     vec3 trans = vec3(1.0);
     vec3 accumScatter = vec3(0.0);
@@ -109,7 +109,7 @@ void main() {
                 ? vec3(0.0)
                 : atmoSampleTransmittance(transmittanceLUT, pR, muS);
             vec3 psiMs = atmoSampleMultiScat(multiScatLUT, pR, muS);
-            vec3 phaseScat = m.rayleighScat * pRSun + vec3(mieScat * pMSun);
+            vec3 phaseScat = m.rayleighScat * pRSun + mieScat * pMSun;
             inscat += (sunTrans * phaseScat + psiMs * scatterIso) * sunRad;
         }
 
@@ -120,18 +120,21 @@ void main() {
                 ? vec3(0.0)
                 : atmoSampleTransmittance(transmittanceLUT, pR, muM);
             vec3 psiMsM = atmoSampleMultiScat(multiScatLUT, pR, muM);
-            vec3 phaseScatM = m.rayleighScat * pRMoon + vec3(mieScat * pMMoon);
+            vec3 phaseScatM = m.rayleighScat * pRMoon + mieScat * pMMoon;
             inscat += (moonTrans * phaseScatM + psiMsM * scatterIso) * moonRad;
         }
 
-        accumScatter += trans * (inscat * stormScale) * integ;
+        accumScatter += trans * inscat * integ;
         trans *= stepTrans;
+
+        vec3 finalScatter = applyAtmoArtisticTint(accumScatter, sunElev, rain);
+        finalScatter = applyAtmoWeatherPalette(finalScatter, rain, thunder, storm, sunElev);
 
         float meanTrans = clamp(dot(trans, vec3(1.0 / 3.0)), 0.0, 1.0);
         imageStore(
             outAerialPerspective,
             ivec3(gid, z),
-            vec4(sanitizeRgb(accumScatter, 16.0), sanitizeFloatMax(meanTrans, 1.0))
+            vec4(sanitizeRgb(finalScatter, 16.0), sanitizeFloatMax(meanTrans, 1.0))
         );
     }
 }

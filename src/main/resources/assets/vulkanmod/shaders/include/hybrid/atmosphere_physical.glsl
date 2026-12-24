@@ -21,8 +21,9 @@ const vec3 ATMO_RAYLEIGH_SCAT = vec3(5.802e-3, 13.558e-3, 33.1e-3);
 const float ATMO_RAYLEIGH_H_KM = 8.0;
 
 // Mie scattering & absorption at sea level (km^-1), scale height 1.2 km
+// True Hillaire EGSR 2020: sigma_ext = 4.40e-3 = 3.996e-3 + 0.404e-3 (omega0 = 0.908)
 const float ATMO_MIE_SCAT_BASE = 3.996e-3;
-const float ATMO_MIE_ABS_BASE = 4.40e-3;
+const float ATMO_MIE_ABS_BASE = 0.404e-3;
 const float ATMO_MIE_H_KM = 1.2;
 const float ATMO_MIE_G = 0.80;
 
@@ -31,10 +32,9 @@ const vec3 ATMO_OZONE_ABS = vec3(0.650e-3, 1.881e-3, 0.085e-3);
 const float ATMO_OZONE_CENTER_KM = 25.0;
 const float ATMO_OZONE_HALF_WIDTH_KM = 15.0;
 
-// Calibrates solar disc center peak to ~28..40 linear HDR at noon when
-// sunRadianceAndTurb.rgb is in the typical Hillaire sky scale (~14..20),
-// matching AgX 16.5 EV and Bloom knee 0.90..1.30.
-const float ATMO_SUN_DISC_PEAK_SCALE = 2.2;
+// Calibrates solar disc center peak to ~5.5x sunRadiance so disc sits cleanly in
+// AgX HDR range alongside the diffraction solar corona and Bloom knee.
+const float ATMO_SUN_DISC_PEAK_SCALE = 5.5;
 
 struct AtmoMedium {
     vec3 rayleighScat;
@@ -46,7 +46,8 @@ AtmoMedium sampleAtmoMedium(float altitudeKm, float turbidity) {
     float h = max(altitudeKm, 0.0);
     float dR = exp(-h / ATMO_RAYLEIGH_H_KM);
     float dM = exp(-h / ATMO_MIE_H_KM);
-    float dO = max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM);
+    float dO = 0.0082 * (12.5 * exp(-h / 8.0) + 30.0 * exp(-((h - 18.0)*(h - 18.0)) / 80.0)
+                       + 75.0 * exp(-((h - 23.5)*(h - 23.5)) / 50.0) + 50.0 * exp(-((h - 30.0)*(h - 30.0)) / 150.0));
 
     float turb = clamp(turbidity, 0.5, 6.0);
     AtmoMedium m;
@@ -86,6 +87,46 @@ float atmoMiePhase(float cosTheta, float g) {
     float num = 3.0 * (1.0 - g2) * (1.0 + cosTheta * cosTheta);
     float den = 8.0 * ATMO_PI * (2.0 + g2) * denom * sqrt(denom);
     return num / max(den, 1e-6);
+}
+
+// Per-channel Cornette-Shanks phase for subtle chromatic Mie aureole.
+vec3 atmoMiePhaseRgb(float cosTheta, vec3 gRgb) {
+    return vec3(
+        atmoMiePhase(cosTheta, gRgb.r),
+        atmoMiePhase(cosTheta, gRgb.g),
+        atmoMiePhase(cosTheta, gRgb.b)
+    );
+}
+
+// Soft cool-steel overcast palette shared across sky-view and aerial perspective LUTs.
+// Monotonic darkening: Clear 1.0 -> Rain ~0.28 -> Rain+Thunder ~0.174 (no storm double-crush).
+vec3 applyAtmoWeatherPalette(vec3 col, float rain, float thunder, float storm, float sunElev) {
+    float r = clamp(rain, 0.0, 1.0);
+    float t = clamp(thunder, 0.0, 1.0);
+    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float desat = clamp(r * 0.72 + t * 0.22, 0.0, 0.88);
+    vec3 overcastTint = mix(vec3(0.84, 0.90, 0.98), vec3(0.70, 0.78, 0.90), t);
+    vec3 weatherTint = mix(vec3(1.0), overcastTint, clamp(r + t * 0.5, 0.0, 1.0));
+    vec3 res = mix(col, vec3(lum) * weatherTint, desat);
+    float darkScale = mix(1.0, 0.28, r) * mix(1.0, 0.62, t);
+    res *= darkScale;
+    return max(res, vec3(0.0));
+}
+
+// Natural golden-hour warmth and blue-hour twilight lift shared across sky/aerial LUTs.
+vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain) {
+    float goldenW = clamp(1.0 - abs(sunElev - 0.14) / 0.30, 0.0, 1.0);
+    goldenW *= goldenW;
+    sky = mix(sky, sky * vec3(1.08, 0.97, 0.88), 0.65 * goldenW * (1.0 - rain * 0.7));
+
+    float bhDelta = sunElev + 0.065;
+    float blueHour = exp(-160.0 * bhDelta * bhDelta);
+    sky *= 1.0 + 0.55 * blueHour;
+
+    float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    float satBoost = 1.0 + (0.14 + 0.16 * blueHour) * (1.0 - rain * 0.85);
+    sky = mix(vec3(luma), sky, satBoost);
+    return max(sky, vec3(0.0));
 }
 
 vec2 atmoUnitToSubUv(vec2 unitUv, vec2 res) {
@@ -229,7 +270,7 @@ vec3 atmoOctDecodeHemi(vec2 uv) {
     return normalize(vec3(dXZ.x, dy, dXZ.y));
 }
 
-// Analytical anti-aliased solar disc with Neckel & Labs spectral quadratic limb darkening.
+// Analytical anti-aliased solar disc with physical power-law limb darkening and tight diffraction corona.
 vec3 evalPhysicalSunDisc(
     vec3 rayDir,
     vec3 sunDir,
@@ -249,27 +290,35 @@ vec3 evalPhysicalSunDisc(
         return vec3(0.0);
     }
 
-    float chord = length(d - s);
-    float edgeChord = max(2.0 * sin(0.5 * max(sunAngularRad, 1e-4)), 1e-5);
-    float rNorm = chord / edgeChord;
-    if (rNorm >= 1.08) {
+    float horizonClip = smoothstep(-0.006, 0.004, d.y);
+    if (horizonClip <= 1e-5) {
         return vec3(0.0);
     }
 
-    // Soft ~18% transition band across angular radius (fwidth-free for compute shaders).
-    float edge = smoothstep(1.08, 0.90, rNorm);
-    float mu = sqrt(max(1.0 - min(rNorm * rNorm, 1.0), 0.0));
-    float oneMinusMu = 1.0 - mu;
-    const vec3 u1 = vec3(0.39, 0.47, 0.56);
-    const vec3 u2 = vec3(0.22, 0.23, 0.20);
-    vec3 limb = max(vec3(1.0) - u1 * oneMinusMu - u2 * (oneMinusMu * oneMinusMu), vec3(0.0));
+    float chord = length(d - s);
+    float edgeChord = max(2.0 * sin(0.5 * max(sunAngularRad, 1e-4)), 1e-5);
+    float rNorm = chord / edgeChord;
+    if (rNorm >= 2.8) {
+        return vec3(0.0);
+    }
+
+    float edge = smoothstep(1.02, 0.97, rNorm);
+    vec3 discCol = vec3(0.0);
+    if (rNorm <= 1.02) {
+        float mu = sqrt(max(1.0 - min(rNorm * rNorm, 1.0), 0.0));
+        vec3 limb = pow(vec3(max(mu, 1e-4)), vec3(0.429, 0.522, 0.614));
+        discCol = limb * (edge * ATMO_SUN_DISC_PEAK_SCALE);
+    }
+
+    // Tight warm diffraction solar corona around disc rim (rNorm in [1.0, 2.6]).
+    float corona = exp(-max(rNorm - 1.0, 0.0) * 4.2) * 0.30 * smoothstep(2.6, 2.0, rNorm) * (1.0 - edge);
 
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
-    return sanitizeRgb(sunRadiance * limb * trans * (edge * ATMO_SUN_DISC_PEAK_SCALE), 64.0);
+    return sanitizeRgb(sunRadiance * (discCol + vec3(1.0, 0.94, 0.84) * corona) * trans * horizonClip, 64.0);
 }
 
 // Analytical lunar sphere with procedural albedo/normal/cavity map,
-// Lommel-Seeliger BRDF + Hapke opposition surge, and Earthshine bounce.
+// Lommel-Seeliger BRDF + Hapke opposition surge, lit-side rim glow, and Earthshine bounce.
 vec3 evalPhysicalMoonDisc(
     vec3 rayDir,
     vec3 moonDir,
@@ -282,8 +331,10 @@ vec3 evalPhysicalMoonDisc(
     float earthshineIntensity,
     sampler2D lunarMap2D,
     sampler2D transLUT,
-    float camR
+    float camR,
+    out float outMoonMask
 ) {
+    outMoonMask = 0.0;
     float rLen = length(rayDir);
     float mLen = length(moonDir);
     if (rLen < 1e-6 || mLen < 1e-6) {
@@ -292,6 +343,11 @@ vec3 evalPhysicalMoonDisc(
     vec3 d = rayDir / rLen;
     vec3 mDir = moonDir / mLen;
     if (dot(d, mDir) <= 0.0) {
+        return vec3(0.0);
+    }
+
+    float horizonClip = smoothstep(-0.006, 0.004, d.y);
+    if (horizonClip <= 1e-5) {
         return vec3(0.0);
     }
 
@@ -307,7 +363,8 @@ vec3 evalPhysicalMoonDisc(
         return vec3(0.0);
     }
 
-    float rim = smoothstep(1.0, 0.96, r2);
+    float rim = smoothstep(1.0, 0.94, r2);
+    outMoonMask = rim * horizonClip;
     float pz = sqrt(max(1.0 - r2, 0.0));
 
     vec2 luv = clamp(vec2(px, py) * 0.5 + 0.5, vec2(0.0), vec2(1.0));
@@ -331,17 +388,40 @@ vec3 evalPhysicalMoonDisc(
     float halfPhase = min(max(moonPhaseAngleRad, 0.0) * 0.5, 1.50);
     float opposition = 1.0 + 0.85 / (1.0 + tan(halfPhase) / 0.06);
     float ls = (muI / (muI + muV + 1e-4)) * opposition * terminatorMask;
+    float edgeGlow = mix(1.0, 1.0 + 1.8 * (r2 * r2 * r2), terminatorMask);
 
-    // Earthshine on shadowed hemisphere
+    // Earthshine on shadowed hemisphere so the dark side of a crescent stays faintly visible
     float earthPhase = ATMO_PI - clamp(moonPhaseAngleRad, 0.0, ATMO_PI);
     float earthLam = (sin(earthPhase) + (ATMO_PI - earthPhase) * cos(earthPhase)) * ATMO_INV_PI;
     vec3 earthshine = albedo * vec3(0.58, 0.74, 1.0)
                     * (max(earthLam, 0.0) * 0.028 * max(earthshineIntensity, 0.0)
                     * (muV / (muV + 0.45)));
 
-    vec3 lit = (vec3(albedo * ls) + earthshine) * cavity * moonRadiance;
+    vec3 lit = (vec3(albedo * ls * edgeGlow) + earthshine) * cavity * (moonRadiance * 4.5);
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
-    return sanitizeRgb(lit * trans * rim, 16.0);
+    return sanitizeRgb(lit * trans * outMoonMask, 24.0);
+}
+
+vec3 evalPhysicalMoonDisc(
+    vec3 rayDir,
+    vec3 moonDir,
+    vec3 moonRight,
+    vec3 moonUp,
+    vec3 moonSunLightDir,
+    float moonAngularRad,
+    float moonPhaseAngleRad,
+    vec3 moonRadiance,
+    float earthshineIntensity,
+    sampler2D lunarMap2D,
+    sampler2D transLUT,
+    float camR
+) {
+    float moonMask;
+    return evalPhysicalMoonDisc(
+        rayDir, moonDir, moonRight, moonUp, moonSunLightDir,
+        moonAngularRad, moonPhaseAngleRad, moonRadiance, earthshineIntensity,
+        lunarMap2D, transLUT, camR, moonMask
+    );
 }
 
 vec3 evalLightningSkyDomeSlot(vec3 dir, vec4 slot) {
@@ -369,6 +449,29 @@ vec3 evalLightningSkyDome(vec3 dir, vec4 l0, vec4 l1, vec4 l2, vec4 l3) {
     return sanitizeRgb(glow, 24.0);
 }
 
+vec3 evalLightningSurfaceBounceSlot(vec3 n, vec4 slot) {
+    if (slot.w <= 0.001) {
+        return vec3(0.0);
+    }
+    vec3 toL = slot.xyz;
+    float d = max(length(toL), 1.0);
+    vec3 lDir = toL / d;
+    float wrap = clamp(dot(n, lDir) * 0.45 + 0.55, 0.0, 1.0);
+    float upBias = 0.55 + 0.45 * clamp(n.y, 0.0, 1.0);
+    float atten = slot.w / (1.0 + d * 0.0016);
+    return vec3(0.68, 0.84, 1.0) * (atten * wrap * upBias * 0.38);
+}
+
+// Smooth upward-biased ambient lightning bounce (no sharp dot(N, L)^6 rims on vertical normals).
+vec3 evalLightningSurfaceBounce(vec3 N, vec4 l0, vec4 l1, vec4 l2, vec4 l3) {
+    vec3 n = (length(N) > 1e-5) ? normalize(N) : vec3(0.0, 1.0, 0.0);
+    vec3 bounce = evalLightningSurfaceBounceSlot(n, l0)
+                + evalLightningSurfaceBounceSlot(n, l1)
+                + evalLightningSurfaceBounceSlot(n, l2)
+                + evalLightningSurfaceBounceSlot(n, l3);
+    return sanitizeRgb(bounce, 16.0);
+}
+
 void accumLightningSurfaceSlot(
     vec3 camRelPos, vec3 N, vec3 V, float specPow, float wetSpecMask, vec4 slot,
     inout vec3 diff, inout vec3 spec
@@ -380,7 +483,7 @@ void accumLightningSurfaceSlot(
     float d = max(length(toL), 1.0);
     vec3 L = toL / d;
     float atten = slot.w / (1.0 + d * 0.0020);
-    float ndotl = clamp(dot(N, L) * 0.70 + 0.30, 0.0, 1.0);
+    float ndotl = clamp(dot(N, L) * 0.45 + 0.55, 0.0, 1.0);
     diff += vec3(0.66, 0.82, 1.0) * (atten * ndotl * 1.85);
     if (wetSpecMask > 0.01) {
         vec3 hRaw = L + V;
@@ -407,6 +510,45 @@ vec3 evalLightningSurfaceDirect(
     accumLightningSurfaceSlot(camRelPos, N, V, specPow, wetSpecMask, l3, diff, spec);
     outSpec = sanitizeRgb(spec, 16.0);
     return sanitizeRgb(diff, 16.0);
+}
+
+// Canonical Overworld L3 Minkowski chunk-border fog transmittance shared by
+// volumetric_composite.comp and terrain_translucent.fsh (Photon v1.4 C-infinity curve,
+// mountain preservation tapered gently at chunk-clip wall, 100% cave-guarded via skyBorderGate).
+float evalOverworldBorderFogTrans(
+    vec3 camRelPos,
+    vec3 rayDir,
+    float fogEnd,
+    float rainLevel,
+    float skyBorderGate
+) {
+    if (skyBorderGate <= 0.001) {
+        return 1.0;
+    }
+    float absX = abs(camRelPos.x);
+    float absZ = abs(camRelPos.z);
+    float l3xz = pow(max(absX * absX * absX + absZ * absZ * absZ, 1e-12), 1.0 / 3.0);
+    float dNorm = clamp(l3xz / max(fogEnd, 32.0), 0.0, 1.35);
+    float d2 = dNorm * dNorm;
+    float d4 = d2 * d2;
+    float d8 = d4 * d4;
+    float tailTrans = exp2(-8.0 * d8);
+    // Photon mountain preservation (0.75 * dampen(linear_step(0, 0.2, y))),
+    // gently tapered only at the extreme chunk-clip wall (dNorm > 0.94) so cut cliffs don't pop.
+    float elevM = clamp(rayDir.y * 5.0, 0.0, 1.0);
+    float mntKeep = 0.75 * elevM * (2.0 - elevM) * (1.0 - 0.45 * smoothstep(0.94, 1.06, dNorm));
+    tailTrans = mix(tailTrans, 1.0, mntKeep);
+    // Photon vertical cutoff for looking down into void below render distance.
+    tailTrans *= clamp((camRelPos.y + fogEnd) / 16.0, 0.0, 1.0);
+    return mix(1.0, tailTrans, skyBorderGate);
+}
+
+float evalOverworldBorderFogHorizonWeight(vec3 rayDir, float sunElev, float rainLevel) {
+    float sunsetH = clamp((exp(-75.0 * (sunElev + 0.0496) * (sunElev + 0.0496)) - 0.1) / 0.9, 0.0, 1.0);
+    float rainH = smoothstep(0.01, 0.15, clamp(rainLevel, 0.0, 1.0));
+    float belowMask = smoothstep(0.12, -0.02, rayDir.y);
+    float horizonFactor = clamp(sunsetH * 0.55 + rainH * 0.65, 0.0, 0.75) * belowMask;
+    return horizonFactor * horizonFactor;
 }
 
 #endif

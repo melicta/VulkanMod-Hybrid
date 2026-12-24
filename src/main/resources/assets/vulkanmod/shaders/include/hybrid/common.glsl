@@ -110,4 +110,32 @@ vec3 agxTonemap(vec3 val) {
     return clamp(val, 0.0, 1.0);
 }
 
+vec3 agxTonemapScenic(vec3 hdr, bool isOverworld, bool hasSky) {
+    vec3 safeHdr = max(hdr, vec3(0.0));
+    // Subtle Photon-inspired Purkinje rod-vision shift in very dark moonlit Overworld exteriors.
+    // Preserves warm blocklight colors (torches/lava/lanterns where R >> B).
+    if (isOverworld && hasSky) {
+        float lum = dot(safeHdr, vec3(0.2126, 0.7152, 0.0722));
+        float warmProtect = clamp((safeHdr.r - safeHdr.b) / max(safeHdr.r + 1e-4, 0.02), 0.0, 1.0);
+        float rodWeight = exp(-lum * 45.0) * (1.0 - smoothstep(0.02, 0.08, lum)) * (1.0 - warmProtect * 0.85) * 0.28;
+        vec3 rodColor = vec3(lum) * (vec3(0.72, 0.84, 1.0) * 1.15);
+        safeHdr = mix(safeHdr, rodColor, rodWeight);
+    }
+
+    vec3 col = agxTonemap(safeHdr);
+
+    // Gentle Punchy-Lite look: smooth S-curve with mid-grey slope ~1.04 (zero shadow/highlight clipping)
+    vec3 sCurve = col * col * (3.0 - 2.0 * col);
+    col = mix(col, sCurve, 0.08);
+
+    // Selective saturation crispness for cerulean skies (+8%) and warm sunsets (+6%)
+    float outLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float skyMask = clamp((col.b - col.r) * 2.5, 0.0, 1.0);
+    float warmMask = clamp((col.r - col.b) * 2.0 * smoothstep(0.05, 0.5, col.g), 0.0, 1.0);
+    float satBoost = 1.0 + 0.08 * skyMask + 0.06 * warmMask;
+    col = mix(vec3(outLum), col, satBoost);
+
+    return clamp(col, 0.0, 1.0);
+}
+
 #endif

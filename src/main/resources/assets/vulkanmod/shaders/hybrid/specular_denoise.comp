@@ -26,6 +26,8 @@ layout (binding = 10, std430) readonly buffer SpecTileFlagsBuf {
     uint flags[];
 } tileFlags;
 
+layout (binding = 11) uniform sampler2D prevDistHistory;
+
 const float SPEC_MAX_DIST = 160.0;
 
 vec3 rgbToYCoCg(vec3 c) {
@@ -160,19 +162,29 @@ void main() {
     vec2 prevVirtUV = vec2(-1.0);
     if (prevVirtClip.w > 0.001) {
         vec2 ndc = prevVirtClip.xy / prevVirtClip.w;
-        prevVirtUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        prevVirtUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
+                   + params.jitterDeltaAndEnv.xy / vec2(renderSize);
     }
 
     // Verified positive jitter UV delta sign
     vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
     vec2 prevSurfUV = uv - motion + params.jitterDeltaAndEnv.xy / vec2(renderSize);
 
+    // Match direct_lighting.comp / svgf_temporal.comp metric: Euclidean length(camRelPos)
+    float expectedPrevDist = length(camRelPos + params.cameraDeltaAndPad.xyz);
+    float distTol = max(expectedPrevDist, 1.0) * 0.14;
+
     bool virtValid = false;
     if (hasHistory && all(greaterThanEqual(prevVirtUV, vec2(0.0))) && all(lessThan(prevVirtUV, vec2(1.0)))) {
         ivec2 pvPx = clamp(ivec2(prevVirtUV * vec2(renderSize)), ivec2(0), renderSize - 1);
         vec4 pvNm = texelFetch(prevNormalMat, pvPx, 0);
         float pvNLen = length(pvNm.rgb);
-        if (unpackMatId(pvNm.a) == currMatId && pvNLen > 0.001 && dot(pvNm.rgb / pvNLen, currN) >= 0.85) {
+        bool pvDistOk = true;
+        if (length(prevVirtUV - prevSurfUV) > 0.08) {
+            float pvDist = texelFetch(prevDistHistory, pvPx, 0).r;
+            pvDistOk = (pvDist > 0.0 && pvDist < 1e8 && abs(expectedPrevDist - pvDist) <= distTol);
+        }
+        if (pvDistOk && unpackMatId(pvNm.a) == currMatId && pvNLen > 0.001 && dot(pvNm.rgb / pvNLen, currN) >= 0.85) {
             virtValid = true;
         }
     }
@@ -180,9 +192,11 @@ void main() {
     bool surfValid = false;
     if (hasHistory && all(greaterThanEqual(prevSurfUV, vec2(0.0))) && all(lessThan(prevSurfUV, vec2(1.0)))) {
         ivec2 psPx = clamp(ivec2(prevSurfUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+        float prevDist = texelFetch(prevDistHistory, psPx, 0).r;
         vec4 psNm = texelFetch(prevNormalMat, psPx, 0);
         float psNLen = length(psNm.rgb);
-        if (unpackMatId(psNm.a) == currMatId && psNLen > 0.001 && dot(psNm.rgb / psNLen, currN) >= 0.85) {
+        if (prevDist > 0.0 && prevDist < 1e8 && abs(expectedPrevDist - prevDist) <= distTol
+                && unpackMatId(psNm.a) == currMatId && psNLen > 0.001 && dot(psNm.rgb / psNLen, currN) >= 0.85) {
             surfValid = true;
         }
     }
@@ -190,8 +204,17 @@ void main() {
     bool preferVirt = (currMatId == SPEC_MAT_METAL || currMatId == 1u);
     vec2 chosenPrevUV = vec2(-1.0);
     float histValid = 0.0;
+    bool hasVirtSample = false;
+    vec3 virtHistRgb = vec3(0.0);
     if (preferVirt && virtValid) {
-        chosenPrevUV = prevVirtUV;
+        virtHistRgb = sanitizeRgb(texture(inSpecHistory, prevVirtUV).rgb, 60000.0);
+        hasVirtSample = true;
+        if (dot(virtHistRgb, vec3(1.0)) < 1e-4 && dot(spatialRgb, vec3(1.0)) > 1e-3 && surfValid) {
+            chosenPrevUV = prevSurfUV;
+            hasVirtSample = false;
+        } else {
+            chosenPrevUV = prevVirtUV;
+        }
         histValid = 1.0;
     } else if (surfValid) {
         chosenPrevUV = prevSurfUV;
@@ -201,9 +224,14 @@ void main() {
         histValid = 1.0;
     }
 
-    // Smooth metals and puddles accumulate longer than rougher polished stone
+    // Smooth metals accumulate longer than rougher polished stone; puddles tighten under motion
     float roughnessFactor = (currMatId == SPEC_MAT_METAL) ? 0.15 : ((currMatId == SPEC_MAT_POLISHED) ? 0.55 : 0.35);
-    float alpha = (histValid > 0.5) ? mix(0.14, 0.45, roughnessFactor) : 1.0;
+    float motionPx = (histValid > 0.5) ? length((chosenPrevUV - uv) * vec2(renderSize)) : 0.0;
+    float alpha = (histValid > 0.5)
+            ? ((currMatId == 1u)
+                    ? mix(0.32, 0.65, smoothstep(0.5, 4.0, motionPx))
+                    : mix(0.14, 0.45, roughnessFactor))
+            : 1.0;
 
     // Moments / variance-guided YCoCg history clamp (RG16F-safe range)
     float meanLuma = currLuma;
@@ -218,9 +246,14 @@ void main() {
         float variance = max(meanSqLuma - meanLuma * meanLuma, 0.0);
         float sigma = sqrt(variance);
 
-        vec3 yccPad = vec3(0.03 + sigma * 0.35, 0.02 + sigma * 0.20, 0.02 + sigma * 0.20)
-                    + max(yccMax - yccMin, vec3(0.0)) * 0.12;
-        vec3 histRgb = sanitizeRgb(texture(inSpecHistory, chosenPrevUV).rgb, 60000.0);
+        vec3 yccPad = (currMatId == 1u)
+                ? (vec3(0.015 + sigma * 0.20, 0.012 + sigma * 0.15, 0.012 + sigma * 0.15)
+                        + max(yccMax - yccMin, vec3(0.0)) * 0.08)
+                : (vec3(0.03 + sigma * 0.35, 0.02 + sigma * 0.20, 0.02 + sigma * 0.20)
+                        + max(yccMax - yccMin, vec3(0.0)) * 0.12);
+        vec3 histRgb = hasVirtSample
+                ? virtHistRgb
+                : sanitizeRgb(texture(inSpecHistory, chosenPrevUV).rgb, 60000.0);
         vec3 histYcc = clamp(rgbToYCoCg(histRgb), yccMin - yccPad, yccMax + yccPad);
         clampedHist = yCoCgToRgb(histYcc);
     }

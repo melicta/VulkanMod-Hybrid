@@ -44,9 +44,24 @@ void main() {
     );
     vec3 ro = vec3(0.0, camR, 0.0);
 
-    // Horizon-clamped evaluation eliminates the hard tGround luminance cliff across rd.y = 0
-    // so distant mountains, oceans, and unloaded chunk borders dissolve seamlessly into one mist.
-    vec3 rdEval = (rd.y < 0.002) ? normalize(vec3(rd.x, 0.002, rd.z)) : rd;
+    float rain = clamp(params.weatherGlobal.x, 0.0, 1.0);
+    float thunder = clamp(params.weatherGlobal.y, 0.0, 1.0);
+    float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
+    float storm = clamp(params.weatherGlobal.w, 0.0, 1.0);
+
+    // Smooth monotonic horizon elevation floor prevents Hillaire's 945km rd.y=0.032
+    // greenish-white Mie/Rayleigh peak (G > B) and eliminates any flat luminance shelf.
+    float overcastH = clamp(rain + thunder * 0.5 + smoothstep(0.35, 0.95, cloudCover) * 0.45, 0.0, 1.0);
+    float nightWeight = smoothstep(0.15, -0.10, sunElev);
+    float sunsetKeep = exp(-80.0 * (sunElev - 0.03) * (sunElev - 0.03)) * (1.0 - overcastH);
+    float minY = mix(mix(0.085, 0.135, overcastH), 0.14, nightWeight);
+    minY = mix(minY, 0.055, sunsetKeep * 0.75);
+    float evalY = (rd.y > 0.0) ? (minY + rd.y * (1.0 - minY)) : minY;
+    float horLen = length(rd.xz);
+    float newHor = sqrt(max(1.0 - evalY * evalY, 0.0));
+    vec3 rdEval = (horLen > 1e-5)
+        ? vec3(rd.x * (newHor / horLen), evalY, rd.z * (newHor / horLen))
+        : vec3(0.0, 1.0, 0.0);
     float tTop = atmoRaySphereNearest(ro, rdEval, ATMO_TOP_RADIUS_KM);
     float tMax = max(tTop, 0.0);
 
@@ -56,20 +71,20 @@ void main() {
         vec3 sunRad = max(params.sunRadianceAndTurb.rgb, vec3(0.0));
         bool evalSun = (sunElev > -0.38) && (dot(sunRad, vec3(1.0)) > 1e-5);
 
-        float nightWeight = smoothstep(0.15, -0.10, sunElev);
         float mLen = length(params.visualMoonDirAndPhase.xyz);
         vec3 moonDir = (mLen > 1e-5) ? (params.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
         vec3 moonRad = max(params.moonRadianceAndEarth.rgb, vec3(0.0))
-                     * max(params.moonSunLightDirAndInt.w, 0.0) * nightWeight;
+                     * vec3(0.86, 0.84, 1.16)
+                     * (0.18 + 0.82 * max(params.moonSunLightDirAndInt.w, 0.0)) * nightWeight;
         bool evalMoon = (nightWeight > 1e-4) && (moonDir.y > -0.30) && (dot(moonRad, vec3(1.0)) > 1e-5);
 
         float cosSun = dot(rdEval, sunDir);
         float pRSun = atmoRayleighPhase(cosSun);
-        float pMSun = atmoMiePhase(cosSun, ATMO_MIE_G);
+        vec3 pMSun = atmoMiePhaseRgb(cosSun, vec3(0.84, 0.855, 0.87)) * (0.62 * (1.0 - 0.88 * rain));
 
         float cosMoon = dot(rdEval, moonDir);
         float pRMoon = atmoRayleighPhase(cosMoon);
-        float pMMoon = atmoMiePhase(cosMoon, ATMO_MIE_G);
+        vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88)) * (1.35 * (1.0 - 0.80 * rain));
 
         // Adaptive step count: 32 along the horizon, 16 near zenith/nadir.
         int steps = int(round(mix(32.0, 16.0, smoothstep(0.0, 0.85, abs(rdEval.y)))));
@@ -104,7 +119,7 @@ void main() {
                     ? vec3(0.0)
                     : atmoSampleTransmittance(transmittanceLUT, pR, muS);
                 vec3 psiMs = atmoSampleMultiScat(multiScatLUT, pR, muS);
-                vec3 phaseScat = m.rayleighScat * pRSun + vec3(m.mieScat * pMSun);
+                vec3 phaseScat = m.rayleighScat * pRSun + m.mieScat * pMSun;
                 inscat += (sunTrans * phaseScat + psiMs * scatterIso) * sunRad;
             }
 
@@ -115,7 +130,7 @@ void main() {
                     ? vec3(0.0)
                     : atmoSampleTransmittance(transmittanceLUT, pR, muM);
                 vec3 psiMsM = atmoSampleMultiScat(multiScatLUT, pR, muM);
-                vec3 phaseScatM = m.rayleighScat * pRMoon + vec3(m.mieScat * pMMoon);
+                vec3 phaseScatM = m.rayleighScat * pRMoon + m.mieScat * pMMoon;
                 inscat += (moonTrans * phaseScatM + psiMsM * scatterIso) * moonRad;
             }
 
@@ -124,32 +139,29 @@ void main() {
         }
 
         // Subtle starlight/airglow floor so clear moonless nights retain deep indigo gradient
-        vec3 airglow = mix(vec3(0.0022, 0.0038, 0.0085), vec3(0.0009, 0.0016, 0.0040), clamp(rdEval.y, 0.0, 1.0));
+        vec3 airglow = mix(vec3(0.0040, 0.0056, 0.0170), vec3(0.0018, 0.0028, 0.0085), clamp(rdEval.y, 0.0, 1.0));
         sky += airglow * nightWeight * trans;
     }
 
-    // Align below-horizon mist ramp with atmoOctEncodeHemi's -0.15 floor so skyViewLUT
-    // and skyCloudEnvLUT match seamlessly across ocean/valley chunk borders.
+    // Subtle cool horizon softening on dry overcast days so the lower sky matches cloud bases.
+    float dryCloudHaze = smoothstep(0.35, 0.95, cloudCover) * (1.0 - rain) * (1.0 - nightWeight);
+    if (dryCloudHaze > 1e-4) {
+        float hBand = 1.0 - smoothstep(0.0, 0.25, max(rd.y, 0.0));
+        float skyLum0 = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+        sky = mix(sky, vec3(skyLum0) * vec3(0.82, 0.88, 1.04), 0.24 * dryCloudHaze * hBand);
+        sky *= 1.0 - 0.14 * dryCloudHaze * hBand;
+    }
+
+    // Suppress milky bright horizon wall below the horizon with a cooler sky-matched ramp.
     if (rd.y < 0.0) {
-        float belowH = smoothstep(0.0, -0.15, rd.y);
-        sky = mix(sky, sky * vec3(0.84, 0.87, 0.92), belowH);
+        float belowH = smoothstep(0.0, -0.14, rd.y);
+        float nadirScale = mix(0.84, 0.72, overcastH);
+        sky *= mix(vec3(1.0), vec3(0.90, 0.93, 1.00), belowH) * mix(1.0, nadirScale, belowH);
     }
 
-    // Weather-matched sky/fog palette (clear blue -> cool rain mist -> brooding slate storm).
-    float rain = clamp(params.weatherGlobal.x, 0.0, 1.0);
-    float thunder = clamp(params.weatherGlobal.y, 0.0, 1.0);
-    float storm = clamp(params.weatherGlobal.w, 0.0, 1.0);
-    float lum = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-    float desat = clamp(rain * 0.55 + thunder * 0.25, 0.0, 0.78);
-    vec3 weatherTint = mix(vec3(1.0), mix(vec3(0.86, 0.91, 0.98), vec3(0.76, 0.82, 0.92), thunder), clamp(rain + thunder * 0.5, 0.0, 1.0));
-    sky = mix(sky, vec3(lum) * weatherTint, desat);
-    sky *= mix(1.0, 0.46, storm);
-
-    // Lightning flashes illuminate sky dome, horizon mist, and unloaded chunk void in lockstep.
-    if (params.lightning0.w > 0.001 || params.lightning1.w > 0.001
-            || params.lightning2.w > 0.001 || params.lightning3.w > 0.001) {
-        sky += evalLightningSkyDome(rdEval, params.lightning0, params.lightning1, params.lightning2, params.lightning3) * 0.65;
-    }
+    // Shared golden/blue-hour tint and weather-matched sky/fog palette.
+    sky = applyAtmoArtisticTint(sky, sunElev, rain);
+    sky = applyAtmoWeatherPalette(sky, rain, thunder, storm, sunElev);
 
     imageStore(outSkyView, gid, vec4(sanitizeRgb(sky, 64.0), 1.0));
 }

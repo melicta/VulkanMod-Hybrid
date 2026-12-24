@@ -154,6 +154,7 @@ public final class RtSpecularManager {
     private ImageDescriptor dInSpecMomentsDesc;
     private ImageDescriptor dOutSpecMomentsDesc;
     private StorageBufferDescriptor dTileFlagsDesc;
+    private ImageDescriptor dPrevDistDesc;
 
     private final VulkanImage[] traceWriteBatch = new VulkanImage[1];
     private final VulkanImage[] denoiseReadBatch = new VulkanImage[3];
@@ -309,6 +310,7 @@ public final class RtSpecularManager {
         this.dInSpecMomentsDesc = new ImageDescriptor(8, "sampler2D", "inSpecMoments", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dOutSpecMomentsDesc = new ImageDescriptor(9, "image2D", "outSpecMoments", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.dTileFlagsDesc = new StorageBufferDescriptor(10, "SpecTileFlagsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dPrevDistDesc = new ImageDescriptor(11, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
 
     private void buildPipelines() {
@@ -401,6 +403,7 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.dInSpecMomentsDesc)
                 .addImageDescriptor(this.dOutSpecMomentsDesc)
                 .addStorageBuffer(this.dTileFlagsDesc)
+                .addImageDescriptor(this.dPrevDistDesc)
                 .build();
     }
 
@@ -869,6 +872,9 @@ public final class RtSpecularManager {
             this.dInSpecMomentsDesc.setImage(this.specularMoments[readPing]);
             this.dOutSpecMomentsDesc.setImage(this.specularMoments[writePing]);
             this.dTileFlagsDesc.setBuffer(this.specTileFlags);
+            VulkanImage prevDist = directLight.getPrevDistHistory();
+            VulkanImage currDist = directLight.getCurrDistHistory();
+            this.dPrevDistDesc.setImage(prevDist != null ? prevDist : (currDist != null ? currDist : this.dummyZero));
 
             this.denoisePipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
 

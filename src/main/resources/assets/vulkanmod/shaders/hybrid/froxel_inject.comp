@@ -34,6 +34,25 @@ layout (binding = 9, std430) readonly buffer AtmosphereParams {
     HYBRID_ATMOSPHERE_PARAMS_FIELDS
 } atmo;
 
+float hash21Mist(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float smoothValueNoise2DPeriodic16(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec2 i0 = mod(i, 16.0);
+    vec2 i1 = mod(i + vec2(1.0), 16.0);
+    float a = hash21Mist(vec2(i0.x, i0.y));
+    float b = hash21Mist(vec2(i1.x, i0.y));
+    float c = hash21Mist(vec2(i0.x, i1.y));
+    float d = hash21Mist(vec2(i1.x, i1.y));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
     if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
         return 0.0;
@@ -195,7 +214,9 @@ void main() {
     uvec3 lid = gl_LocalInvocationID;
     if (lid.z == 0u) {
         vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
-        sRayDir[lid.y][lid.x] = reconstructSkyRay(params.invCurrMVP, uv);
+        sRayDir[lid.y][lid.x] = ((params.voxelOriginMod.w & 0xF) == 0 && atmo.atmoFlagsAndFrame.w > 0)
+                ? reconstructSkyRay(atmo.invCurrUnjitteredVP, uv)
+                : reconstructSkyRay(params.invCurrMVP, uv);
         if (lid.x == 0u && lid.y == 0u) {
             float camEyeSky = clamp(params.blockFogParams.w, 0.0, 1.0);
             sCamUwSky = ((params.fogParams.w > 0.5 || ((params.voxelOriginMod.w >> 4) & 0xF) == 1) && (params.voxelOriginMod.w & 0xF) == 0)
@@ -229,8 +250,12 @@ void main() {
     float worldY = params.camWorldPosAndTime.y + camRelPos.y;
 
     float density;
+    float dRayW = 0.0;
+    float dMieW = 0.0;
     vec3 sunInscatter = vec3(0.0);
     vec3 ambientFog;
+    bool isOverworldClear = false;
+    vec3 owTotalScatter = vec3(0.0);
     if (fogMode == 2) {
         // Lava: dense molten orange-red fog, short extinction distance
         density = 0.55;
@@ -301,16 +326,37 @@ void main() {
         density = 0.0045;
         ambientFog = max(envFogLin * 0.85, vec3(0.018, 0.012, 0.032));
     } else {
-        // Overworld: crisp atmospheric haze with subtle valley/forest height falloff (no milky near cutoff)
-        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        // Overworld: Photon-inspired 2-component vertical profile (Rayleigh haze + patchy ground Mie mist)
+        // with unclamped visual sun/moon phase alignment and 4-octave multi-scattering.
+        vec3 shadowDir = normalize(params.sunDirAndElev.xyz);
         float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
-        float sunVis = evalShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
+        float sunVis = evalShadowSingleTap(camRelPos, shadowDir, eyeSkyLight);
         if (sunVis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
-            sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
+            float bsmHeightFade = 1.0 - smoothstep(260.0, 420.0, worldY);
+            float bsmT = sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
+            sunVis *= mix(1.0, bsmT, bsmHeightFade);
         }
-        float cosRaySun = dot(rayDir, sunDir);
-        float hg = mix(phaseHG(cosRaySun, 0.78), phaseHG(cosRaySun, 0.25), 0.35) * 12.56637;
-        hg = min(hg, 6.5);
+
+        float visSunElev = atmo.visualSunDirAndElev.w;
+        vec3 visSunRaw = atmo.visualSunDirAndElev.xyz;
+        vec3 visSunDir = (length(visSunRaw) > 1e-5) ? normalize(visSunRaw) : shadowDir;
+        vec3 visMoonRaw = atmo.visualMoonDirAndPhase.xyz;
+        vec3 visMoonDir = (length(visMoonRaw) > 1e-5) ? normalize(visMoonRaw) : shadowDir;
+        vec3 scatterLightDir = (visSunElev < -0.02) ? visMoonDir : visSunDir;
+        float cosRay = dot(rayDir, scatterLightDir);
+
+        // 4-octave multi-scattering phase (dual-lobe HG + isotropic cascade), soft cap at 10.0
+        float msPhase = 0.0;
+        float scatterAmt = 1.0;
+        float aniso = 1.0;
+        for (int o = 0; o < 4; ++o) {
+            float p = 0.70 * phaseHG(cosRay, 0.65 * aniso) + 0.30 * phaseHG(cosRay, -0.20 * aniso);
+            msPhase += scatterAmt * p;
+            scatterAmt *= 0.50;
+            aniso *= 0.70;
+        }
+        msPhase = min(msPhase * 12.56637, 6.5);
+
         float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
         float skyOpen = (sunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0)
@@ -319,29 +365,70 @@ void main() {
         if (eyeSkyLight < 0.15) {
             sunVis *= skyOpen;
         }
-        density = 0.00065 + 0.0014 * heightMask;
-        float rainFog = 1.0 + clamp(atmo.weatherGlobal.x, 0.0, 1.0) * 1.85 + clamp(atmo.weatherGlobal.y, 0.0, 1.0) * 1.15;
-        density *= mix(1.0, rainFog, skyOpen);
-        float stormShaftDamp = mix(1.0, 0.18, clamp(atmo.weatherGlobal.w, 0.0, 1.0));
-        sunInscatter = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunVis * hg * 0.075 * stormShaftDamp);
+
+        float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+        float cloudCover = clamp(atmo.weatherGlobal.z, 0.0, 1.0);
+        float storm = clamp(atmo.weatherGlobal.w, 0.0, 1.0);
+
+        // Strict cave leak guard: both Rayleigh haze and Mie ground mist fade to 0 below Y=38 and under roofs.
+        float mistAltGate = smoothstep(38.0, 62.0, worldY);
+        float dRay = exp2(-max(worldY - 93.0, 0.0) / 36.0) * mistAltGate;
+        float n = smoothValueNoise2DPeriodic16(
+                (params.camWorldPosAndTime.xz + camRelPos.xz) * (16.0 / 1024.0) + params.camWorldPosAndTime.w * 0.015);
+        float mieHalfLife = mix(18.0, 65.0, rain);
+        float mistNoise = mix(0.45 + 0.80 * n * n, 0.85 + 0.30 * n * n, rain);
+        float dMie = exp2(-max(worldY - 70.0, 0.0) / mieHalfLife) * mistAltGate * mistNoise;
+
+        float sunX = visSunDir.x;
+        float lowSunBand = smoothstep(-0.08, 0.05, visSunElev) * (1.0 - smoothstep(0.08, 0.34, visSunElev));
+        float noonW = smoothstep(0.18, 0.45, visSunElev);
+        float nightW = smoothstep(-0.02, -0.09, visSunElev);
+        float morningW = lowSunBand * smoothstep(-0.15, 0.25, sunX);
+        float eveningW = lowSunBand * smoothstep(0.15, -0.25, sunX);
+        float wSum = max(noonW + morningW + eveningW + nightW, 1e-4);
+        float moonPhaseLit = 0.35 + 0.65 * clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+        float mieBase = (noonW * 0.00005 + morningW * 0.00045 + eveningW * 0.00038 + nightW * (0.00035 * moonPhaseLit)) / wSum;
+        float mieDensity = mix(mieBase, 0.0028, rain) * (1.0 + storm * 0.25);
+
+        dRayW = 0.00018 * dRay * skyOpen;
+        dMieW = mieDensity * dMie * skyOpen;
+        density = dRayW + dMieW;
+
+        float eveningGlow = 0.35 * exp(-220.0 * (visSunElev + 0.015) * (visSunElev + 0.015));
         vec3 baseAmbFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor);
         if (atmo.atmoFlagsAndFrame.w > 0) {
-            vec3 horizDir = (length(rayDir.xz) > 1e-4)
-                    ? normalize(vec3(rayDir.x, 0.02, rayDir.z))
-                    : vec3(1.0, 0.02, 0.0);
-            vec3 horizonEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(horizDir), 0.0).rgb, 16.0);
-            baseAmbFog = mix(baseAmbFog, horizonEnv * 0.78, 0.82);
+            vec3 viewEnvDir = normalize(vec3(rayDir.x, clamp(rayDir.y, 0.10, 0.35), rayDir.z));
+            vec3 antiSunDir = normalize(vec3(-visSunDir.x * 0.70, 0.40, -visSunDir.z * 0.70));
+            vec3 viewEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(viewEnvDir), 0.0).rgb, 16.0);
+            vec3 midEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(antiSunDir), 0.0).rgb, 16.0);
+            vec3 skyMatchedEnv = mix(midEnv, viewEnv, 0.70);
+            baseAmbFog = mix(baseAmbFog, skyMatchedEnv * 0.85, 0.94);
         }
-        ambientFog = baseAmbFog * (0.24 + 0.36 * heightMask) * skyOpen;
-        if (skyOpen > 0.01 && (atmo.lightning0.w > 0.001 || atmo.lightning1.w > 0.001
-                || atmo.lightning2.w > 0.001 || atmo.lightning3.w > 0.001)) {
-            vec3 flashEnv = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
-            ambientFog += flashEnv * (0.55 * skyOpen);
-        }
+        ambientFog = baseAmbFog * (0.76 + 0.08 * heightMask) * skyOpen;
+
+        float cloudShaftDamp = mix(1.0, 0.30, smoothstep(0.45, 0.95, cloudCover));
+        float rainShaftDamp = (1.0 - 0.85 * rain) * mix(1.0, 0.65, storm) * cloudShaftDamp;
+        float moonShaftScale = mix(1.0, 0.55, nightW);
+        vec3 moonTint = mix(vec3(1.0), vec3(0.68, 0.76, 1.15), nightW);
+        vec3 raySun = params.sunColorAndIntensity.rgb * moonTint * (params.sunColorAndIntensity.w * sunVis * 0.022 * (1.0 + eveningGlow) * moonShaftScale * rainShaftDamp);
+        vec3 mieSun = raySun * (msPhase * 0.45);
+        vec3 rayTint = vec3(0.50, 0.70, 1.00);
+        float mieAlbedo = mix(0.88, 0.72, rain);
+        vec3 ambNv = ambientFog * (1.0 + nightVision * 0.12);
+        owTotalScatter = (raySun * rayTint + ambNv) * dRayW + (mieSun + ambNv * mieAlbedo) * dMieW;
+        isOverworldClear = true;
     }
 
-    ambientFog *= (1.0 + nightVision * 0.12);
-    vec3 totalScatter = (sunInscatter + ambientFog) * density;
+    vec3 totalScatter;
+    if (isOverworldClear) {
+        totalScatter = owTotalScatter;
+    } else {
+        ambientFog *= (1.0 + nightVision * 0.12);
+        vec3 scatterTint = (dRayW + dMieW > 1e-7)
+                ? ((vec3(0.86, 0.89, 1.0) * dRayW + vec3(0.95, 0.96, 1.0) * dMieW) / (dRayW + dMieW))
+                : vec3(1.0);
+        totalScatter = (sunInscatter + ambientFog * scatterTint) * density;
+    }
     vec4 currVal = vec4(totalScatter, density);
 
     if (params.lightGridOriginCell.w != 0) {
@@ -359,7 +446,25 @@ void main() {
             float prevW = clamp(sqrt(clamp((prevDist - nearD) / (farD - nearD), 0.0, 1.0)), minPrevW, maxPrevW);
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
                 vec4 prevVal = texture(inFroxelPrev, vec3(prevUV, prevW));
-                currVal = mix(prevVal, currVal, 0.14);
+                vec4 safePrev = vec4(sanitizeRgb(prevVal.rgb, 65504.0), sanitizeFloatMax(prevVal.a, 65504.0));
+                vec2 currUV = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
+                float panFactor = smoothstep(0.004, 0.040, length(prevUV - currUV));
+                float rainF = (dimMode == 0) ? clamp(atmo.weatherGlobal.x, 0.0, 1.0) : 0.0;
+                float tighten = max(rainF, panFactor);
+                float hiMul = mix(2.2, 1.35, tighten);
+                float loMul = mix(0.25, 0.65, tighten);
+                // Symmetric disocclusion clamp: prevents ghost trails during camera pans and rain
+                // and guarantees zero exterior history leak into sealed caves (currVal.a == 0).
+                vec3 prevRgbMax = (currVal.a > 1e-6) ? max(currVal.rgb * hiMul + vec3(0.0015), vec3(0.003)) : vec3(0.0);
+                vec3 prevRgbMin = (currVal.a > 1e-6) ? (currVal.rgb * loMul) : vec3(0.0);
+                float prevAMax = (currVal.a > 1e-6) ? max(currVal.a * hiMul + 0.002, 0.004) : 0.0;
+                float prevAMin = (currVal.a > 1e-6) ? (currVal.a * loMul) : 0.0;
+                vec4 clampedPrev = vec4(
+                    clamp(safePrev.rgb, prevRgbMin, prevRgbMax),
+                    clamp(safePrev.a, prevAMin, prevAMax)
+                );
+                float alpha = mix(mix(0.18, 0.34, rainF), 0.62, panFactor);
+                currVal = mix(clampedPrev, currVal, alpha);
             }
         }
     }

@@ -4,15 +4,18 @@ import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.GraphicsPreset;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.main.GameConfig;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.texture.SpriteUpdateUtil;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -23,6 +26,31 @@ public class MinecraftMixin {
 
     @Shadow public boolean noRender;
     @Shadow @Final public Options options;
+
+    @Unique
+    private boolean vulkanmod$autoLoadTriggered = false;
+
+    @Inject(method = "tick", at = @At("TAIL"))
+    private void autoLoadBenchmarkWorld(CallbackInfo ci) {
+        if (this.vulkanmod$autoLoadTriggered || HybridConfig.AUTO_LOAD_WORLD.isBlank()) {
+            return;
+        }
+        Minecraft mc = (Minecraft) (Object) this;
+        if (mc.level != null || mc.getOverlay() != null || !(mc.screen instanceof TitleScreen)) {
+            return;
+        }
+        this.vulkanmod$autoLoadTriggered = true;
+        String worldName = HybridConfig.AUTO_LOAD_WORLD;
+        if (!mc.getLevelSource().levelExists(worldName)) {
+            Initializer.LOGGER.error("Auto-load world '{}' does not exist in saves/", worldName);
+            if (HybridConfig.AUTO_QUIT) {
+                mc.stop();
+            }
+            return;
+        }
+        Initializer.LOGGER.info("Auto-loading singleplayer world '{}'", worldName);
+        mc.createWorldOpenFlows().openWorld(worldName, () -> mc.setScreen(new TitleScreen()));
+    }
 
     @Inject(method = "<init>", at = @At(value = "RETURN"))
     private void forceGraphicsMode(GameConfig gameConfig, CallbackInfo ci) {

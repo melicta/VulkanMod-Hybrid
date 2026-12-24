@@ -48,8 +48,9 @@ void main() {
         col = (c0 * w0 + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) * 0.5) / max(w0 + (w1 + w2 + w3 + w4) * 0.5, 1e-4);
 
         float peak = max(col.r, max(col.g, col.b));
-        float soft = clamp(peak - 0.90, 0.0, 0.40);
-        float contrib = max((soft * soft) / 0.80, peak - 1.10);
+        float soft = clamp(peak - 0.35, 0.0, 0.65);
+        float contrib = max((soft * soft) / 1.30, peak - 0.70);
+        contrib = max(contrib, peak * 0.18);
         col *= contrib / max(peak, 1e-4);
     } else {
         col = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;

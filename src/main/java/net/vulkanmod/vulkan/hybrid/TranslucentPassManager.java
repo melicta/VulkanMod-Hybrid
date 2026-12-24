@@ -170,7 +170,7 @@ public class TranslucentPassManager {
                 .addImageDescriptor(7, "sampler2D", "ColoredShadowMap", 4)
                 .addImageDescriptor(8, "sampler3D", "InIrc", 5)
                 .addImageDescriptor(11, "sampler3D", "FroxelAccum", 6)
-                .addImageDescriptor(12, "sampler3D", "CloudNoise3D", 7)
+                .addImageDescriptor(12, "sampler2D", "SkyViewLUT", 7)
                 .addImageDescriptor(13, "usampler3D", "VoxelOccupancy", 8)
                 .addImageDescriptor(14, "sampler2D", "BlockFogHalf", 9)
                 .addImageDescriptor(15, "sampler3D", "VoxelAlbedoEmit", 10)
@@ -269,7 +269,6 @@ public class TranslucentPassManager {
             float blockFogAnchorY,
             float blockFogAnchorZ,
             boolean blockFogVolumeActive,
-            VulkanImage cloudNoise3D,
             VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
@@ -287,7 +286,7 @@ public class TranslucentPassManager {
     ) {
         render(cmd, frameIndex, gbuffer, hdrColor, froxelAccum, blockFogHalf, blockFogVolume,
                 blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
-                cloudNoise3D, voxelWorld, shadowMap, giManager, lightGrid, rtManager,
+                voxelWorld, shadowMap, giManager, lightGrid, rtManager,
                 modelView, projection, camX, camY, camZ, timeSec, eyeSkyLight,
                 rippleGridBuf, rippleGridActive, rainLevel, atmosphereManager, null);
     }
@@ -304,7 +303,6 @@ public class TranslucentPassManager {
             float blockFogAnchorY,
             float blockFogAnchorZ,
             boolean blockFogVolumeActive,
-            VulkanImage cloudNoise3D,
             VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
@@ -360,7 +358,7 @@ public class TranslucentPassManager {
 
         try (MemoryStack stack = stackPush()) {
             // Transition sampled images before entering dynamic rendering (never inside vkCmdBeginRenderingKHR).
-            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum, blockFogHalf, blockFogVolume, cloudNoise3D, voxelWorld, atmosphereManager, beerShadowMap);
+            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, atmosphereManager, beerShadowMap);
 
             // Single-pass dual-source blend (HDR rgb + reactive alpha in outHdrAdd.a).
             // Snapshot opaque HDR once before rendering for water screen-space refraction.
@@ -372,7 +370,7 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, cloudNoise3D, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -421,7 +419,6 @@ public class TranslucentPassManager {
             VulkanImage froxelAccum,
             VulkanImage blockFogHalf,
             VulkanImage blockFogVolume,
-            VulkanImage cloudNoise3D,
             VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
@@ -461,9 +458,10 @@ public class TranslucentPassManager {
         if (froxelAccum != null) {
             VTextureSelector.bindTexture(6, froxelAccum);
         }
-        if (cloudNoise3D != null) {
-            VTextureSelector.bindTexture(7, cloudNoise3D);
-        }
+        VulkanImage skyView = (atmosphereManager != null && atmosphereManager.getSkyViewLUT() != null)
+                ? atmosphereManager.getSkyViewLUT()
+                : this.hdrOpaqueBg;
+        VTextureSelector.bindTexture(7, skyView);
         if (voxelWorld != null && voxelWorld.getVoxelOccupancy() != null) {
             VTextureSelector.bindTexture(8, voxelWorld.getVoxelOccupancy());
         }
@@ -471,7 +469,7 @@ public class TranslucentPassManager {
             VTextureSelector.bindTexture(10, voxelWorld.getVoxelAlbedoEmit());
         }
         VTextureSelector.bindTexture(9, blockFogHalf != null ? blockFogHalf : this.hdrOpaqueBg);
-        VulkanImage bfVol = blockFogVolume != null ? blockFogVolume : cloudNoise3D;
+        VulkanImage bfVol = blockFogVolume != null ? blockFogVolume : froxelAccum;
         if (bfVol != null) {
             VTextureSelector.bindTexture(11, bfVol);
         }
@@ -582,7 +580,7 @@ public class TranslucentPassManager {
             MemoryStack stack, VkCommandBuffer cmd,
             VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager,
             VulkanImage froxelAccum, VulkanImage blockFogHalf, VulkanImage blockFogVolume,
-            VulkanImage cloudNoise3D, VoxelWorldManager voxelWorld,
+            VoxelWorldManager voxelWorld,
             AtmosphereManager atmosphereManager, VulkanImage beerShadowMap
     ) {
         VulkanImage[] batch = this.sampledBarrierBatch;
@@ -593,7 +591,7 @@ public class TranslucentPassManager {
         batch[4] = froxelAccum;
         batch[5] = blockFogHalf;
         batch[6] = blockFogVolume;
-        batch[7] = cloudNoise3D;
+        batch[7] = atmosphereManager != null ? atmosphereManager.getSkyViewLUT() : null;
         batch[8] = voxelWorld != null ? voxelWorld.getVoxelOccupancy() : null;
         batch[9] = voxelWorld != null ? voxelWorld.getVoxelAlbedoEmit() : null;
         batch[10] = atmosphereManager != null ? atmosphereManager.getSkyCloudEnvLUT() : null;
@@ -700,11 +698,18 @@ public class TranslucentPassManager {
                 rtManager != null ? rtManager.getTlasCamOffsetZ() : 0.0f,
                 rtManager != null ? (float) rtManager.getRtFlags() : 0.0f);
 
+        float visSunX = 0.0f;
+        float visSunZ = 1.0f;
+        if (shadowMap != null && shadowMap.getCelestialState() != null) {
+            Vector3f visSun = shadowMap.getCelestialState().getVisualSunDir();
+            visSunX = visSun.x;
+            visSunZ = visSun.z;
+        }
         putVec4(rainRipple4Buffer,
                 rainLevel,
                 rippleGridActive ? 1.0f : 0.0f,
-                0.0f,
-                0.0f);
+                visSunX,
+                visSunZ);
 
         this.cloudShadowVP.getToAddress(cloudShadowVPBuffer.ptr);
         putVec4(cloudShadowBoundsBuffer,

@@ -26,16 +26,19 @@ void main() {
         max(sanitizeFloat(bloom.g), 0.0),
         max(sanitizeFloat(bloom.b), 0.0)
     );
-    hdr += bloom * 0.11;
+    hdr += bloom * 0.13;
 
     float rawExposure = exposureIn.state.x;
     float exposure = (exposureIn.state.z > 0.5 && !isnan(rawExposure) && !isinf(rawExposure))
             ? clamp(rawExposure, 0.75, 2.35)
             : params.exposureParams.z;
     hdr *= exposure * 1.15;
-    vec3 srgb = agxTonemap(hdr);
+    vec3 srgb = agxTonemapScenic(hdr, params.swapchainFlags.z == 0, params.swapchainFlags.y != 0);
     if (params.swapchainFlags.x != 0) {
-        srgb = pow(max(srgb, vec3(0.0)), vec3(2.2));
+        srgb = clamp(srgb, 0.0, 1.0);
+        vec3 lo = srgb / 12.92;
+        vec3 hi = pow((srgb + 0.055) / 1.055, vec3(2.4));
+        srgb = mix(lo, hi, step(vec3(0.04045), srgb));
     }
     fragColor = vec4(srgb, 1.0);
 }

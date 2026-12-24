@@ -249,6 +249,23 @@ public final class PostProcessManager {
             boolean hasSkyLight,
             boolean isSrgbSwapchain
     ) {
+        writeParams(frameIndex, displayW, displayH, renderW, renderH,
+                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgbSwapchain, 0.0f);
+    }
+
+    public void writeParams(
+            int frameIndex,
+            int displayW,
+            int displayH,
+            int renderW,
+            int renderH,
+            float sunElevation,
+            boolean cameraCut,
+            int dimMode,
+            boolean hasSkyLight,
+            boolean isSrgbSwapchain,
+            float stormStrength
+    ) {
         StorageBuffer paramsBuf = getParamsBuffer(frameIndex);
         if (paramsBuf == null) {
             return;
@@ -256,10 +273,11 @@ public final class PostProcessManager {
         boolean instantReset = cameraCut || this.pendingExposureReset;
         this.pendingExposureReset = false;
         float emaAlpha = Math.clamp((float) (1.0 - Math.exp(-this.lastFrameTimeSec / 0.40)), 0.005f, 0.35f);
+        int stormByte = Math.round(Math.max(0.0f, Math.min(1.0f, Float.isFinite(stormStrength) ? stormStrength : 0.0f)) * 255.0f);
         this.paramWriter.reset(paramsBuf)
                 .putIVec4(displayW, displayH, renderW, renderH)
                 .putVec4(sunElevation, instantReset ? 1.0f : 0.0f, EXPOSURE_SCALE, emaAlpha)
-                .putIVec4(isSrgbSwapchain ? 1 : 0, hasSkyLight ? 1 : 0, dimMode, 0)
+                .putIVec4(isSrgbSwapchain ? 1 : 0, hasSkyLight ? 1 : 0, dimMode, stormByte)
                 .finish(PARAMS_BYTES);
     }
 
@@ -276,6 +294,26 @@ public final class PostProcessManager {
             boolean cameraCut,
             int dimMode,
             boolean hasSkyLight
+    ) {
+        runExposureAndBloom(cmd, frameIndex, hdrColor, upscaledHdr,
+                displayW, displayH, renderW, renderH,
+                sunElevation, cameraCut, dimMode, hasSkyLight, 0.0f);
+    }
+
+    public void runExposureAndBloom(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            VulkanImage hdrColor,
+            VulkanImage upscaledHdr,
+            int displayW,
+            int displayH,
+            int renderW,
+            int renderH,
+            float sunElevation,
+            boolean cameraCut,
+            int dimMode,
+            boolean hasSkyLight,
+            float stormStrength
     ) {
         StorageBuffer paramsBuf = getParamsBuffer(frameIndex);
         if (paramsBuf == null || this.exposureStateBuffer == null || hdrColor == null || upscaledHdr == null
@@ -294,7 +332,7 @@ public final class PostProcessManager {
         var swapChain = Renderer.getInstance().getSwapChain();
         boolean isSrgb = swapChain != null && swapChain.isSrgbFormat();
         writeParams(frameIndex, displayW, displayH, renderW, renderH,
-                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgb);
+                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgb, stormStrength);
 
         try (MemoryStack stack = stackPush()) {
             ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
