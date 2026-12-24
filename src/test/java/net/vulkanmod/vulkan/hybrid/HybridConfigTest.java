@@ -477,17 +477,23 @@ class HybridConfigTest {
         assertEquals(HybridConfig.CloudQuality.HIGH, HybridConfig.CloudQuality.parse("high"));
         assertEquals(HybridConfig.CloudQuality.HIGH, HybridConfig.CloudQuality.parse("ULTRA"));
 
-        assertEquals(4, HybridConfig.CloudQuality.PERFORMANCE.scaleDiv);
-        assertFalse(HybridConfig.CloudQuality.PERFORMANCE.useCheckerboard);
-        assertEquals(40, HybridConfig.CloudQuality.PERFORMANCE.maxSteps);
+        assertEquals(2, HybridConfig.CloudQuality.PERFORMANCE.scaleDiv);
+        assertEquals(2, HybridConfig.CloudQuality.PERFORMANCE.checkerDim);
+        assertTrue(HybridConfig.CloudQuality.PERFORMANCE.useCheckerboard);
+        assertEquals(24, HybridConfig.CloudQuality.PERFORMANCE.maxSteps);
+        assertFalse(HybridConfig.CloudQuality.PERFORMANCE.enableCongestus);
 
-        assertEquals(2, HybridConfig.CloudQuality.BALANCED.scaleDiv);
+        assertEquals(1, HybridConfig.CloudQuality.BALANCED.scaleDiv);
+        assertEquals(2, HybridConfig.CloudQuality.BALANCED.checkerDim);
         assertTrue(HybridConfig.CloudQuality.BALANCED.useCheckerboard);
-        assertEquals(56, HybridConfig.CloudQuality.BALANCED.maxSteps);
+        assertEquals(32, HybridConfig.CloudQuality.BALANCED.maxSteps);
+        assertTrue(HybridConfig.CloudQuality.BALANCED.enableCongestus);
 
         assertEquals(1, HybridConfig.CloudQuality.HIGH.scaleDiv);
+        assertEquals(2, HybridConfig.CloudQuality.HIGH.checkerDim);
         assertTrue(HybridConfig.CloudQuality.HIGH.useCheckerboard);
-        assertEquals(64, HybridConfig.CloudQuality.HIGH.maxSteps);
+        assertEquals(48, HybridConfig.CloudQuality.HIGH.maxSteps);
+        assertTrue(HybridConfig.CloudQuality.HIGH.enableCongestus);
     }
 
     @Test

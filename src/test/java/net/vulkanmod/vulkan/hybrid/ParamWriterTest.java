@@ -211,20 +211,25 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 32)
                     .finish(AtmosphereManager.PARAMS_BYTES);
 
-            // WeatherSimulationManager.PARAMS_BYTES = 176
-            assertEquals(176, WeatherSimulationManager.PARAMS_BYTES);
+            // WeatherSimulationManager.PARAMS_BYTES = 256
+            assertEquals(256, WeatherSimulationManager.PARAMS_BYTES);
             writer.reset(ptr)
-                    .putVec4(0, 0.016f, 0, 0)
-                    .putVec4(0, 0, 128, 384)
-                    .putVec4(0, 0, 0.65f, 0.45f)
-                    .putVec4(8, 0, 0, 0)
-                    .putVec4(0, -1, -1, 1)
-                    .putVec4(0, 64, 0, -1)
-                    .putIVec4(0, 0, 1, 0)
-                    .putIVec4(256, 64, 24, 16)
-                    .putVec4(0, 0, 16, 16)
-                    .putVec4(0.35f, 0.32f, 0, 0.06f)
-                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0.016f, 0, 0)              // simTimeAndDt
+                    .putVec4(0, 6_360_010.0f, 0, 10.0f)    // camCloudPosAndScale
+                    .putVec4(25.0f, 0, 25.0f, 0)           // windL0AndL1XZ
+                    .putVec4(40.0f, 0, 20.0f, 0)           // windL2AndCongestusXZ
+                    .putVec4(0, 0, 0, 0)                   // advectL0AndL1XZ
+                    .putVec4(0, 0, 0, 0)                   // advectL2AndCongestusXZ
+                    .putVec4(0.55f, 0.45f, 0.40f, 1.0f)    // weatherAxesAndDay
+                    .putVec4(0.25f, 0.55f, 0.0f, 0.001f)   // l0CoverageAndBlend
+                    .putVec4(0.33f, 0.40f, 3.0f, 12.0f)    // l0DetailAndSharp
+                    .putVec4(0.08f, 0.08f, 0.0f, 0.5f)     // l0OpticsAndShadow
+                    .putVec4(0, 0, 0, 0)                   // l1Params
+                    .putVec4(0, 0, 0, 0.36f)               // highCloudAmounts
+                    .putVec4(0, 0, 0, 64.0f)               // windBaseAndStorm
+                    .putVec4(6_361_200.0f, 1200.0f, 6_363_200.0f, 480.0f) // layerRadiiM
+                    .putVec4(6_360_400.0f, 12800.0f, 6_366_000.0f, 1500.0f) // highRadiiM
+                    .putIVec4(1, 0, 512, 0)                // weatherFlagsAndFrame
                     .finish(WeatherSimulationManager.PARAMS_BYTES);
 
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));

@@ -383,9 +383,13 @@ public final class HybridBenchmarkHelper {
             case "rain_shelter" -> setupRainCourtyardScene(level, 1.0f, 0.85f, true, 5200L);
             case "rain_motion" -> setupRainCourtyardScene(level, 1.0f, 0.85f, false, 5200L);
             case "sky_clear" -> setupSkyCloudScene(level, player, 0.0f, 0.15f, 8.0f, -1, 0.0f, 0.0f, 3500L, 15.0f, -12.0f, 12.0);
+            case "sky_clear_sun" -> setupSkyCloudScene(level, player, 0.0f, 0.5f, 8.0f, -1, 0.0f, 0.0f, 3500L, -70.13f, -46.79f, 12.0);
+            case "cloud_ref_clear" -> setupCloudRefScene(level, 0.0f, 0.0f, 3500L, 15.0f, -14.0f);
+            case "cloud_ref_rain" -> setupCloudRefScene(level, 1.0f, 0.0f, 4500L, 15.0f, -14.0f);
+            case "cloud_ref_thunder" -> setupCloudRefScene(level, 1.0f, 1.0f, 6000L, 15.0f, -14.0f);
             case "cloud_partly" -> setupSkyCloudScene(level, player, 0.45f, 0.25f, 10.0f, -1, 0.0f, 0.0f, 3200L, 15.0f, -14.0f, 12.0);
             case "cloud_overcast" -> setupSkyCloudScene(level, player, 0.90f, 0.55f, 12.0f, -1, 0.2f, 0.0f, 4500L, 15.0f, -10.0f, 12.0);
-            case "cloud_cb_anvil" -> setupSkyCloudScene(level, player, 0.72f, 0.92f, 14.0f, -1, 0.35f, 0.5f, 5000L, 15.0f, -16.0f, 12.0);
+            case "cloud_cb_anvil" -> setupSkyCloudScene(level, player, 0.42f, 0.95f, 16.0f, -1, 0.0f, 0.35f, 2200L, 15.0f, -10.0f, 12.0);
             case "weather_thunderstorm" -> {
                 applyCloudOverrides(0.95f, 0.95f, 28.0f, -1);
                 setupRainCourtyardScene(level, 1.0f, 1.0f, false, 6500L);
@@ -394,11 +398,16 @@ public final class HybridBenchmarkHelper {
             case "sky_sunset_after_rain" -> {
                 applyCloudOverrides(0.55f, 0.35f, 11.0f, -1);
                 setupRainCourtyardScene(level, 0.15f, 0.0f, false, 12150L);
+                targetX = 0.5;
+                targetY = 123.5;
+                targetZ = 4.0;
                 targetYaw = 90.0f;
-                targetPitch = -8.0f;
+                targetPitch = -14.0f;
             }
-            case "night_full_moon" -> setupSkyCloudScene(level, player, 0.20f, 0.20f, 7.0f, 0, 0.0f, 0.0f, 18000L, 0.0f, -25.0f, 12.0);
-            case "night_crescent_clouds" -> setupSkyCloudScene(level, player, 0.55f, 0.30f, 9.0f, 3, 0.0f, 0.0f, 18500L, 0.0f, -20.0f, 12.0);
+            // Moon dir at dayTime=18000, phase=0 is (-0.1425, 0.9810, -0.1318) -> yaw=132.78, pitch=-78.81; frame in upper center at pitch=-66.0
+            case "night_full_moon" -> setupSkyCloudScene(level, player, 0.20f, 0.20f, 7.0f, 0, 0.0f, 0.0f, 18000L, 132.78f, -66.0f, 12.0);
+            // Moon dir at dayTime=18500, phase=3 is (-0.1699, 0.9357, -0.3091) -> yaw=151.21, pitch=-69.35; frame in upper center at pitch=-56.0
+            case "night_crescent_clouds" -> setupSkyCloudScene(level, player, 0.55f, 0.30f, 9.0f, 3, 0.0f, 0.0f, 18500L, 151.21f, -56.0f, 12.0);
             case "cloud_fast_wind" -> setupSkyCloudScene(level, player, 0.60f, 0.40f, 42.0f, -1, 0.0f, 0.0f, 3800L, 15.0f, -16.0f, 12.0);
             case "cloud_flythrough" -> setupSkyCloudScene(level, player, 0.68f, 0.45f, 12.0f, -1, 0.0f, 0.0f, 3500L, 0.0f, -4.0f, 12.0);
             default -> setupDayScene(level, player);
@@ -538,6 +547,7 @@ public final class HybridBenchmarkHelper {
     }
 
     private static void setupCaveScene(ServerLevel level, ServerPlayer player, boolean farView) {
+        clearBenchWeather(level);
         // 30x14x30 natural stone & dirt cave with a 4x4 roof skylight shaft at dayTime=4500.
         // Also places glowstone directly behind the 1-block-thick back wall (+Z) to verify 0 light leaks.
         final int minX = -15, maxX = 12;
@@ -615,6 +625,7 @@ public final class HybridBenchmarkHelper {
     }
 
     private static void setupShowcaseScene(ServerLevel level, ServerPlayer player, boolean underwater) {
+        clearBenchWeather(level);
         final int minX = -14, maxX = 14;
         final int minY = 108, maxY = 120;
         final int minZ = -14, maxZ = 14;
@@ -1043,7 +1054,21 @@ public final class HybridBenchmarkHelper {
         lockedDayTime = dayTime;
     }
 
+    private static void clearBenchWeather(ServerLevel level) {
+        applyCloudOverrides(-1.0f, -1.0f, -1.0f, -1);
+        float effRain = (HybridConfig.TEST_RAIN >= 0.0f) ? HybridConfig.TEST_RAIN : 0.0f;
+        float effThunder = (HybridConfig.TEST_THUNDER >= 0.0f) ? HybridConfig.TEST_THUNDER : 0.0f;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        boolean raining = effRain > 0.01f;
+        boolean thundering = effThunder > 0.01f;
+        level.setWeatherParameters(raining ? 0 : 12000, raining ? 12000 : 0, raining, thundering);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+    }
+
     private static void setupForestScene(ServerLevel level, ServerPlayer player) {
+        clearBenchWeather(level);
         int bx = (int) Math.floor(player.getX());
         int bz = (int) Math.floor(player.getZ());
         level.getChunk(bx >> 4, bz >> 4);
@@ -1062,6 +1087,35 @@ public final class HybridBenchmarkHelper {
         activeSceneCloudType = (HybridConfig.TEST_CLOUD_TYPE >= 0.0f) ? HybridConfig.TEST_CLOUD_TYPE : cloudType;
         activeSceneWindSpeed = (HybridConfig.TEST_WIND_SPEED >= 0.0f) ? HybridConfig.TEST_WIND_SPEED : windSpeed;
         activeSceneMoonPhase = (HybridConfig.TEST_MOON_PHASE >= 0) ? HybridConfig.TEST_MOON_PHASE : moonPhase;
+    }
+
+    private static void setupCloudRefScene(ServerLevel level, float rain, float thunder,
+                                           long dayTime, float yaw, float pitch) {
+        applyCloudOverrides(-1.0f, -1.0f, -1.0f, -1);
+        float effRain = (HybridConfig.TEST_RAIN >= 0.0f) ? HybridConfig.TEST_RAIN : rain;
+        float effThunder = (HybridConfig.TEST_THUNDER >= 0.0f) ? HybridConfig.TEST_THUNDER : thunder;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        boolean raining = effRain > 0.01f;
+        boolean thundering = effThunder > 0.01f;
+        level.setWeatherParameters(raining ? 0 : 12000, raining ? 12000 : 0, raining, thundering);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+
+        level.getChunk(0, 0);
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                level.setBlock(pos.set(dx, 138, dz), stone, 2);
+            }
+        }
+        targetX = 0.5;
+        targetY = 140.0;
+        targetZ = 0.5;
+        targetYaw = yaw;
+        targetPitch = pitch;
+        lockedDayTime = dayTime;
     }
 
     private static void setupSkyCloudScene(ServerLevel level, ServerPlayer player,
@@ -1092,6 +1146,7 @@ public final class HybridBenchmarkHelper {
     }
 
     private static void setupDayScene(ServerLevel level, ServerPlayer player) {
+        clearBenchWeather(level);
         int bx = (int) Math.floor(player.getX());
         int bz = (int) Math.floor(player.getZ());
         level.getChunk(bx >> 4, bz >> 4);

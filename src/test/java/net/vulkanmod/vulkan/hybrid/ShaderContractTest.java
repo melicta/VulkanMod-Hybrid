@@ -64,6 +64,60 @@ class ShaderContractTest {
     void deadShadersDoNotExist() {
         assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("step1_test.comp")), "step1_test.comp must remain deleted");
         assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("tonemap.comp")), "tonemap.comp must remain deleted");
+        assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("weather_sim.comp")), "weather_sim.comp must remain deleted");
+        assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("cloud_macro_update.comp")), "cloud_macro_update.comp must remain deleted");
+        assertFalse(Files.exists(HYBRID_SHADERS_DIR.resolve("cloud_shadow_bsm.comp")), "cloud_shadow_bsm.comp must remain deleted");
+    }
+
+    @Test
+    void allHybridShadersCompileToValidSpirv() throws IOException {
+        int compiled = 0;
+        try (Stream<Path> shaderFiles = listMatching(HYBRID_SHADERS_DIR, ".comp", ".vsh", ".fsh")) {
+            List<Path> sorted = shaderFiles.sorted().toList();
+            assertFalse(sorted.isEmpty(), "Expected hybrid shader files to exist");
+
+            for (Path file : sorted) {
+                String name = file.getFileName().toString();
+                SpirvCompiler.ShaderKind kind;
+                if (name.endsWith(".comp")) {
+                    kind = SpirvCompiler.ShaderKind.COMPUTE_SHADER;
+                } else if (name.endsWith(".vsh")) {
+                    kind = SpirvCompiler.ShaderKind.VERTEX_SHADER;
+                } else {
+                    kind = SpirvCompiler.ShaderKind.FRAGMENT_SHADER;
+                }
+                String src = Files.readString(file);
+                if (src.contains("HYBRID_USE_RT")) {
+                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "0"));
+                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1"));
+                    compiled += 2;
+                } else {
+                    compileAndAssertValid(name, src, kind, null);
+                    compiled++;
+                }
+            }
+        }
+        assertTrue(compiled > 0, "Expected at least one hybrid shader compilation");
+    }
+
+    private static void compileAndAssertValid(
+            String name,
+            String src,
+            SpirvCompiler.ShaderKind kind,
+            Map<String, String> defines
+    ) {
+        SpirvCompiler.SPIRV spirv = (defines == null)
+                ? SpirvCompiler.compileShader(name, src, kind)
+                : SpirvCompiler.compileShader(name, src, kind, defines);
+        try {
+            assertNotNull(spirv, () -> "Null SPIRV returned for " + name + " defines=" + defines);
+            assertNotNull(spirv.bytecode(), () -> "Null SPIRV bytecode for " + name + " defines=" + defines);
+            assertTrue(spirv.bytecode().remaining() > 0, () -> "Empty SPIRV bytecode for " + name + " defines=" + defines);
+        } finally {
+            if (spirv != null) {
+                spirv.free();
+            }
+        }
     }
 
     @Test
